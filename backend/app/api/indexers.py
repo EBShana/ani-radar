@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import select
@@ -13,13 +13,20 @@ from app.api.deps import (
     get_indexer_manager,
     get_orchestrator,
 )
-from app.models.catalog import IndexerConfig, SeenRelease, Series
+from app.models.catalog import DiscoveredSubgroup, IndexerConfig, SeenRelease, Series
 from app.schemas.catalog import CreateIndexerConfigRequest, GrabReleaseRequest
 from app.schemas.task import CreateOfflineTaskRequest, DownloadTaskResponse
 from app.services.indexers.auto_grabber import AutoRssPoller
 from app.services.indexers.manager import IndexerManager
 from app.services.ingest.orchestrator import TaskOrchestrator
-from app.services.parser.anime_parser import parse_anime_title
+from app.services.parser.anime_parser import match_subgroup_tier, parse_anime_title
+from app.services.parser.subgroups import (
+    BUILTIN_SUBGROUPS,
+    canonicalize_subgroup,
+    extract_harvestable_subgroups,
+    lookup_canonical_subgroup,
+    serialize_subgroup_item,
+)
 
 router = APIRouter(prefix="/api/indexers", tags=["indexers"])
 
@@ -29,12 +36,14 @@ async def search_releases(
     q: str = Query(..., min_length=1, description="搜索关键词"),
     channels: str = Query(default="mikan,dmhy,nyaa", description="逗号分隔: mikan,dmhy,nyaa"),
     limit_per_channel: int = Query(default=20, ge=1, le=100),
+    session: AsyncSession = Depends(get_db_session),
     indexers: IndexerManager = Depends(get_indexer_manager),
 ) -> dict[str, Any]:
     channel_list = [c.strip().lower() for c in channels.split(",") if c.strip()]
     res = await indexers.search_all(
         q, channels=channel_list, limit_per_channel=limit_per_channel
     )
+    await indexers.flush_discovered_subgroups(session)
     return {
         "keyword": res["keyword"],
         "channels": res["channels"],
@@ -48,6 +57,7 @@ async def search_releases(
 async def latest_releases(
     channel: str = Query(default="mikan", description="mikan | dmhy | nyaa"),
     limit: int = Query(default=30, ge=1, le=100),
+    session: AsyncSession = Depends(get_db_session),
     indexers: IndexerManager = Depends(get_indexer_manager),
 ) -> dict[str, Any]:
     try:
@@ -60,11 +70,106 @@ async def latest_releases(
 
     for it in items:
         it.parsed = parse_anime_title(it.title)
+    indexers.record_subgroups_from_items(items)
+    await indexers.flush_discovered_subgroups(session)
     return {
         "channel": channel,
         "total": len(items),
         "items": [it.to_dict() for it in items],
     }
+
+
+@router.get("/subgroups")
+async def list_known_subgroups(
+    scope: Literal["all", "web", "bd"] = Query(
+        default="all", description="排序偏好: all | web(追更优先) | bd(BD压制组优先)"
+    ),
+    session: AsyncSession = Depends(get_db_session),
+    indexers: IndexerManager = Depends(get_indexer_manager),
+) -> dict[str, Any]:
+    """Return merged canonical subgroup list (curated built-in + passively harvested from RSS/search),
+    with precomputed pinyin & initials for instant pinyin filtering in UI."""
+    await indexers.flush_discovered_subgroups(session)
+
+    # 1. Start with curated built-in canonical groups (aliases already merged)
+    merged: dict[str, dict[str, Any]] = {}
+    for idx, sg in enumerate(BUILTIN_SUBGROUPS):
+        merged[sg.name] = {
+            "name": sg.name,
+            "aliases": list(sg.aliases),
+            "category": sg.category,
+            "source": "builtin",
+            "seen_count": 0,
+            "builtin_order": idx,
+        }
+
+    # 2. Merge passively harvested subgroups from `discovered_subgroups`
+    discovered_rows = list((await session.execute(select(DiscoveredSubgroup))).scalars().all())
+    for row in discovered_rows:
+        canon = canonicalize_subgroup(row.name)
+        if not canon:
+            continue
+        if canon in merged:
+            merged[canon]["seen_count"] += int(row.seen_count or 0)
+            if row.name != canon and row.name not in merged[canon]["aliases"]:
+                merged[canon]["aliases"].append(row.name)
+            for a in row.aliases or []:
+                if a and a != canon and a not in merged[canon]["aliases"]:
+                    merged[canon]["aliases"].append(a)
+        else:
+            merged[canon] = {
+                "name": canon,
+                "aliases": [a for a in (row.aliases or []) if a and a != canon],
+                "category": row.category or "web",
+                "source": "discovered",
+                "seen_count": int(row.seen_count or 1),
+                "builtin_order": 10000,
+            }
+
+    # 3. Also harvest from historical `seen_releases` titles (for anything grabbed prior to this feature)
+    seen_titles = (await session.execute(select(SeenRelease.title).limit(500))).scalars().all()
+    for t in seen_titles:
+        parsed = parse_anime_title(t or "")
+        if not parsed.subgroup:
+            continue
+        is_bd = parsed.source == "BDRip"
+        for canon in extract_harvestable_subgroups(parsed.subgroup):
+            if canon in merged:
+                merged[canon]["seen_count"] = max(merged[canon]["seen_count"], 1)
+            else:
+                builtin_entry = lookup_canonical_subgroup(canon)
+                merged[canon] = {
+                    "name": canon,
+                    "aliases": list(builtin_entry.aliases) if builtin_entry else [],
+                    "category": "bd" if is_bd else "web",
+                    "source": "discovered",
+                    "seen_count": 1,
+                    "builtin_order": 10000,
+                }
+
+    def _sort_key(item: dict[str, Any]) -> tuple[int, int, int, int, str]:
+        cat = item["category"]
+        if scope == "bd":
+            cat_rank = 0 if cat == "bd" else (1 if cat == "both" else 2)
+        elif scope == "web":
+            cat_rank = 0 if cat in ("web", "both") else 1
+        else:
+            cat_rank = 0 if cat == "both" else (1 if cat == "web" else 2)
+        is_discovered = 0 if item["source"] == "builtin" else 1
+        return (cat_rank, is_discovered, -int(item["seen_count"]), int(item["builtin_order"]), item["name"])
+
+    ordered = sorted(merged.values(), key=_sort_key)
+    items = [
+        serialize_subgroup_item(
+            name=x["name"],
+            aliases=x["aliases"],
+            category=x["category"],
+            source=x["source"],
+            seen_count=x["seen_count"],
+        )
+        for x in ordered
+    ]
+    return {"total": len(items), "scope": scope, "items": items}
 
 
 @router.post("/grab", response_model=DownloadTaskResponse)
@@ -99,6 +204,19 @@ async def grab_release_to_115(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    parsed_manual = parse_anime_title(body.title) if body.title else None
+    manual_subgroup = parsed_manual.subgroup if parsed_manual else ""
+    manual_tier = ""
+    if series is not None and manual_subgroup:
+        tier_val, matched_grp, _ = match_subgroup_tier(
+            manual_subgroup,
+            series.filter_rules,
+            locked_subgroup=series.locked_subgroup,
+        )
+        if tier_val in ("preferred", "fallback", "fallback_any"):
+            manual_tier = "preferred" if tier_val == "preferred" else "fallback"
+            manual_subgroup = matched_grp or manual_subgroup
+
     req = CreateOfflineTaskRequest(
         url=resolved_url,
         downloader_type=(body.downloader_type or (series.downloader_type if series else None)) or None,  # type: ignore[arg-type]
@@ -112,6 +230,8 @@ async def grab_release_to_115(
         target_dir=series.target_dir if series else "",
         naming_preset_id=series.naming_preset_id if series else "",
         transfer_mode=series.transfer_mode if series else None,  # type: ignore[arg-type]
+        subgroup=manual_subgroup,
+        subgroup_tier=manual_tier,  # type: ignore[arg-type]
     )
     task = await orchestrator.create_and_submit(session, req)
 

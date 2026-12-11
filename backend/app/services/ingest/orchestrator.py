@@ -4,6 +4,7 @@ import logging
 import re
 import uuid
 from datetime import datetime, timezone
+from pathlib import PurePosixPath
 from typing import Any
 
 from sqlalchemy import select
@@ -152,6 +153,14 @@ class TaskOrchestrator:
             transfer_mode=resolved_transfer,
             scrape=req.scrape if req.scrape is not None else self.settings.anime_renamer_default_scrape,
             conflict_policy=req.conflict_policy or self.settings.anime_renamer_default_conflict_policy,
+            subgroup=req.subgroup,
+            subgroup_tier=req.subgroup_tier,
+            is_upgrade=req.is_upgrade,
+            upgrade_kind=req.upgrade_kind,
+            bd_subgroup_rank=req.bd_subgroup_rank,
+            replaces_file_paths=list(req.replaces_file_paths or []),
+            replaces_qb_hashes=list(req.replaces_qb_hashes or []),
+            delete_old_qb_torrents=bool(req.delete_old_qb_torrents),
             status=TaskStatus.PENDING,
         )
         session.add(task)
@@ -288,20 +297,27 @@ class TaskOrchestrator:
                 job = await self.renamer_client.get_job(task.renamer_job_id)
                 job_status = str(job.get("status", "")).lower()
                 if job_status and job_status not in ("queued", "running"):
+                    summary = job.get("summary") if isinstance(job.get("summary"), dict) else {}
+                    job_counts = job.get("counts") or summary.get("counts")
+                    job_targets = (
+                        job.get("targets")
+                        if isinstance(job.get("targets"), list)
+                        else summary.get("targets")
+                    )
                     payload = AnimeRenamerWebhookPayload(
                         job_id=task.renamer_job_id,
                         external_ref=task.id,
                         status=job_status,
                         work=job.get("work"),
-                        operation_id=str(job.get("operation_id", "")),
-                        scan_id=str(job.get("scan_id", "")),
-                        workflow_preset_id=str(job.get("workflow_preset_id", "") or ""),
-                        naming_preset_id=str(job.get("naming_preset_id", "") or ""),
-                        transfer_mode=str(job.get("transfer_mode", task.transfer_mode)),
-                        counts=job.get("counts"),
+                        operation_id=str(job.get("operation_id") or ""),
+                        scan_id=str(job.get("scan_id") or ""),
+                        workflow_preset_id=str(job.get("workflow_preset_id") or ""),
+                        naming_preset_id=str(job.get("naming_preset_id") or ""),
+                        transfer_mode=str(job.get("transfer_mode") or task.transfer_mode),
+                        counts=job_counts,
                         scrape=job.get("scrape"),
-                        targets=job.get("targets"),
-                        message=str(job.get("message", "")),
+                        targets=job_targets,
+                        message=str(job.get("message") or ""),
                     )
                     await self._apply_renamer_result(session, task, payload)
             except Exception as exc:
@@ -384,9 +400,15 @@ class TaskOrchestrator:
             job_id = payload.job_id or task.renamer_job_id
             try:
                 job = await self.renamer_client.get_job(job_id)
-                if isinstance(job.get("targets"), list):
+                summary = job.get("summary") if isinstance(job.get("summary"), dict) else {}
+                raw_job_targets = (
+                    job.get("targets")
+                    if isinstance(job.get("targets"), list)
+                    else summary.get("targets")
+                )
+                if isinstance(raw_job_targets, list):
                     validated_targets = [
-                        IngestTargetItem.model_validate(item) for item in job["targets"]
+                        IngestTargetItem.model_validate(item) for item in raw_job_targets
                     ]
                     payload = payload.model_copy(update={"targets": validated_targets})
             except Exception as exc:
@@ -439,6 +461,31 @@ class TaskOrchestrator:
             except Exception as exc:
                 logger.warning("Failed to sync SeriesEpisode for task %s: %s", task.id, exc)
 
+        # Delete superseded qBittorrent torrents + seeding files ONLY after Anime Renamer confirms DONE
+        if (
+            task.status == TaskStatus.DONE
+            and task.is_upgrade
+            and task.delete_old_qb_torrents
+            and task.replaces_qb_hashes
+        ):
+            new_hash = (task.info_hash or "").strip().lower()
+            hashes_to_delete = [
+                h.strip().lower()
+                for h in (task.replaces_qb_hashes or [])
+                if h and h.strip().lower() != new_hash
+            ]
+            qb_dl = self.downloaders.get("qbittorrent")
+            if hashes_to_delete and qb_dl is not None and hasattr(qb_dl, "delete_torrents"):
+                try:
+                    await qb_dl.delete_torrents(hashes_to_delete, delete_files=True)  # type: ignore[attr-defined]
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to delete replaced qBittorrent torrent(s) %s for task %s: %s",
+                        hashes_to_delete,
+                        task.id,
+                        exc,
+                    )
+
         # Clean up empty 115 staging directory once Anime Renamer finishes cleanly
         if (
             task.status == TaskStatus.DONE
@@ -483,3 +530,126 @@ class TaskOrchestrator:
             except Exception as exc:
                 logger.warning("Failed to revert SeriesEpisode on undo for task %s: %s", task.id, exc)
         return resp
+
+    async def retry_task(self, session: AsyncSession, task: DownloadTask) -> DownloadTask:
+        """Retry a failed / conflict / partial / undone task from its appropriate stage."""
+        retryable = {
+            TaskStatus.FAILED,
+            TaskStatus.CONFLICT,
+            TaskStatus.PARTIAL,
+            TaskStatus.UNDONE,
+        }
+        if task.status not in retryable:
+            raise ValueError(f"当前状态 ({task.status.value}) 无需重试")
+
+        dl_type = task.downloader_type or self.settings.default_downloader_type or "p115"
+        default_target = (
+            self.settings.qb_default_target_dir
+            if dl_type == "qbittorrent"
+            else self.settings.p115_default_target_dir
+        )
+        default_workflow = (
+            self.settings.qb_workflow_preset_id
+            if dl_type == "qbittorrent"
+            else self.settings.p115_workflow_preset_id
+        ) or self.settings.anime_renamer_default_workflow_preset_id
+
+        # Refresh Renamer routing config so stale deleted group_id / old paths are healed
+        task.group_id = self.settings.anime_renamer_default_group_id
+        if not task.target_dir or (
+            default_target.startswith("/") and not task.target_dir.startswith("/")
+        ):
+            task.target_dir = default_target
+        if not task.workflow_preset_id and default_workflow:
+            task.workflow_preset_id = default_workflow
+
+        if task.staging_folder_name:
+            raw_rel = (
+                self.settings.qb_relative_path
+                if dl_type == "qbittorrent"
+                else self.settings.p115_staging_relative_path
+            ).strip()
+            rel_base = raw_rel.rstrip("/") if raw_rel != "/" else "/"
+            task.ingest_relative_path = (
+                str(PurePosixPath(rel_base) / task.staging_folder_name)
+                if rel_base
+                else task.staging_folder_name
+            )
+
+        task.error_message = ""
+        task.renamer_job_id = ""
+        task.renamer_status = ""
+        task.renamer_message = ""
+        task.mount_stable_hits = 0
+        task.mount_last_signature = ""
+
+        # Case 1: Never successfully submitted to downloader -> re-submit now
+        if not task.info_hash and not task.staging_folder_name:
+            try:
+                dl = self._get_downloader(dl_type)
+                submitted = await dl.submit(task_id=task.id, url=task.source_url)
+                task.info_hash = submitted.info_hash
+                task.staging_parent_cid = submitted.staging_parent_cid
+                task.staging_folder_cid = submitted.staging_folder_cid
+                task.staging_folder_name = submitted.staging_folder_name
+                task.ingest_relative_path = submitted.ingest_relative_path
+                task.created_at = datetime.now(timezone.utc)
+                task.status = TaskStatus.SUBMITTED
+                task.error_message = ""
+                await session.commit()
+                if (
+                    isinstance(submitted.raw_response, dict)
+                    and submitted.raw_response.get("adopted_existing")
+                ):
+                    return await self.poll_task(session, task)
+            except Exception as exc:
+                logger.exception("Retry submit failed for %s task %s", dl_type, task.id)
+                task.status = TaskStatus.FAILED
+                task.error_message = str(exc)
+                await session.commit()
+            await session.refresh(task)
+            return task
+
+        # Case 2: Already downloaded -> re-trigger mount check / Anime Renamer ingest directly
+        if task.ingest_relative_path and (
+            task.cloud_completed_at is not None or task.download_progress >= 100.0
+        ):
+            task.status = TaskStatus.CLOUD_COMPLETED
+            await session.commit()
+            return await self.poll_task(session, task)
+
+        # Case 3: Submitted previously but failed during download polling -> resume polling
+        task.status = TaskStatus.DOWNLOADING
+        task.created_at = datetime.now(timezone.utc)
+        await session.commit()
+        return await self.poll_task(session, task)
+
+    async def retry_all_failed(
+        self, session: AsyncSession, *, limit: int = 100
+    ) -> dict[str, Any]:
+        stmt = (
+            select(DownloadTask)
+            .where(DownloadTask.status == TaskStatus.FAILED)
+            .order_by(DownloadTask.created_at.desc())
+            .limit(limit)
+        )
+        failed_tasks = list((await session.execute(stmt)).scalars().all())
+        retried: list[DownloadTask] = []
+        still_failed = 0
+        for task in failed_tasks:
+            try:
+                res = await self.retry_task(session, task)
+                retried.append(res)
+                if res.status == TaskStatus.FAILED:
+                    still_failed += 1
+            except Exception as exc:
+                logger.warning("Failed to retry task %s: %s", task.id, exc)
+                still_failed += 1
+
+        return {
+            "ok": True,
+            "total_retried": len(failed_tasks),
+            "succeeded_count": len(failed_tasks) - still_failed,
+            "still_failed_count": still_failed,
+            "tasks": retried,
+        }

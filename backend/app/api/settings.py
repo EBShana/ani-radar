@@ -27,6 +27,7 @@ async def update_all_settings(
     settings: Settings = Depends(get_settings),
 ) -> dict[str, Any]:
     payload = body.get("settings") if isinstance(body.get("settings"), dict) else body
+    prev_bgm_token = settings.bgm_access_token
     updated = await save_persisted_settings(session, settings, payload)
 
     # Hot-apply runtime references across modules without restarting
@@ -38,6 +39,9 @@ async def update_all_settings(
     if hasattr(app.state, "qb_downloader"):
         app.state.qb_downloader.reset_session()
     if hasattr(app.state, "cover_crawler"):
+        # If user just configured or updated a Bangumi Access Token, re-queue previously 404'd NSFW entries
+        if settings.bgm_access_token and settings.bgm_access_token != prev_bgm_token:
+            await app.state.cover_crawler.reset_no_cover_entries(session, only_nsfw=True)
         if settings.bgm_cover_crawl_enabled:
             app.state.cover_crawler.start()
         else:

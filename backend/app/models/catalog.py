@@ -138,6 +138,24 @@ class Series(Base):
     mikan_bangumi_id: Mapped[str] = mapped_column(String(64), default="")
     search_keywords: Mapped[list[str]] = mapped_column(JSON, default=list)
     filter_rules: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    # Locked preferred subgroup chosen from the first-found top-priority preferred subgroup
+    locked_subgroup: Mapped[str] = mapped_column(String(128), default="")
+
+    # Subscribe mode & BD upgrade tracking
+    # subscribe_mode: "web_only" | "web_and_bd" | "bd_only"
+    subscribe_mode: Mapped[str] = mapped_column(String(16), default="web_only")
+    bd_upgrade_rule_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    # bd_status: "disabled" | "waiting_air" | "searching" | "upgradable" | "completed" | "dormant"
+    bd_status: Mapped[str] = mapped_column(String(16), default="disabled", index=True)
+    bd_subgroup: Mapped[str] = mapped_column(String(128), default="")
+    bd_subgroup_rank: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    bd_last_checked_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    bd_next_check_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True, index=True
+    )
+    bd_empty_checks: Mapped[int] = mapped_column(Integer, default=0)
 
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(
@@ -171,6 +189,10 @@ class SeriesEpisode(Base):
     )
     file_path: Mapped[str] = mapped_column(String(1024), default="")
     renamer_operation_id: Mapped[str] = mapped_column(String(128), default="", index=True)
+    subgroup: Mapped[str] = mapped_column(String(128), default="")
+    subgroup_tier: Mapped[str] = mapped_column(String(16), default="")  # preferred | fallback | ""
+    source_tier: Mapped[str] = mapped_column(String(16), default="")  # "" | web | bd
+    qb_info_hash: Mapped[str] = mapped_column(String(128), default="")
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, onupdate=utcnow
     )
@@ -245,6 +267,8 @@ class SubscriptionPreset(Base):
     # Indexer channels & release filter/scoring rules
     channels: Mapped[list[str]] = mapped_column(JSON, default=lambda: ["mikan", "dmhy", "nyaa"])
     preferred_subgroups: Mapped[list[str]] = mapped_column(JSON, default=list)
+    fallback_subgroups: Mapped[list[str]] = mapped_column(JSON, default=list)
+    allow_any_fallback: Mapped[bool] = mapped_column(Boolean, default=False)
     include_keywords: Mapped[list[str]] = mapped_column(JSON, default=list)
     exclude_keywords: Mapped[list[str]] = mapped_column(JSON, default=list)
     preferred_resolutions: Mapped[list[str]] = mapped_column(
@@ -255,6 +279,10 @@ class SubscriptionPreset(Base):
     )
     min_size_mb: Mapped[float | None] = mapped_column(Float, nullable=True)
     max_size_mb: Mapped[float | None] = mapped_column(Float, nullable=True)
+
+    # Integration with BD upgrade rules ("web_only" | "web_and_bd" | "bd_only")
+    subscribe_mode: Mapped[str] = mapped_column(String(16), default="web_only")
+    bd_upgrade_rule_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(
@@ -291,6 +319,8 @@ class AutoSubscribeRule(Base):
     # Subscription action
     preset_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     preferred_subgroups: Mapped[list[str]] = mapped_column(JSON, default=list)
+    fallback_subgroups: Mapped[list[str]] = mapped_column(JSON, default=list)
+    allow_any_fallback: Mapped[bool] = mapped_column(Boolean, default=False)
     max_per_run: Mapped[int] = mapped_column(Integer, default=20)
 
     # Execution stats
@@ -302,3 +332,53 @@ class AutoSubscribeRule(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, onupdate=utcnow
     )
+
+
+class BdUpgradeRule(Base):
+    """Reusable Blu-ray full-season batch upgrade profile supporting multi-rank subgroup upgrades,
+    keyword constraints, independent downloader/workflow overrides, old qB torrent cleanup,
+    and stepped backoff scheduling."""
+
+    __tablename__ = "bd_upgrade_rules"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    name: Mapped[str] = mapped_column(String(128), unique=True, nullable=False)
+    description: Mapped[str] = mapped_column(String(512), default="")
+
+    # Ordered BD release groups (index 0 = highest rank; higher rank upgrades lower rank)
+    preferred_subgroups: Mapped[list[str]] = mapped_column(JSON, default=list)
+    allow_any_fallback: Mapped[bool] = mapped_column(Boolean, default=False)
+    include_keywords: Mapped[list[str]] = mapped_column(JSON, default=list)
+    exclude_keywords: Mapped[list[str]] = mapped_column(JSON, default=list)
+    preferred_resolutions: Mapped[list[str]] = mapped_column(
+        JSON, default=lambda: ["1080p", "2160p"]
+    )
+    channels: Mapped[list[str]] = mapped_column(JSON, default=lambda: ["mikan", "dmhy", "nyaa"])
+
+    # Independent delivery overrides (empty string = inherit series/global defaults)
+    downloader_type: Mapped[str] = mapped_column(String(32), default="")  # "" | p115 | qbittorrent
+    transfer_mode: Mapped[str] = mapped_column(String(16), default="")  # "" | move | hardlink
+    target_dir: Mapped[str] = mapped_column(String(1024), default="")
+    workflow_preset_id: Mapped[str] = mapped_column(String(64), default="")
+
+    # Cleanup & stepped backoff settings
+    delete_old_qb_torrents: Mapped[bool] = mapped_column(Boolean, default=True)
+    max_backoff_days: Mapped[int] = mapped_column(Integer, default=90)
+    dormant_after_empty_checks: Mapped[int] = mapped_column(Integer, default=0)
+
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow
+    )
+
+
+class DiscoveredSubgroup(Base):
+    """Subgroups passively harvested from RSS polling and indexer searches to supplement built-in groups."""
+
+    __tablename__ = "discovered_subgroups"
+
+    name: Mapped[str] = mapped_column(String(128), primary_key=True)
+    aliases: Mapped[list[str]] = mapped_column(JSON, default=list)
+    category: Mapped[str] = mapped_column(String(16), default="web")  # web | bd | both
+    seen_count: Mapped[int] = mapped_column(Integer, default=1)
+    last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

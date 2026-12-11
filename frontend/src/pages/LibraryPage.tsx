@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   AlertTriangle,
@@ -10,13 +10,14 @@ import {
   CheckSquare,
   Clock,
   CloudDownload,
+  Disc3,
+  Edit3,
   Film,
   Filter,
   Globe,
   RotateCcw,
   Search,
   SlidersHorizontal,
-  Sparkles,
   Square,
   Star,
   Tag,
@@ -25,7 +26,34 @@ import {
   X,
 } from 'lucide-react'
 import { api, formatBytes, type ReleaseItem, type SeriesItem } from '../api'
-import { AutoSubscribePanel } from '../components/AutoSubscribePanel'
+import { useFeedback } from '../components/FeedbackProvider'
+import { TagListInput } from '../components/TagListInput'
+import {
+  COMMON_EXCLUDE_SUGGESTIONS,
+  useSubgroupSuggestions,
+} from '../hooks/useSubgroupSuggestions'
+
+function getBdBadge(item: SeriesItem): { label: string; cls: string } | null {
+  if (item.bd_status === 'completed') {
+    return { label: 'BD 终版', cls: 'bg-fuchsia-600/90 text-white' }
+  }
+  if (item.bd_status === 'upgradable') {
+    return { label: 'BD 可升阶', cls: 'bg-violet-600/90 text-white' }
+  }
+  if (item.subscribe_mode === 'bd_only') {
+    return { label: '仅等 BD', cls: 'bg-fuchsia-500/80 text-white' }
+  }
+  if (item.bd_status === 'searching') {
+    return { label: '待洗 BD', cls: 'bg-amber-500/85 text-slate-950' }
+  }
+  if (item.bd_status === 'waiting_air') {
+    return { label: '完结洗 BD', cls: 'bg-indigo-500/80 text-white' }
+  }
+  if (item.bd_status === 'dormant') {
+    return { label: 'BD 休眠', cls: 'bg-slate-700/90 text-slate-300' }
+  }
+  return null
+}
 
 const SEASONS = [
   { id: '', label: '全部季度' },
@@ -55,6 +83,86 @@ const WEEKDAYS = [
 
 const REGIONS = ['', '日本', '中国', '欧美', '韩国', '其他']
 const PLATFORMS = ['', 'TV', '剧场版', 'OVA', 'WEB']
+const LIBRARY_FILTERS_STORAGE_KEY = 'ani_radar_library_filters_v1'
+
+type LibraryBdFilter = '' | 'bd_completed' | 'bd_upgradable' | 'bd_searching' | 'bd_only' | 'web_only'
+
+interface SavedLibraryFilters {
+  libQ: string
+  libSort: string
+  showFilters: boolean
+  filterMonitored: 'all' | 'monitored' | 'paused'
+  filterProgress: 'all' | 'incomplete' | 'complete' | 'none'
+  filterBdStatus: LibraryBdFilter
+  filterDownloader: '' | 'p115' | 'qbittorrent'
+  filterPresetId: string
+  filterYear: string
+  filterSeason: string
+  filterWeekday: number
+  filterRegion: string
+  filterPlatform: string
+  filterMinScore: number
+  filterStudio: string
+  filterTag: string
+}
+
+const DEFAULT_LIBRARY_FILTERS: SavedLibraryFilters = {
+  libQ: '',
+  libSort: 'updated_desc',
+  showFilters: true,
+  filterMonitored: 'all',
+  filterProgress: 'all',
+  filterBdStatus: '',
+  filterDownloader: '',
+  filterPresetId: '',
+  filterYear: '',
+  filterSeason: '',
+  filterWeekday: 0,
+  filterRegion: '',
+  filterPlatform: '',
+  filterMinScore: 0,
+  filterStudio: '',
+  filterTag: '',
+}
+
+function loadSavedLibraryFilters(): SavedLibraryFilters {
+  try {
+    const raw = localStorage.getItem(LIBRARY_FILTERS_STORAGE_KEY)
+    if (!raw) return DEFAULT_LIBRARY_FILTERS
+    const p = JSON.parse(raw) as Partial<SavedLibraryFilters>
+    return {
+      libQ: typeof p.libQ === 'string' ? p.libQ : '',
+      libSort: typeof p.libSort === 'string' ? p.libSort : 'updated_desc',
+      showFilters: typeof p.showFilters === 'boolean' ? p.showFilters : true,
+      filterMonitored:
+        p.filterMonitored === 'monitored' || p.filterMonitored === 'paused' ? p.filterMonitored : 'all',
+      filterProgress:
+        p.filterProgress === 'incomplete' || p.filterProgress === 'complete' || p.filterProgress === 'none'
+          ? p.filterProgress
+          : 'all',
+      filterBdStatus:
+        p.filterBdStatus &&
+        ['bd_completed', 'bd_upgradable', 'bd_searching', 'bd_only', 'web_only'].includes(
+          p.filterBdStatus,
+        )
+          ? p.filterBdStatus
+          : '',
+      filterDownloader:
+        p.filterDownloader === 'p115' || p.filterDownloader === 'qbittorrent' ? p.filterDownloader : '',
+      filterPresetId: typeof p.filterPresetId === 'string' ? p.filterPresetId : '',
+      filterYear: typeof p.filterYear === 'string' ? p.filterYear : '',
+      filterSeason: typeof p.filterSeason === 'string' ? p.filterSeason : '',
+      filterWeekday: typeof p.filterWeekday === 'number' ? p.filterWeekday : 0,
+      filterRegion: typeof p.filterRegion === 'string' ? p.filterRegion : '',
+      filterPlatform: typeof p.filterPlatform === 'string' ? p.filterPlatform : '',
+      filterMinScore: typeof p.filterMinScore === 'number' ? p.filterMinScore : 0,
+      filterStudio: typeof p.filterStudio === 'string' ? p.filterStudio : '',
+      filterTag: typeof p.filterTag === 'string' ? p.filterTag : '',
+    }
+  } catch {
+    return DEFAULT_LIBRARY_FILTERS
+  }
+}
 
 function matchesYearFilter(airDate: string, yearFilter: string): boolean {
   if (!yearFilter) return true
@@ -75,10 +183,23 @@ function getCompletionRatio(item: SeriesItem): number {
   return stats.available / stats.total
 }
 
-export function LibraryPage({ onOpenDiscover }: { onOpenDiscover: () => void }) {
+export function LibraryPage({
+  selectedSeriesId,
+  onSelectSeries,
+  onOpenDiscover,
+}: {
+  selectedSeriesId?: number | null
+  onSelectSeries?: (id: number | null) => void
+  onOpenDiscover: () => void
+}) {
   const qc = useQueryClient()
-  const [libTab, setLibTab] = useState<'series' | 'auto'>('series')
-  const [selectedId, setSelectedId] = useState<number | null>(null)
+  const { toast } = useFeedback()
+  const [localSelectedId, setLocalSelectedId] = useState<number | null>(selectedSeriesId ?? null)
+  const selectedId = selectedSeriesId !== undefined ? selectedSeriesId : localSelectedId
+  const setSelectedId = (id: number | null) => {
+    setLocalSelectedId(id)
+    onSelectSeries?.(id)
+  }
   const [searchKeyword, setSearchKeyword] = useState('')
   const [releases, setReleases] = useState<ReleaseItem[] | null>(null)
   const [searchError, setSearchError] = useState('')
@@ -90,34 +211,107 @@ export function LibraryPage({ onOpenDiscover }: { onOpenDiscover: () => void }) 
   const [editSeason, setEditSeason] = useState('1')
   const [editTargetDir, setEditTargetDir] = useState('')
   const [editMikanId, setEditMikanId] = useState('')
-  const [editKeywords, setEditKeywords] = useState('')
-  const [editSubgroups, setEditSubgroups] = useState('')
-  const [editExclude, setEditExclude] = useState('')
+  const [editKeywords, setEditKeywords] = useState<string[]>([])
+  const [editSubgroups, setEditSubgroups] = useState<string[]>([])
+  const [editFallbacks, setEditFallbacks] = useState<string[]>([])
+  const [editAllowAnyFallback, setEditAllowAnyFallback] = useState(false)
+  const [editLockedSubgroup, setEditLockedSubgroup] = useState('')
+  const [editExclude, setEditExclude] = useState<string[]>([])
+  const [editSubscribeMode, setEditSubscribeMode] = useState<'web_only' | 'web_and_bd' | 'bd_only'>('web_only')
+  const [editBdRuleId, setEditBdRuleId] = useState<string>('')
+  const [editResetBd, setEditResetBd] = useState(false)
 
-  // Library filter & sort state (mirrors DiscoverPage)
-  const [libQ, setLibQ] = useState('')
-  const [libSort, setLibSort] = useState('updated_desc')
-  const [showFilters, setShowFilters] = useState(true)
-  const [filterMonitored, setFilterMonitored] = useState<'all' | 'monitored' | 'paused'>('all')
-  const [filterProgress, setFilterProgress] = useState<'all' | 'incomplete' | 'complete' | 'none'>('all')
-  const [filterDownloader, setFilterDownloader] = useState<'' | 'p115' | 'qbittorrent'>('')
-  const [filterPresetId, setFilterPresetId] = useState<string>('')
-  const [filterYear, setFilterYear] = useState('')
-  const [filterSeason, setFilterSeason] = useState('')
-  const [filterWeekday, setFilterWeekday] = useState<number>(0)
-  const [filterRegion, setFilterRegion] = useState('')
-  const [filterPlatform, setFilterPlatform] = useState('')
-  const [filterMinScore, setFilterMinScore] = useState<number>(0)
-  const [filterStudio, setFilterStudio] = useState('')
-  const [filterTag, setFilterTag] = useState('')
+  // Library filter & sort state (restored from localStorage)
+  const [initialLibFilters] = useState<SavedLibraryFilters>(loadSavedLibraryFilters)
+  const [libQ, setLibQ] = useState(initialLibFilters.libQ)
+  const [libSort, setLibSort] = useState(initialLibFilters.libSort)
+  const [showFilters, setShowFilters] = useState(initialLibFilters.showFilters)
+  const [filterMonitored, setFilterMonitored] = useState<'all' | 'monitored' | 'paused'>(
+    initialLibFilters.filterMonitored,
+  )
+  const [filterProgress, setFilterProgress] = useState<'all' | 'incomplete' | 'complete' | 'none'>(
+    initialLibFilters.filterProgress,
+  )
+  const [filterBdStatus, setFilterBdStatus] = useState<LibraryBdFilter>(
+    initialLibFilters.filterBdStatus,
+  )
+  const [filterDownloader, setFilterDownloader] = useState<'' | 'p115' | 'qbittorrent'>(
+    initialLibFilters.filterDownloader,
+  )
+  const [filterPresetId, setFilterPresetId] = useState<string>(initialLibFilters.filterPresetId)
+  const [filterYear, setFilterYear] = useState(initialLibFilters.filterYear)
+  const [filterSeason, setFilterSeason] = useState(initialLibFilters.filterSeason)
+  const [filterWeekday, setFilterWeekday] = useState<number>(initialLibFilters.filterWeekday)
+  const [filterRegion, setFilterRegion] = useState(initialLibFilters.filterRegion)
+  const [filterPlatform, setFilterPlatform] = useState(initialLibFilters.filterPlatform)
+  const [filterMinScore, setFilterMinScore] = useState<number>(initialLibFilters.filterMinScore)
+  const [filterStudio, setFilterStudio] = useState(initialLibFilters.filterStudio)
+  const [filterTag, setFilterTag] = useState(initialLibFilters.filterTag)
 
-  // Batch delete state
+  useEffect(() => {
+    try {
+      const payload: SavedLibraryFilters = {
+        libQ,
+        libSort,
+        showFilters,
+        filterMonitored,
+        filterProgress,
+        filterBdStatus,
+        filterDownloader,
+        filterPresetId,
+        filterYear,
+        filterSeason,
+        filterWeekday,
+        filterRegion,
+        filterPlatform,
+        filterMinScore,
+        filterStudio,
+        filterTag,
+      }
+      localStorage.setItem(LIBRARY_FILTERS_STORAGE_KEY, JSON.stringify(payload))
+    } catch {
+      // ignore storage errors
+    }
+  }, [
+    libQ,
+    libSort,
+    showFilters,
+    filterMonitored,
+    filterProgress,
+    filterBdStatus,
+    filterDownloader,
+    filterPresetId,
+    filterYear,
+    filterSeason,
+    filterWeekday,
+    filterRegion,
+    filterPlatform,
+    filterMinScore,
+    filterStudio,
+    filterTag,
+  ])
+
+  // Batch management & unified delete modal state
   const [batchDeleteMode, setBatchDeleteMode] = useState(false)
   const [selectedSeriesIds, setSelectedSeriesIds] = useState<Set<number>>(() => new Set())
+  const [deleteTargetIds, setDeleteTargetIds] = useState<number[]>([])
   const [deleteModalOpen, setDeleteModalOpen] = useState(false)
   const [deleteFilesChoice, setDeleteFilesChoice] = useState(false)
   const [deleteErr, setDeleteErr] = useState('')
+
+  // Batch edit modal state
+  const [batchEditModalOpen, setBatchEditModalOpen] = useState(false)
+  const [batchEditPresetId, setBatchEditPresetId] = useState<string>('')
+  const [batchEditMonitored, setBatchEditMonitored] = useState<'' | 'true' | 'false'>('')
+  const [batchEditDownloader, setBatchEditDownloader] = useState<'' | 'p115' | 'qbittorrent'>('')
+  const [batchEditMode, setBatchEditMode] = useState<'' | 'web_only' | 'web_and_bd' | 'bd_only'>('')
+  const [batchEditBdRuleId, setBatchEditBdRuleId] = useState<string>('')
+  const [batchEditErr, setBatchEditErr] = useState('')
+
   const [libNotice, setLibNotice] = useState('')
+  const [missingGrabbedList, setMissingGrabbedList] = useState<
+    Array<{ series_title: string; episode_key: number | string; title: string; indexer: string }>
+  >([])
 
   const seriesQuery = useQuery({
     queryKey: ['series'],
@@ -129,41 +323,136 @@ export function LibraryPage({ onOpenDiscover }: { onOpenDiscover: () => void }) 
     queryFn: api.listPresets,
   })
 
+  const bdRulesQuery = useQuery({
+    queryKey: ['bd-rules'],
+    queryFn: api.listBdRules,
+  })
+
+  const webSubgroupSuggestions = useSubgroupSuggestions('web')
+
+  const searchBdOneMut = useMutation({
+    mutationFn: (seriesId: number) => api.searchSeriesBd(seriesId, false),
+    onSuccess: (res) => {
+      const msg = res.reason || `BD 搜索完成（检查 ${res.candidates_checked} 条）`
+      setGrabMsg(msg)
+      if (res.grabbed) toast.success(msg)
+      else toast.info(msg)
+      qc.invalidateQueries({ queryKey: ['series'] })
+      qc.invalidateQueries({ queryKey: ['series-detail', selectedId] })
+      qc.invalidateQueries({ queryKey: ['tasks'] })
+    },
+    onError: (e) => {
+      const msg = `BD 搜索失败: ${e instanceof Error ? e.message : String(e)}`
+      setGrabMsg(msg)
+      toast.error(msg)
+    },
+  })
+
   const detailQuery = useQuery({
     queryKey: ['series-detail', selectedId],
     queryFn: () => api.getSeriesDetail(selectedId!),
     enabled: selectedId !== null,
   })
 
-  const deleteMut = useMutation({
-    mutationFn: api.deleteSeries,
-    onSuccess: () => {
-      setSelectedId(null)
-      qc.invalidateQueries({ queryKey: ['series'] })
-      qc.invalidateQueries({ queryKey: ['catalog-browse'] })
-    },
-  })
+  // ESC shortcut to exit detail view when no modal is open
+  useEffect(() => {
+    if (selectedId === null || deleteModalOpen || batchEditModalOpen || editingSeries) return
+    function onKey(e: KeyboardEvent) {
+      if (e.key === 'Escape') {
+        setSelectedId(null)
+        setReleases(null)
+        setGrabMsg('')
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [selectedId, deleteModalOpen, batchEditModalOpen, editingSeries])
 
   const batchDeleteMut = useMutation({
     mutationFn: api.batchDeleteSeries,
     onSuccess: (res) => {
+      const deletedSet = new Set(res.deleted_series_ids || [])
+      if (selectedId !== null && deletedSet.has(selectedId)) {
+        setSelectedId(null)
+      }
       setDeleteModalOpen(false)
+      setDeleteTargetIds([])
       setBatchDeleteMode(false)
       setSelectedSeriesIds(new Set())
       setDeleteErr('')
-      const parts = [`已删除 ${res.deleted_count} 部动漫库条目`]
+      const parts = [`已删除 ${res.deleted_count} 部动画库条目`]
       if (res.delete_files) {
         parts.push(`同时删除 ${res.deleted_files_count} 个文件`)
         if (res.deleted_dirs_count > 0) parts.push(`清理 ${res.deleted_dirs_count} 个空目录`)
         if (res.file_errors.length > 0) parts.push(`${res.file_errors.length} 个文件删除失败`)
       }
-      setLibNotice(parts.join('，'))
+      const msg = parts.join('，')
+      setLibNotice(msg)
+      toast.success(msg)
       qc.invalidateQueries({ queryKey: ['series'] })
       qc.invalidateQueries({ queryKey: ['catalog-browse'] })
     },
     onError: (e) => {
-      setDeleteErr(`删除失败: ${e instanceof Error ? e.message : String(e)}`)
+      const msg = `删除失败: ${e instanceof Error ? e.message : String(e)}`
+      setDeleteErr(msg)
+      toast.error(msg)
     },
+  })
+
+  const batchUpdateMut = useMutation({
+    mutationFn: api.batchUpdateSeries,
+    onSuccess: (res) => {
+      setBatchEditModalOpen(false)
+      setBatchDeleteMode(false)
+      setSelectedSeriesIds(new Set())
+      setBatchEditErr('')
+      const msg = `已批量更新 ${res.updated_count} 部番剧配置`
+      setLibNotice(msg)
+      toast.success(msg)
+      qc.invalidateQueries({ queryKey: ['series'] })
+      if (selectedId !== null) qc.invalidateQueries({ queryKey: ['series-detail', selectedId] })
+    },
+    onError: (e) => {
+      const msg = `批量更新失败: ${e instanceof Error ? e.message : String(e)}`
+      setBatchEditErr(msg)
+      toast.error(msg)
+    },
+  })
+
+  const searchMissingAllMut = useMutation({
+    mutationFn: (seriesIds?: number[]) => api.searchMissingAllSeries(seriesIds, false),
+    onSuccess: (res) => {
+      const errCount = Object.keys(res.errors || {}).length
+      setMissingGrabbedList(res.grabbed || [])
+      setLibNotice(
+        `缺失剧集补全完成：检查 ${res.total_series_checked} 部（实际联网检索 ${res.searched_series_count} 部），新推送 ${res.total_grabbed} 个下载任务` +
+          (errCount > 0 ? `，${errCount} 项渠道异常` : ''),
+      )
+      qc.invalidateQueries({ queryKey: ['series'] })
+      qc.invalidateQueries({ queryKey: ['tasks'] })
+    },
+    onError: (e) => {
+      setLibNotice(`搜索补全失败: ${e instanceof Error ? e.message : String(e)}`)
+    },
+  })
+
+  const searchMissingOneMut = useMutation({
+    mutationFn: (seriesId: number) => api.searchMissingForSeries(seriesId, false),
+    onSuccess: (res) => {
+      if (res.skipped_reason) {
+        setGrabMsg(`无需补全：${res.skipped_reason}`)
+      } else {
+        const errCount = Object.keys(res.errors || {}).length
+        setGrabMsg(
+          `缺失集检索完成（已播缺失 ${res.aired_missing_count} 集，检查 ${res.checked_releases} 条候选）：新推送 ${res.grabbed.length} 个下载任务` +
+            (errCount > 0 ? `（${errCount} 项异常）` : ''),
+        )
+      }
+      qc.invalidateQueries({ queryKey: ['series-detail', selectedId] })
+      qc.invalidateQueries({ queryKey: ['series'] })
+      qc.invalidateQueries({ queryKey: ['tasks'] })
+    },
+    onError: (e) => setGrabMsg(`补全失败: ${e instanceof Error ? e.message : String(e)}`),
   })
 
   const toggleMonitorMut = useMutation({
@@ -192,10 +481,16 @@ export function LibraryPage({ onOpenDiscover }: { onOpenDiscover: () => void }) 
     setEditSeason(String(s.season))
     setEditTargetDir(s.target_dir || '')
     setEditMikanId(s.mikan_bangumi_id || '')
-    setEditKeywords((s.search_keywords || []).join(', '))
-    const rules = (s.filter_rules || {}) as Record<string, string[]>
-    setEditSubgroups((rules.preferred_subgroups || []).join(', '))
-    setEditExclude((rules.exclude_keywords || []).join(', '))
+    setEditKeywords([...(s.search_keywords || [])])
+    const rules = (s.filter_rules || {}) as Record<string, unknown>
+    setEditSubgroups([...((rules.preferred_subgroups as string[] | undefined) || [])])
+    setEditFallbacks([...((rules.fallback_subgroups as string[] | undefined) || [])])
+    setEditAllowAnyFallback(Boolean(rules.allow_any_fallback))
+    setEditLockedSubgroup(s.locked_subgroup || '')
+    setEditExclude([...((rules.exclude_keywords as string[] | undefined) || [])])
+    setEditSubscribeMode(s.subscribe_mode || 'web_only')
+    setEditBdRuleId(s.bd_upgrade_rule_id ? String(s.bd_upgrade_rule_id) : '')
+    setEditResetBd(false)
     setEditingSeries(true)
   }
 
@@ -308,6 +603,20 @@ export function LibraryPage({ onOpenDiscover }: { onOpenDiscover: () => void }) 
       }
 
       if (filterDownloader && (item.downloader_type || 'p115') !== filterDownloader) return false
+      if (filterBdStatus) {
+        if (filterBdStatus === 'bd_completed' && item.bd_status !== 'completed') return false
+        if (filterBdStatus === 'bd_upgradable' && item.bd_status !== 'upgradable') return false
+        if (
+          filterBdStatus === 'bd_searching' &&
+          !['searching', 'waiting_air', 'dormant'].includes(item.bd_status || '')
+        ) {
+          return false
+        }
+        if (filterBdStatus === 'bd_only' && item.subscribe_mode !== 'bd_only') return false
+        if (filterBdStatus === 'web_only' && (item.subscribe_mode || 'web_only') !== 'web_only') {
+          return false
+        }
+      }
       if (filterPresetId && String(item.preset_id ?? '') !== filterPresetId) return false
       if (!matchesYearFilter(item.air_date || '', filterYear)) return false
 
@@ -358,6 +667,7 @@ export function LibraryPage({ onOpenDiscover }: { onOpenDiscover: () => void }) 
     libSort,
     filterMonitored,
     filterProgress,
+    filterBdStatus,
     filterDownloader,
     filterPresetId,
     filterYear,
@@ -374,6 +684,7 @@ export function LibraryPage({ onOpenDiscover }: { onOpenDiscover: () => void }) 
     setLibQ('')
     setFilterMonitored('all')
     setFilterProgress('all')
+    setFilterBdStatus('')
     setFilterDownloader('')
     setFilterPresetId('')
     setFilterYear('')
@@ -424,20 +735,54 @@ export function LibraryPage({ onOpenDiscover }: { onOpenDiscover: () => void }) 
     })
   }
 
-  function openBatchDeleteModal() {
-    if (selectedSeriesIds.size === 0) return
+  function openDeleteModalForIds(ids: number[]) {
+    if (ids.length === 0) return
+    setDeleteTargetIds(ids)
     setDeleteFilesChoice(false)
     setDeleteErr('')
     setDeleteModalOpen(true)
   }
 
-  const selectedSeriesItems = useMemo(
-    () => list.filter((s) => selectedSeriesIds.has(s.id)),
-    [list, selectedSeriesIds],
-  )
-  const selectedIngestedCount = useMemo(
-    () => selectedSeriesItems.reduce((acc, s) => acc + (s.episode_stats?.available || 0), 0),
-    [selectedSeriesItems],
+  function openBatchDeleteModal() {
+    openDeleteModalForIds(Array.from(selectedSeriesIds))
+  }
+
+  function openBatchEditModal() {
+    if (selectedSeriesIds.size === 0) return
+    setBatchEditPresetId('')
+    setBatchEditMonitored('')
+    setBatchEditDownloader('')
+    setBatchEditMode('')
+    setBatchEditBdRuleId('')
+    setBatchEditErr('')
+    setBatchEditModalOpen(true)
+  }
+
+  function handleConfirmBatchEdit() {
+    if (selectedSeriesIds.size === 0) return
+    const payload: Parameters<typeof api.batchUpdateSeries>[0] = {
+      series_ids: Array.from(selectedSeriesIds),
+    }
+    if (batchEditPresetId) payload.apply_preset_id = Number(batchEditPresetId)
+    if (batchEditMonitored === 'true') payload.monitored = true
+    else if (batchEditMonitored === 'false') payload.monitored = false
+    if (batchEditDownloader) payload.downloader_type = batchEditDownloader
+    if (batchEditMode) payload.subscribe_mode = batchEditMode
+    if (batchEditBdRuleId === '__clear__') {
+      payload.clear_bd_upgrade_rule = true
+    } else if (batchEditBdRuleId) {
+      payload.bd_upgrade_rule_id = Number(batchEditBdRuleId)
+    }
+    batchUpdateMut.mutate(payload)
+  }
+
+  const deleteTargetItems = useMemo(() => {
+    const idSet = new Set(deleteTargetIds)
+    return list.filter((s) => idSet.has(s.id))
+  }, [list, deleteTargetIds])
+  const deleteTargetIngestedCount = useMemo(
+    () => deleteTargetItems.reduce((acc, s) => acc + (s.episode_stats?.available || 0), 0),
+    [deleteTargetItems],
   )
 
   const presetNameMap = new Map((presetsQuery.data || []).map((p) => [String(p.id), p.name]))
@@ -460,6 +805,19 @@ export function LibraryPage({ onOpenDiscover }: { onOpenDiscover: () => void }) 
     activeFilterChips.push({
       label: `下载器: ${filterDownloader === 'qbittorrent' ? 'qBittorrent' : '115 云端'}`,
       clear: () => setFilterDownloader(''),
+    })
+  }
+  if (filterBdStatus) {
+    const bdLabels: Record<string, string> = {
+      bd_completed: 'BD 终版',
+      bd_upgradable: 'BD 可升阶',
+      bd_searching: '待洗 BD',
+      bd_only: '老番仅等 BD',
+      web_only: '仅 WEB',
+    }
+    activeFilterChips.push({
+      label: `画质/BD: ${bdLabels[filterBdStatus] || filterBdStatus}`,
+      clear: () => setFilterBdStatus(''),
     })
   }
   if (filterPresetId) {
@@ -492,6 +850,126 @@ export function LibraryPage({ onOpenDiscover }: { onOpenDiscover: () => void }) 
   if (filterTag.trim()) {
     activeFilterChips.push({ label: `标签: ${filterTag.trim()}`, clear: () => setFilterTag('') })
   }
+
+  const deleteConfirmModal = deleteModalOpen ? (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
+      <div className="w-full max-w-md space-y-4 rounded-2xl border border-slate-700 bg-slate-900 p-6">
+        <div className="flex items-start gap-3">
+          <div className="rounded-xl bg-rose-500/15 p-2.5 text-rose-400">
+            <AlertTriangle className="h-5 w-5" />
+          </div>
+          <div>
+            <h3 className="text-lg font-bold text-white">
+              {deleteTargetIds.length === 1 && deleteTargetItems[0]
+                ? `确认删除「${deleteTargetItems[0].title}」？`
+                : `确认删除已选的 ${deleteTargetIds.length} 部作品？`}
+            </h3>
+            <p className="mt-0.5 text-xs text-slate-400">
+              其中共包含 {deleteTargetIngestedCount} 个已入库剧集文件记录
+            </p>
+          </div>
+        </div>
+
+        {deleteTargetItems.length > 1 && (
+          <div className="max-h-28 overflow-y-auto rounded-xl border border-slate-800 bg-slate-950/60 px-3 py-2 text-xs text-slate-300 space-y-1">
+            {deleteTargetItems.slice(0, 12).map((s) => (
+              <div key={s.id} className="flex items-center justify-between gap-2">
+                <span className="truncate">{s.title}</span>
+                <span className="shrink-0 text-slate-500">
+                  已入库 {s.episode_stats?.available || 0} 集
+                </span>
+              </div>
+            ))}
+            {deleteTargetItems.length > 12 && (
+              <p className="text-slate-500">… 另有 {deleteTargetItems.length - 12} 部</p>
+            )}
+          </div>
+        )}
+
+        {deleteErr && (
+          <div className="rounded-lg border border-rose-500/40 bg-rose-500/15 px-3 py-2 text-xs text-rose-300">
+            {deleteErr}
+          </div>
+        )}
+
+        <div className="space-y-2.5 text-sm">
+          <label
+            className={`flex cursor-pointer items-start gap-3 rounded-xl border p-3 transition ${
+              !deleteFilesChoice
+                ? 'border-indigo-500 bg-indigo-500/10'
+                : 'border-slate-800 bg-slate-950/60 hover:border-slate-700'
+            }`}
+          >
+            <input
+              type="radio"
+              name="delete_mode"
+              checked={!deleteFilesChoice}
+              onChange={() => setDeleteFilesChoice(false)}
+              className="mt-0.5 accent-indigo-500"
+            />
+            <div>
+              <p className="font-medium text-white">仅删除条目（保留媒体文件）</p>
+              <p className="mt-0.5 text-xs text-slate-400">
+                仅从动画库移除订阅与剧集记录，硬盘或网盘上的已入库文件完好保留
+              </p>
+            </div>
+          </label>
+
+          <label
+            className={`flex cursor-pointer items-start gap-3 rounded-xl border p-3 transition ${
+              deleteFilesChoice
+                ? 'border-rose-500 bg-rose-500/10'
+                : 'border-slate-800 bg-slate-950/60 hover:border-slate-700'
+            }`}
+          >
+            <input
+              type="radio"
+              name="delete_mode"
+              checked={deleteFilesChoice}
+              onChange={() => setDeleteFilesChoice(true)}
+              className="mt-0.5 accent-rose-500"
+            />
+            <div>
+              <p className="font-medium text-rose-300">同时删除文件（不可恢复）</p>
+              <p className="mt-0.5 text-xs text-slate-400">
+                删除订阅条目，并删除已入库记录对应的视频、同名 NFO/缩略图/字幕及清空后的番剧目录（不影响 qB 保种源目录）
+              </p>
+            </div>
+          </label>
+        </div>
+
+        <div className="flex justify-end gap-2 pt-2">
+          <button
+            onClick={() => setDeleteModalOpen(false)}
+            disabled={batchDeleteMut.isPending}
+            className="rounded-lg border border-slate-700 px-4 py-1.5 text-sm text-slate-300 hover:bg-slate-800"
+          >
+            取消
+          </button>
+          <button
+            onClick={() =>
+              batchDeleteMut.mutate({
+                series_ids: deleteTargetIds,
+                delete_files: deleteFilesChoice,
+              })
+            }
+            disabled={batchDeleteMut.isPending}
+            className={`rounded-lg px-4 py-1.5 text-sm font-medium text-white disabled:opacity-50 ${
+              deleteFilesChoice
+                ? 'bg-rose-600 hover:bg-rose-500'
+                : 'bg-indigo-600 hover:bg-indigo-500'
+            }`}
+          >
+            {batchDeleteMut.isPending
+              ? '删除中...'
+              : deleteFilesChoice
+                ? `确认删除条目和文件 (${deleteTargetIds.length})`
+                : `确认仅删除条目 (${deleteTargetIds.length})`}
+          </button>
+        </div>
+      </div>
+    </div>
+  ) : null
 
   if (selectedId !== null && detailQuery.data) {
     const { series, episodes } = detailQuery.data
@@ -547,11 +1025,9 @@ export function LibraryPage({ onOpenDiscover }: { onOpenDiscover: () => void }) 
                   {series.monitored ? '追更中 (Monitored)' : '已暂停追更'}
                 </button>
                 <button
-                  onClick={() => {
-                    if (confirm(`确定取消订阅「${series.title}」吗？`)) deleteMut.mutate(series.id)
-                  }}
+                  onClick={() => openDeleteModalForIds([series.id])}
                   className="rounded-lg bg-rose-500/15 p-2 text-rose-400 hover:bg-rose-500/25"
-                  title="取消订阅"
+                  title="删除番剧（可选是否同时删除本地文件）"
                 >
                   <Trash2 className="h-4 w-4" />
                 </button>
@@ -585,7 +1061,59 @@ export function LibraryPage({ onOpenDiscover }: { onOpenDiscover: () => void }) 
               <span className="rounded-md bg-slate-800 px-2.5 py-1 text-slate-400">
                 目标库: {series.target_dir || '默认'}
               </span>
+              {series.locked_subgroup && (
+                <span className="rounded-md bg-emerald-500/20 px-2.5 py-1 font-medium text-emerald-300">
+                  已锁定首选源: {series.locked_subgroup}
+                </span>
+              )}
+              {(() => {
+                const badge = getBdBadge(series)
+                if (!badge) return null
+                const ruleName = (bdRulesQuery.data || []).find(
+                  (r) => r.id === series.bd_upgrade_rule_id,
+                )?.name
+                return (
+                  <span className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium ${badge.cls}`}>
+                    <Disc3 className="h-3.5 w-3.5" />
+                    {badge.label}
+                    {series.bd_subgroup ? ` · ${series.bd_subgroup}` : ''}
+                    {series.bd_subgroup_rank !== null && series.bd_subgroup_rank !== undefined && series.bd_subgroup_rank < 999
+                      ? ` (#${series.bd_subgroup_rank + 1})`
+                      : ''}
+                    {ruleName ? ` [${ruleName}]` : ''}
+                  </span>
+                )
+              })()}
             </div>
+
+            {series.bd_upgrade_rule_id && (
+              <div className="flex flex-wrap items-center gap-3 rounded-xl border border-fuchsia-500/20 bg-fuchsia-950/15 px-3 py-2 text-xs text-slate-300">
+                <span>
+                  BD 巡检状态：
+                  <strong className="text-fuchsia-300">
+                    {series.bd_status === 'completed'
+                      ? '已达最高顺位 BD，停止轮询'
+                      : series.bd_status === 'upgradable'
+                        ? `已洗入 ${series.bd_subgroup || 'BD'}，继续等待更高顺位`
+                        : series.bd_status === 'searching'
+                          ? '正在按阶梯退避巡检全集 BD'
+                          : series.bd_status === 'waiting_air'
+                            ? '等待正片完结后进入 BD 巡检'
+                            : series.bd_status === 'dormant'
+                              ? '长期无 BD 已自动休眠（可手动触发）'
+                              : '未启用'}
+                  </strong>
+                </span>
+                {series.bd_next_check_at && (
+                  <span className="text-slate-400">
+                    下次巡检: {new Date(series.bd_next_check_at).toLocaleDateString()}
+                  </span>
+                )}
+                {(series.bd_empty_checks || 0) > 0 && (
+                  <span className="text-slate-500">已空查 {series.bd_empty_checks} 次</span>
+                )}
+              </div>
+            )}
 
             <div className="flex flex-wrap items-center gap-2 pt-2">
               <input
@@ -602,6 +1130,26 @@ export function LibraryPage({ onOpenDiscover }: { onOpenDiscover: () => void }) 
                 <Search className="h-4 w-4" />
                 {searching ? '三站检索中...' : '全站搜资源 (Mikan/DMHY/Nyaa)'}
               </button>
+              {series.subscribe_mode !== 'bd_only' && (
+                <button
+                  onClick={() => searchMissingOneMut.mutate(series.id)}
+                  disabled={searchMissingOneMut.isPending}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-1.5 text-sm font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
+                >
+                  <CloudDownload className="h-4 w-4" />
+                  {searchMissingOneMut.isPending ? '正在补全缺失集...' : '搜索补全缺失剧集'}
+                </button>
+              )}
+              {series.bd_upgrade_rule_id && (
+                <button
+                  onClick={() => searchBdOneMut.mutate(series.id)}
+                  disabled={searchBdOneMut.isPending}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-fuchsia-600 px-4 py-1.5 text-sm font-medium text-white hover:bg-fuchsia-500 disabled:opacity-50"
+                >
+                  <Disc3 className="h-4 w-4" />
+                  {searchBdOneMut.isPending ? '正在搜索 BD 全集...' : '立即搜索 BD 全集'}
+                </button>
+              )}
             </div>
 
             {searchError && <p className="text-xs text-amber-400">{searchError}</p>}
@@ -660,28 +1208,123 @@ export function LibraryPage({ onOpenDiscover }: { onOpenDiscover: () => void }) 
                 />
               </label>
               <label className="block">
-                <span className="text-xs text-slate-400">搜索关键词（逗号分隔）</span>
+                <span className="text-xs text-slate-400">已锁定首选字幕组（留空可解除锁定）</span>
                 <input
+                  value={editLockedSubgroup}
+                  onChange={(e) => setEditLockedSubgroup(e.target.value)}
+                  placeholder="首次搜出首选后自动锁定"
+                  className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-white"
+                />
+              </label>
+              <div className="block sm:col-span-2 lg:col-span-3">
+                <span className="text-xs text-slate-400">搜索关键词（可拖动调整主搜索词顺位）</span>
+                <TagListInput
                   value={editKeywords}
-                  onChange={(e) => setEditKeywords(e.target.value)}
-                  className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-white"
+                  onChange={setEditKeywords}
+                  tone="sky"
+                  showRank
+                  placeholder="输入搜索关键词后回车"
+                  emptyText="点击 + 添加搜索关键词"
                 />
-              </label>
-              <label className="block">
-                <span className="text-xs text-slate-400">偏好字幕组（逗号分隔）</span>
-                <input
+              </div>
+              <div className="block sm:col-span-2 lg:col-span-3">
+                <span className="text-xs text-slate-400">首选字幕组（可拖动调顺位）</span>
+                <TagListInput
                   value={editSubgroups}
-                  onChange={(e) => setEditSubgroups(e.target.value)}
-                  className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-white"
+                  onChange={setEditSubgroups}
+                  tone="emerald"
+                  showRank
+                  suggestions={webSubgroupSuggestions}
+                  excludeValues={editFallbacks}
+                  placeholder="点选或输入名称/拼音筛选"
+                  emptyText="点击 + 添加首选字幕组"
                 />
-              </label>
-              <label className="block sm:col-span-2 lg:col-span-3">
-                <span className="text-xs text-slate-400">排除关键词（逗号分隔）</span>
+              </div>
+              <div className="block sm:col-span-2 lg:col-span-3">
+                <span className="text-xs text-slate-400">备选字幕组（可拖动排序，可多源）</span>
+                <TagListInput
+                  value={editFallbacks}
+                  onChange={setEditFallbacks}
+                  tone="amber"
+                  showRank
+                  suggestions={webSubgroupSuggestions}
+                  excludeValues={editSubgroups}
+                  placeholder="点选或输入名称/拼音筛选"
+                  emptyText="点击 + 添加备选字幕组"
+                />
+              </div>
+              <label className="flex items-center gap-2 rounded-lg border border-amber-500/25 bg-amber-500/5 px-3 py-2 text-xs text-slate-200 sm:col-span-2 lg:col-span-3 cursor-pointer">
                 <input
-                  value={editExclude}
-                  onChange={(e) => setEditExclude(e.target.value)}
-                  className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-white"
+                  type="checkbox"
+                  checked={editAllowAnyFallback}
+                  onChange={(e) => setEditAllowAnyFallback(e.target.checked)}
+                  className="h-4 w-4 shrink-0 rounded accent-amber-500"
                 />
+                <span>
+                  <strong className="text-amber-300">未命中备选字幕组时允许任意其他组兜底</strong>
+                  <span className="ml-1.5 text-slate-400">
+                    （搜索不到首选和上方设置的备选字幕组时，允许任意其他通过过滤的字幕组作为备选）
+                  </span>
+                </span>
+              </label>
+              <div className="block sm:col-span-2 lg:col-span-3">
+                <span className="text-xs text-slate-400">排除关键词</span>
+                <TagListInput
+                  value={editExclude}
+                  onChange={setEditExclude}
+                  tone="rose"
+                  suggestions={COMMON_EXCLUDE_SUGGESTIONS}
+                  placeholder="点选或输入排除词"
+                  emptyText="点击 + 添加排除关键词"
+                />
+              </div>
+
+              <label className="block">
+                <span className="text-xs text-slate-400">追更与 BD 洗版模式</span>
+                <select
+                  value={editSubscribeMode}
+                  onChange={(e) => {
+                    const m = e.target.value as 'web_only' | 'web_and_bd' | 'bd_only'
+                    setEditSubscribeMode(m)
+                    if (m !== 'web_only' && !editBdRuleId && (bdRulesQuery.data || [])[0]) {
+                      setEditBdRuleId(String((bdRulesQuery.data || [])[0].id))
+                    } else if (m === 'web_only') {
+                      setEditBdRuleId('')
+                    }
+                  }}
+                  className="mt-1 w-full rounded-lg border border-fuchsia-500/40 bg-slate-950 px-3 py-1.5 text-white"
+                >
+                  <option value="web_only">仅追更 WEB（不洗 BD）</option>
+                  <option value="web_and_bd">追更 WEB + 完结后自动洗 BD 全集</option>
+                  <option value="bd_only">老番收藏：跳过 WEB，仅等 BD 全集</option>
+                </select>
+              </label>
+
+              <label className="block">
+                <span className="text-xs text-slate-400">绑定 BD 洗版规则</span>
+                <select
+                  value={editBdRuleId}
+                  disabled={editSubscribeMode === 'web_only'}
+                  onChange={(e) => setEditBdRuleId(e.target.value)}
+                  className="mt-1 w-full rounded-lg border border-fuchsia-500/40 bg-slate-950 px-3 py-1.5 text-white disabled:opacity-40"
+                >
+                  <option value="">（不绑定 BD 洗版规则）</option>
+                  {(bdRulesQuery.data || []).map((r) => (
+                    <option key={r.id} value={r.id}>
+                      {r.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label className="flex items-center gap-2 rounded-lg border border-slate-700 bg-slate-950/70 px-3 py-2 text-xs text-slate-300 cursor-pointer self-end">
+                <input
+                  type="checkbox"
+                  checked={editResetBd}
+                  onChange={(e) => setEditResetBd(e.target.checked)}
+                  className="h-4 w-4 rounded accent-fuchsia-500"
+                />
+                <span>重置 BD 洗版记录（重新进入搜索队列）</span>
               </label>
             </div>
             <div className="flex justify-end gap-2">
@@ -702,20 +1345,18 @@ export function LibraryPage({ onOpenDiscover }: { onOpenDiscover: () => void }) 
                       season: Number(editSeason) || 1,
                       target_dir: editTargetDir.trim(),
                       mikan_bangumi_id: editMikanId.trim(),
-                      search_keywords: editKeywords
-                        .split(',')
-                        .map((s) => s.trim())
-                        .filter(Boolean),
+                      search_keywords: editKeywords,
+                      locked_subgroup: editLockedSubgroup.trim(),
+                      subscribe_mode: editSubscribeMode,
+                      bd_upgrade_rule_id: editBdRuleId ? Number(editBdRuleId) : null,
+                      clear_bd_upgrade_rule: !editBdRuleId,
+                      reset_bd_state: editResetBd,
                       filter_rules: {
                         ...(series.filter_rules || {}),
-                        preferred_subgroups: editSubgroups
-                          .split(',')
-                          .map((s) => s.trim())
-                          .filter(Boolean),
-                        exclude_keywords: editExclude
-                          .split(',')
-                          .map((s) => s.trim())
-                          .filter(Boolean),
+                        preferred_subgroups: editSubgroups,
+                        fallback_subgroups: editFallbacks,
+                        allow_any_fallback: editAllowAnyFallback,
+                        exclude_keywords: editExclude,
                       },
                     },
                   })
@@ -796,11 +1437,33 @@ export function LibraryPage({ onOpenDiscover }: { onOpenDiscover: () => void }) 
                 className="flex items-center justify-between rounded-xl border border-slate-800/80 bg-slate-950/60 px-3.5 py-2.5 text-sm"
               >
                 <div className="min-w-0 pr-3">
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <span className="font-mono text-xs text-indigo-400">
                       S{String(ep.season).padStart(2, '0')}E{String(ep.ep_number).padStart(2, '0')}
                     </span>
                     <span className="truncate text-slate-200">{ep.title || `第 ${ep.ep_number} 话`}</span>
+                    {ep.source_tier && (
+                      <span
+                        className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ${
+                          ep.source_tier === 'bd'
+                            ? 'bg-fuchsia-500/25 text-fuchsia-300'
+                            : 'bg-sky-500/20 text-sky-300'
+                        }`}
+                      >
+                        {ep.source_tier}
+                      </span>
+                    )}
+                    {ep.subgroup && (
+                      <span
+                        className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                          ep.subgroup_tier === 'preferred'
+                            ? 'bg-emerald-500/20 text-emerald-300'
+                            : 'bg-amber-500/20 text-amber-300'
+                        }`}
+                      >
+                        {ep.subgroup_tier === 'preferred' ? '首选' : '备选'} · {ep.subgroup}
+                      </span>
+                    )}
                   </div>
                   {ep.file_path && (
                     <p className="mt-0.5 truncate text-xs text-slate-500">{ep.file_path}</p>
@@ -823,6 +1486,7 @@ export function LibraryPage({ onOpenDiscover }: { onOpenDiscover: () => void }) 
             ))}
           </div>
         </div>
+        {deleteConfirmModal}
       </div>
     )
   }
@@ -830,47 +1494,40 @@ export function LibraryPage({ onOpenDiscover }: { onOpenDiscover: () => void }) 
   return (
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-4">
-          <div>
-            <h1 className="text-2xl font-bold text-white">我的动漫库</h1>
-            <p className="text-sm text-slate-400">
-              共订阅 {list.length} 部作品
-              {libTab === 'series' && activeFilterChips.length > 0
-                ? ` · 当前筛选命中 ${filteredList.length} 部`
-                : ''}
-            </p>
-          </div>
-          <div className="flex rounded-xl border border-slate-800 bg-slate-900/80 p-1 text-xs font-medium">
-            <button
-              onClick={() => setLibTab('series')}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 transition ${
-                libTab === 'series'
-                  ? 'bg-indigo-600 text-white'
-                  : 'text-slate-400 hover:text-slate-100'
-              }`}
-            >
-              <Film className="h-3.5 w-3.5" /> 已订阅番剧 ({list.length})
-            </button>
-            <button
-              onClick={() => setLibTab('auto')}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 transition ${
-                libTab === 'auto'
-                  ? 'bg-indigo-600 text-white'
-                  : 'text-slate-400 hover:text-slate-100'
-              }`}
-            >
-              <Sparkles className="h-3.5 w-3.5" /> 自动订阅规则
-            </button>
-          </div>
+        <div>
+          <h1 className="text-2xl font-bold text-white">我的动画库</h1>
+          <p className="text-sm text-slate-400">
+            共订阅 {list.length} 部作品
+            {activeFilterChips.length > 0 ? ` · 当前筛选命中 ${filteredList.length} 部` : ''}
+          </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          {libTab === 'series' && list.length > 0 && (
+          {list.length > 0 && !batchDeleteMode && (
+            <button
+              onClick={() => {
+                const targetIds =
+                  activeFilterChips.length > 0 ? filteredList.map((s) => s.id) : undefined
+                searchMissingAllMut.mutate(targetIds)
+              }}
+              disabled={searchMissingAllMut.isPending || filteredList.length === 0}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
+              title="按番剧关键词主动搜索 Mikan / DMHY / Nyaa，自动下载已播出但尚未入库的缺失剧集"
+            >
+              <CloudDownload className="h-3.5 w-3.5" />
+              {searchMissingAllMut.isPending
+                ? '正在搜索补全...'
+                : activeFilterChips.length > 0
+                  ? `搜索补全缺失剧集 (当前 ${filteredList.length} 部)`
+                  : '搜索补全缺失剧集'}
+            </button>
+          )}
+          {list.length > 0 && (
             !batchDeleteMode ? (
               <button
                 onClick={enterBatchDeleteMode}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3.5 py-2 text-xs font-medium text-rose-300 hover:bg-rose-500/20"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-500/40 bg-indigo-500/10 px-3.5 py-2 text-xs font-medium text-indigo-200 hover:bg-indigo-500/20"
               >
-                <Trash2 className="h-3.5 w-3.5" /> 批量删除
+                <CheckSquare className="h-3.5 w-3.5" /> 批量管理
               </button>
             ) : (
               <div className="flex flex-wrap items-center gap-1.5">
@@ -879,6 +1536,14 @@ export function LibraryPage({ onOpenDiscover }: { onOpenDiscover: () => void }) 
                   className="inline-flex items-center gap-1 rounded-lg border border-indigo-500/50 bg-indigo-500/15 px-3 py-2 text-xs font-medium text-indigo-200 hover:bg-indigo-500/25"
                 >
                   <CheckSquare className="h-3.5 w-3.5" /> 全选
+                </button>
+                <button
+                  onClick={openBatchEditModal}
+                  disabled={selectedSeriesIds.size === 0 || batchUpdateMut.isPending}
+                  className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-3 py-2 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-40"
+                >
+                  <Edit3 className="h-3.5 w-3.5" /> 批量修改配置
+                  {selectedSeriesIds.size > 0 ? ` (${selectedSeriesIds.size})` : ''}
                 </button>
                 <button
                   onClick={openBatchDeleteModal}
@@ -907,20 +1572,42 @@ export function LibraryPage({ onOpenDiscover }: { onOpenDiscover: () => void }) 
       </div>
 
       {libNotice && (
-        <div className="flex items-center justify-between rounded-xl border border-indigo-500/30 bg-indigo-500/10 px-4 py-2 text-sm text-indigo-200">
-          <span>{libNotice}</span>
-          <button onClick={() => setLibNotice('')} className="text-indigo-300 hover:text-white">
-            <X className="h-4 w-4" />
-          </button>
+        <div className="rounded-xl border border-indigo-500/30 bg-indigo-500/10 px-4 py-2.5 text-sm text-indigo-200 space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <span>{libNotice}</span>
+            <button
+              onClick={() => {
+                setLibNotice('')
+                setMissingGrabbedList([])
+              }}
+              className="text-indigo-300 hover:text-white"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+          {missingGrabbedList.length > 0 && (
+            <div className="max-h-36 space-y-1 overflow-y-auto border-t border-indigo-500/20 pt-2 text-xs text-slate-200">
+              {missingGrabbedList.map((g, idx) => (
+                <div key={`${g.series_title}-${g.episode_key}-${idx}`} className="flex items-center justify-between gap-2">
+                  <span className="truncate">
+                    <strong className="text-emerald-300">[{g.series_title}]</strong>{' '}
+                    <span className="font-mono text-indigo-300">
+                      {typeof g.episode_key === 'number' ? `EP${g.episode_key}` : g.episode_key}
+                    </span>{' '}
+                    {g.title}
+                  </span>
+                  <span className="shrink-0 uppercase text-slate-400">{g.indexer}</span>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       )}
 
-      {libTab === 'auto' ? (
-        <AutoSubscribePanel />
-      ) : list.length === 0 ? (
+      {list.length === 0 ? (
         <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-slate-800 bg-slate-900/30 py-20 text-center">
           <Film className="mb-3 h-10 w-10 text-slate-600" />
-          <p className="text-slate-300">动漫库还是空的</p>
+          <p className="text-slate-300">动画库还是空的</p>
           <p className="mt-1 text-sm text-slate-500">去「发现 / Bangumi 搜索」添加你要追的番剧</p>
           <button
             onClick={onOpenDiscover}
@@ -1067,6 +1754,37 @@ export function LibraryPage({ onOpenDiscover }: { onOpenDiscover: () => void }) 
                       ))}
                     </select>
                   )}
+                </div>
+
+                {/* BD / Quality Filter Row */}
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="inline-flex w-16 shrink-0 items-center gap-1 text-slate-400">
+                    <Disc3 className="h-3.5 w-3.5" /> 画质/BD
+                  </span>
+                  <div className="flex flex-wrap gap-1">
+                    {(
+                      [
+                        { id: '', label: '全部画质' },
+                        { id: 'bd_completed', label: 'BD 终版' },
+                        { id: 'bd_upgradable', label: 'BD 可升阶' },
+                        { id: 'bd_searching', label: '待洗 BD' },
+                        { id: 'bd_only', label: '老番仅等 BD' },
+                        { id: 'web_only', label: '仅 WEB' },
+                      ] as const
+                    ).map((st) => (
+                      <button
+                        key={st.id || 'all-bd'}
+                        onClick={() => setFilterBdStatus(st.id)}
+                        className={`rounded-lg px-2.5 py-1 ${
+                          filterBdStatus === st.id
+                            ? 'bg-fuchsia-600 text-white'
+                            : 'bg-slate-800/80 text-slate-300 hover:bg-slate-700'
+                        }`}
+                      >
+                        {st.label}
+                      </button>
+                    ))}
+                  </div>
                 </div>
 
                 {/* Row 2: Broadcast Time */}
@@ -1341,6 +2059,17 @@ export function LibraryPage({ onOpenDiscover }: { onOpenDiscover: () => void }) 
                             {item.platform}
                           </span>
                         )}
+                        {(() => {
+                          const bdBadge = getBdBadge(item)
+                          if (!bdBadge) return null
+                          return (
+                            <span
+                              className={`rounded-md px-1.5 py-0.5 text-[10px] font-semibold backdrop-blur ${bdBadge.cls}`}
+                            >
+                              {bdBadge.label}
+                            </span>
+                          )
+                        })()}
                       </div>
                       {item.air_date && (
                         <span className="absolute bottom-2 left-2 rounded bg-black/65 px-1.5 py-0.5 text-[10px] text-slate-200 backdrop-blur">
@@ -1391,119 +2120,132 @@ export function LibraryPage({ onOpenDiscover }: { onOpenDiscover: () => void }) 
         </div>
       )}
 
-      {/* Batch Delete Confirmation Modal (does NOT close on outside backdrop click) */}
-      {deleteModalOpen && (
+      {deleteConfirmModal}
+
+      {/* Batch Edit Configuration Modal (does NOT close on outside backdrop click) */}
+      {batchEditModalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
           <div className="w-full max-w-md space-y-4 rounded-2xl border border-slate-700 bg-slate-900 p-6">
-            <div className="flex items-start gap-3">
-              <div className="rounded-xl bg-rose-500/15 p-2.5 text-rose-400">
-                <AlertTriangle className="h-5 w-5" />
-              </div>
-              <div>
-                <h3 className="text-lg font-bold text-white">
-                  确认删除已选的 {selectedSeriesIds.size} 部作品？
-                </h3>
-                <p className="mt-0.5 text-xs text-slate-400">
-                  其中共包含 {selectedIngestedCount} 个已入库剧集文件记录
-                </p>
-              </div>
+            <div>
+              <h3 className="text-lg font-bold text-white">
+                批量修改配置（已选 {selectedSeriesIds.size} 部作品）
+              </h3>
+              <p className="mt-0.5 text-xs text-slate-400">
+                仅修改下方你主动选择的项，留空项将保持各番剧原有设置不变
+              </p>
             </div>
 
-            {selectedSeriesItems.length > 0 && (
-              <div className="max-h-28 overflow-y-auto rounded-xl border border-slate-800 bg-slate-950/60 px-3 py-2 text-xs text-slate-300 space-y-1">
-                {selectedSeriesItems.slice(0, 12).map((s) => (
-                  <div key={s.id} className="flex items-center justify-between gap-2">
-                    <span className="truncate">{s.title}</span>
-                    <span className="shrink-0 text-slate-500">
-                      已入库 {s.episode_stats?.available || 0} 集
-                    </span>
-                  </div>
-                ))}
-                {selectedSeriesItems.length > 12 && (
-                  <p className="text-slate-500">… 另有 {selectedSeriesItems.length - 12} 部</p>
-                )}
-              </div>
-            )}
-
-            {deleteErr && (
+            {batchEditErr && (
               <div className="rounded-lg border border-rose-500/40 bg-rose-500/15 px-3 py-2 text-xs text-rose-300">
-                {deleteErr}
+                {batchEditErr}
               </div>
             )}
 
-            <div className="space-y-2.5 text-sm">
-              <label
-                className={`flex cursor-pointer items-start gap-3 rounded-xl border p-3 transition ${
-                  !deleteFilesChoice
-                    ? 'border-indigo-500 bg-indigo-500/10'
-                    : 'border-slate-800 bg-slate-950/60 hover:border-slate-700'
-                }`}
-              >
-                <input
-                  type="radio"
-                  name="delete_mode"
-                  checked={!deleteFilesChoice}
-                  onChange={() => setDeleteFilesChoice(false)}
-                  className="mt-0.5 accent-indigo-500"
-                />
-                <div>
-                  <p className="font-medium text-white">仅删除条目（保留媒体文件）</p>
-                  <p className="mt-0.5 text-xs text-slate-400">
-                    仅从动漫库移除订阅与剧集记录，硬盘或网盘上的已入库文件完好保留
-                  </p>
-                </div>
+            <div className="space-y-3 text-sm">
+              <label className="block">
+                <span className="text-xs text-slate-400">一键套用订阅预设（覆盖下载器 / 字幕组 / BD 设置）</span>
+                <select
+                  value={batchEditPresetId}
+                  onChange={(e) => setBatchEditPresetId(e.target.value)}
+                  className="mt-1 w-full rounded-lg border border-indigo-500/40 bg-slate-950 px-3 py-2 text-white"
+                >
+                  <option value="">（不套用预设）</option>
+                  {(presetsQuery.data || []).map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name}
+                    </option>
+                  ))}
+                </select>
               </label>
 
-              <label
-                className={`flex cursor-pointer items-start gap-3 rounded-xl border p-3 transition ${
-                  deleteFilesChoice
-                    ? 'border-rose-500 bg-rose-500/10'
-                    : 'border-slate-800 bg-slate-950/60 hover:border-slate-700'
-                }`}
-              >
-                <input
-                  type="radio"
-                  name="delete_mode"
-                  checked={deleteFilesChoice}
-                  onChange={() => setDeleteFilesChoice(true)}
-                  className="mt-0.5 accent-rose-500"
-                />
-                <div>
-                  <p className="font-medium text-rose-300">同时删除文件（不可恢复）</p>
-                  <p className="mt-0.5 text-xs text-slate-400">
-                    删除订阅条目，并删除已入库记录对应的视频、同名 NFO/缩略图/字幕及清空后的番剧目录（不影响 qB 保种源目录）
-                  </p>
-                </div>
+              <div className="grid grid-cols-2 gap-3">
+                <label className="block">
+                  <span className="text-xs text-slate-400">追更开关</span>
+                  <select
+                    value={batchEditMonitored}
+                    onChange={(e) => setBatchEditMonitored(e.target.value as '' | 'true' | 'false')}
+                    className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 text-xs text-white"
+                  >
+                    <option value="">保持不变</option>
+                    <option value="true">开启追更</option>
+                    <option value="false">暂停追更</option>
+                  </select>
+                </label>
+
+                <label className="block">
+                  <span className="text-xs text-slate-400">下载途径</span>
+                  <select
+                    value={batchEditDownloader}
+                    onChange={(e) => setBatchEditDownloader(e.target.value as '' | 'p115' | 'qbittorrent')}
+                    className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 text-xs text-white"
+                  >
+                    <option value="">保持不变</option>
+                    <option value="p115">115 云端离线</option>
+                    <option value="qbittorrent">qBittorrent (BT)</option>
+                  </select>
+                </label>
+              </div>
+
+              <label className="block">
+                <span className="text-xs text-slate-400">追更与 BD 洗版模式</span>
+                <select
+                  value={batchEditMode}
+                  onChange={(e) => {
+                    const m = e.target.value as '' | 'web_only' | 'web_and_bd' | 'bd_only'
+                    setBatchEditMode(m)
+                    if (
+                      (m === 'web_and_bd' || m === 'bd_only') &&
+                      !batchEditBdRuleId &&
+                      (bdRulesQuery.data || [])[0]
+                    ) {
+                      setBatchEditBdRuleId(String((bdRulesQuery.data || [])[0].id))
+                    } else if (m === 'web_only') {
+                      setBatchEditBdRuleId('__clear__')
+                    }
+                  }}
+                  className="mt-1 w-full rounded-lg border border-fuchsia-500/40 bg-slate-950 px-3 py-2 text-white"
+                >
+                  <option value="">保持不变</option>
+                  <option value="web_only">仅追更 WEB（关闭 BD 洗版）</option>
+                  <option value="web_and_bd">追更 WEB + 完结后自动洗 BD 全集</option>
+                  <option value="bd_only">老番收藏：跳过 WEB，仅等 BD 全集</option>
+                </select>
+              </label>
+
+              <label className="block">
+                <span className="text-xs text-slate-400">绑定 BD 洗版规则</span>
+                <select
+                  value={batchEditBdRuleId}
+                  onChange={(e) => setBatchEditBdRuleId(e.target.value)}
+                  className="mt-1 w-full rounded-lg border border-fuchsia-500/40 bg-slate-950 px-3 py-2 text-white"
+                >
+                  <option value="">保持不变</option>
+                  <option value="__clear__">解除 BD 洗版规则绑定</option>
+                  {(bdRulesQuery.data || []).map((r) => (
+                    <option key={r.id} value={r.id}>
+                      {r.name}
+                    </option>
+                  ))}
+                </select>
               </label>
             </div>
 
             <div className="flex justify-end gap-2 pt-2">
               <button
-                onClick={() => setDeleteModalOpen(false)}
-                disabled={batchDeleteMut.isPending}
+                onClick={() => setBatchEditModalOpen(false)}
+                disabled={batchUpdateMut.isPending}
                 className="rounded-lg border border-slate-700 px-4 py-1.5 text-sm text-slate-300 hover:bg-slate-800"
               >
                 取消
               </button>
               <button
-                onClick={() =>
-                  batchDeleteMut.mutate({
-                    series_ids: Array.from(selectedSeriesIds),
-                    delete_files: deleteFilesChoice,
-                  })
-                }
-                disabled={batchDeleteMut.isPending}
-                className={`rounded-lg px-4 py-1.5 text-sm font-medium text-white disabled:opacity-50 ${
-                  deleteFilesChoice
-                    ? 'bg-rose-600 hover:bg-rose-500'
-                    : 'bg-indigo-600 hover:bg-indigo-500'
-                }`}
+                onClick={handleConfirmBatchEdit}
+                disabled={batchUpdateMut.isPending}
+                className="rounded-lg bg-indigo-600 px-4 py-1.5 text-sm font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
               >
-                {batchDeleteMut.isPending
-                  ? '删除中...'
-                  : deleteFilesChoice
-                    ? `确认删除条目和文件 (${selectedSeriesIds.size})`
-                    : `确认仅删除条目 (${selectedSeriesIds.size})`}
+                {batchUpdateMut.isPending
+                  ? '应用中...'
+                  : `应用到已选 (${selectedSeriesIds.size})`}
               </button>
             </div>
           </div>

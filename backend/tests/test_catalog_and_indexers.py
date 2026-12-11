@@ -528,6 +528,50 @@ async def test_auto_rss_poller_selects_best_and_deduplicates(tmp_path: Path) -> 
                 ).json()
                 assert len(second["grabbed"]) == 0
 
+                # 4. Active 'Search Missing Episodes' finds ep 01 via keyword search & skips grabbed ep 02
+                search_rss = """<?xml version="1.0" encoding="utf-8"?>
+                <rss version="2.0"><channel><title>DMHY</title>
+                  <item>
+                    <title>[LoliHouse] 葬送的芙莉莲 - 01 [WebRip 1080p][简繁内封]</title>
+                    <link>https://share.dmhy.org/topics/view/200</link>
+                    <enclosure url="magnet:?xt=urn:btih:5555555555555555555555555555555555555555" />
+                  </item>
+                  <item>
+                    <title>[LoliHouse] 葬送的芙莉莲 - 02 [WebRip 1080p][简繁内封]</title>
+                    <link>https://share.dmhy.org/topics/view/202</link>
+                    <enclosure url="magnet:?xt=urn:btih:3434343434343434343434343434343434343434" />
+                  </item>
+                </channel></rss>"""
+                mock.get("https://share.dmhy.org/topics/rss/rss.xml").mock(
+                    return_value=httpx.Response(200, text=search_rss)
+                )
+                miss_dry = (
+                    await client.post(
+                        f"/api/series/{series_id}/search-missing",
+                        params={"channels": "dmhy", "dry_run": True},
+                    )
+                ).json()
+                assert len(miss_dry["grabbed"]) == 1
+                assert miss_dry["grabbed"][0]["episode_key"] == 1
+
+                miss_all = (
+                    await client.post(
+                        "/api/series/search-missing-all",
+                        params={"channels": "dmhy", "dry_run": False},
+                    )
+                ).json()
+                assert miss_all["ok"] is True
+                assert miss_all["total_grabbed"] == 1
+                assert miss_all["grabbed"][0]["episode_key"] == 1
+                # Second call finds 0 missing episodes left
+                miss_again = (
+                    await client.post(
+                        "/api/series/search-missing-all",
+                        params={"channels": "dmhy", "dry_run": False},
+                    )
+                ).json()
+                assert miss_again["total_grabbed"] == 0
+
 
 @pytest.mark.asyncio
 async def test_settings_persistence_across_restart_and_custom_indexer_crud(tmp_path: Path) -> None:
@@ -1054,3 +1098,770 @@ async def test_auto_subscribe_rules_preview_execute_and_dedup(tmp_path: Path) ->
                 ids_after = (await client.get("/api/catalog/browse-ids")).json()
                 assert ids_after["total_unsubscribed"] == 2
                 assert set(ids_after["ids"]) == {400602, 700002}
+
+
+@pytest.mark.asyncio
+async def test_two_tier_subgroup_locking_and_upgrade_with_subtitle_cleanup(tmp_path: Path) -> None:
+    """Verify:
+    1. Multi-source fallback allowed when no preferred subgroup is available yet.
+    2. First-found top-priority preferred subgroup locks `series.locked_subgroup` uniformly.
+    3. Preferred release upgrades existing fallback episode (conflict_policy='overwrite')
+       and cleans up old fallback video + old external subtitles while keeping new subtitles."""
+    media_root = tmp_path / "media"
+    media_root.mkdir()
+    archive_zip = _build_sample_archive_zip(tmp_path / "dump-tier.zip")
+
+    wave1_rss = """<?xml version="1.0" encoding="utf-8"?>
+    <rss version="2.0"><channel><title>DMHY</title>
+      <item>
+        <title>[ANi] 葬送的芙莉莲 - 01 [1080P][WEB-DL][CHT]</title>
+        <link>https://share.dmhy.org/topics/view/301</link>
+        <enclosure url="magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" />
+      </item>
+      <item>
+        <title>[RandomGroup] 葬送的芙莉莲 - 01 [1080P][BDRip][HEVC 10bit]</title>
+        <link>https://share.dmhy.org/topics/view/302</link>
+        <enclosure url="magnet:?xt=urn:btih:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" />
+      </item>
+      <item>
+        <title>[TSDM] 葬送的芙莉莲 - 02 [1080P][WEB-DL][CHS]</title>
+        <link>https://share.dmhy.org/topics/view/303</link>
+        <enclosure url="magnet:?xt=urn:btih:cccccccccccccccccccccccccccccccccccccccc" />
+      </item>
+    </channel></rss>"""
+
+    wave2_rss = """<?xml version="1.0" encoding="utf-8"?>
+    <rss version="2.0"><channel><title>DMHY</title>
+      <item>
+        <title>[Nekomoe] 葬送的芙莉莲 - 01 [1080P][WebRip][简日内封]</title>
+        <link>https://share.dmhy.org/topics/view/304</link>
+        <enclosure url="magnet:?xt=urn:btih:dddddddddddddddddddddddddddddddddddddddd" />
+      </item>
+      <item>
+        <title>[LoliHouse] 葬送的芙莉莲 - 01 [1080P][WebRip][简繁内封]</title>
+        <link>https://share.dmhy.org/topics/view/305</link>
+        <enclosure url="magnet:?xt=urn:btih:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" />
+      </item>
+      <item>
+        <title>[Nekomoe] 葬送的芙莉莲 - 02 [1080P][WebRip][简日内封]</title>
+        <link>https://share.dmhy.org/topics/view/306</link>
+        <enclosure url="magnet:?xt=urn:btih:ffffffffffffffffffffffffffffffffffffffff" />
+      </item>
+    </channel></rss>"""
+
+    cfg = Settings(
+        database_url=f"sqlite+aiosqlite:///{tmp_path / 'tier.db'}",
+        media_root=media_root,
+        p115_auth_mode="cookie",
+        p115_cookies="UID=1",
+        p115_staging_cid=10000,
+        p115_check_mount_readiness=False,
+        anime_renamer_base_url="http://renamer.test/api",
+        enable_scheduler=False,
+    )
+    fake_115 = FakeP115Client()
+    downloader = P115Downloader(cfg, client=fake_115, task_list_cache_ttl=0.0)  # type: ignore[arg-type]
+
+    with respx.mock(assert_all_called=False) as mock:
+        mock.get("https://api.bgm.tv/v0/subjects/400602").mock(
+            return_value=httpx.Response(200, json={"id": 400602, "name": "葬送のフリーレン", "name_cn": "葬送的芙莉莲"})
+        )
+        dmhy_route = mock.get("https://share.dmhy.org/topics/rss/rss.xml").mock(
+            return_value=httpx.Response(200, text=wave1_rss)
+        )
+        ingest_route = mock.post("http://renamer.test/api/integration/ingest").mock(
+            return_value=httpx.Response(200, json={"job_id": "job-upg-1", "status": "queued"})
+        )
+
+        app = create_app(
+            cfg,
+            p115_downloader=downloader,
+            renamer_client=AnimeRenamerClient(cfg),
+            bgm_api_client=BangumiApiClient(cfg),
+            archive_importer=BgmArchiveImporter(cfg),
+            indexer_manager=IndexerManager(cfg),
+        )
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                await client.post(
+                    "/api/catalog/sync-archive",
+                    params={"local_zip_path": str(archive_zip), "async_mode": False},
+                )
+                preset = (
+                    await client.post(
+                        "/api/presets",
+                        json={
+                            "name": "两级字幕组测试预设",
+                            "downloader_type": "p115",
+                            "transfer_mode": "move",
+                            "preferred_subgroups": ["VCB-Studio", "LoliHouse", "Nekomoe"],
+                            "fallback_subgroups": ["ANi", "TSDM"],
+                        },
+                    )
+                ).json()
+                assert preset["fallback_subgroups"] == ["ANi", "TSDM"]
+
+                sub = (
+                    await client.post(
+                        "/api/series",
+                        json={"bangumi_id": 400602, "preset_id": preset["id"], "season": 1},
+                    )
+                ).json()
+                series_id = sub["id"]
+
+                # Wave 1: Multi-source fallback grabs EP1(ANi) and EP2(TSDM); RandomGroup rejected; locked_subgroup stays ""
+                res1 = (
+                    await client.post(
+                        f"/api/series/{series_id}/search-missing",
+                        params={"channels": "dmhy", "dry_run": False},
+                    )
+                ).json()
+                assert len(res1["grabbed"]) == 2
+                by_ep1 = {g["episode_key"]: g for g in res1["grabbed"]}
+                assert by_ep1[1]["subgroup"] == "ANi"
+                assert by_ep1[1]["subgroup_tier"] == "fallback"
+                assert by_ep1[2]["subgroup"] == "TSDM"
+                assert by_ep1[2]["subgroup_tier"] == "fallback"
+                assert res1["locked_subgroup"] == ""
+
+                # Simulate EP1 fallback finished & placed on disk with external subtitles (.sc.ass, .tc.ass)
+                season_dir = media_root / "115" / "library" / "anime" / "葬送的芙莉莲 (2023)" / "Season 01"
+                season_dir.mkdir(parents=True)
+                old_mp4 = season_dir / "葬送的芙莉莲 - S01E01 [1080p].mp4"
+                old_nfo = season_dir / "葬送的芙莉莲 - S01E01 [1080p].nfo"
+                old_sub_sc = season_dir / "葬送的芙莉莲 - S01E01 [1080p].sc.ass"
+                old_sub_tc = season_dir / "葬送的芙莉莲 - S01E01 [1080p].tc.ass"
+                old_mp4.write_bytes(b"old-fallback-video")
+                old_nfo.write_text("<episodedetails/>", encoding="utf-8")
+                old_sub_sc.write_text("old-sc-sub", encoding="utf-8")
+                old_sub_tc.write_text("old-tc-sub", encoding="utf-8")
+
+                ep1_task_id = by_ep1[1]["task_id"]
+                await client.post(
+                    "/api/hooks/anime-renamer",
+                    json={
+                        "job_id": "job-fb-1",
+                        "external_ref": ep1_task_id,
+                        "status": "done",
+                        "operation_id": "op-fb-1",
+                        "targets": [
+                            {
+                                "target_path": str(old_mp4),
+                                "category": "video",
+                                "status": "done",
+                                "season": 1,
+                                "episode": 1,
+                            },
+                            {
+                                "target_path": str(old_sub_sc),
+                                "category": "subtitle",
+                                "status": "done",
+                            },
+                        ],
+                    },
+                )
+
+                # Wave 2: LoliHouse (idx 1) + Nekomoe (idx 2) appear
+                # -> Locks `LoliHouse`, upgrades EP1 only, does NOT grab EP2 from Nekomoe!
+                dmhy_route.mock(return_value=httpx.Response(200, text=wave2_rss))
+                res2 = (
+                    await client.post(
+                        f"/api/series/{series_id}/search-missing",
+                        params={"channels": "dmhy", "dry_run": False},
+                    )
+                ).json()
+                assert res2["locked_subgroup"] == "LoliHouse"
+                assert len(res2["grabbed"]) == 1
+                upg = res2["grabbed"][0]
+                assert upg["episode_key"] == 1
+                assert upg["subgroup"] == "LoliHouse"
+                assert upg["subgroup_tier"] == "preferred"
+                assert upg["is_upgrade"] is True
+
+                upg_task = (await client.get(f"/api/tasks/{upg['task_id']}")).json()
+                assert upg_task["conflict_policy"] == "overwrite"
+                assert upg_task["is_upgrade"] is True
+                assert str(old_mp4) in upg_task["replaces_file_paths"]
+
+                # Complete upgrade task through Anime Renamer -> new .mkv + new .chs.ass
+                fake_115.tasks[upg_task["info_hash"]].update({"status": 2, "percentDone": 100})
+                fake_115.folders[upg_task["staging_folder_cid"]] = [{"fid": 10, "n": "loli_01.mkv"}]
+                await client.post(f"/api/tasks/{upg_task['id']}/poll")
+                assert ingest_route.called
+
+                new_mkv = season_dir / "葬送的芙莉莲 - S01E01 [1080p].mkv"
+                new_sub_chs = season_dir / "葬送的芙莉莲 - S01E01 [1080p].chs.ass"
+                new_mkv.write_bytes(b"new-preferred-video")
+                new_sub_chs.write_text("new-chs-sub", encoding="utf-8")
+
+                await client.post(
+                    "/api/hooks/anime-renamer",
+                    json={
+                        "job_id": "job-upg-1",
+                        "external_ref": upg_task["id"],
+                        "status": "done",
+                        "operation_id": "op-upg-1",
+                        "targets": [
+                            {
+                                "target_path": str(new_mkv),
+                                "category": "video",
+                                "status": "done",
+                                "season": 1,
+                                "episode": 1,
+                            },
+                            {
+                                "target_path": str(new_sub_chs),
+                                "category": "subtitle",
+                                "status": "done",
+                            },
+                        ],
+                    },
+                )
+
+                # Verify old fallback video, old NFO, and old external subtitles are cleaned up; new files kept!
+                assert not old_mp4.exists()
+                assert not old_nfo.exists()
+                assert not old_sub_sc.exists()
+                assert not old_sub_tc.exists()
+                assert new_mkv.exists()
+                assert new_sub_chs.exists()
+
+                detail_after = (await client.get(f"/api/series/{series_id}")).json()
+                assert detail_after["series"]["locked_subgroup"] == "LoliHouse"
+                ep1_after = next(e for e in detail_after["episodes"] if e["ep_number"] == 1)
+                assert ep1_after["subgroup"] == "LoliHouse"
+                assert ep1_after["subgroup_tier"] == "preferred"
+                assert ep1_after["file_path"] == str(new_mkv)
+
+
+@pytest.mark.asyncio
+async def test_allow_any_fallback_precedence_and_upgrade(tmp_path: Path) -> None:
+    """Verify allow_any_fallback option:
+    - When False: unconfigured groups are rejected.
+    - When True: configured fallback strictly beats unconfigured groups (even with higher score),
+      unconfigured groups fill episodes missing both preferred & configured fallback (stored as 'fallback'),
+      and later preferred releases upgrade them cleanly.
+    """
+    from app.services.parser.anime_parser import match_subgroup_tier
+
+    rules_strict = {
+        "preferred_subgroups": ["LoliHouse"],
+        "fallback_subgroups": ["ANi"],
+        "allow_any_fallback": False,
+    }
+    assert match_subgroup_tier("LoliHouse", rules_strict)[0] == "preferred"
+    assert match_subgroup_tier("ANi", rules_strict)[0] == "fallback"
+    assert match_subgroup_tier("RandomGroup", rules_strict)[0] == "rejected"
+
+    rules_open = {**rules_strict, "allow_any_fallback": True}
+    assert match_subgroup_tier("LoliHouse", rules_open)[0] == "preferred"
+    assert match_subgroup_tier("ANi", rules_open)[0] == "fallback"
+    assert match_subgroup_tier("RandomGroup", rules_open)[0] == "fallback_any"
+
+    archive_zip = _build_sample_archive_zip(tmp_path / "dump-anyfb.zip")
+    cfg = Settings(
+        database_url=f"sqlite+aiosqlite:///{tmp_path / 'anyfb.db'}",
+        media_root=tmp_path / "media",
+        p115_auth_mode="cookie",
+        p115_cookies="UID=1",
+        p115_staging_cid=10000,
+        p115_check_mount_readiness=False,
+        anime_renamer_base_url="http://anime-renamer:8080/api",
+        webhook_base_url="http://ani-radar:8000",
+        enable_scheduler=False,
+    )
+    fake_115 = FakeP115Client()
+    downloader = P115Downloader(cfg, client=fake_115, task_list_cache_ttl=0.0)  # type: ignore[arg-type]
+
+    wave1_rss = """<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel><title>DMHY</title>
+      <item>
+        <title>[ANi] 葬送的芙莉莲 - 01 [1080P][Baha][WEB-DL][CHS]</title>
+        <guid>anyfb-ani-01</guid>
+        <enclosure url="magnet:?xt=urn:btih:1010101010101010101010101010101010101010" type="application/x-bittorrent" />
+      </item>
+      <item>
+        <title>[RandomGroup] 葬送的芙莉莲 - 01 [2160P][WEB-DL][简日双语]</title>
+        <guid>anyfb-rand-01</guid>
+        <enclosure url="magnet:?xt=urn:btih:2020202020202020202020202020202020202020" type="application/x-bittorrent" />
+      </item>
+      <item>
+        <title>[RandomGroup] 葬送的芙莉莲 - 02 [1080P][WEB-DL][CHS]</title>
+        <guid>anyfb-rand-02</guid>
+        <enclosure url="magnet:?xt=urn:btih:3030303030303030303030303030303030303030" type="application/x-bittorrent" />
+      </item>
+    </channel></rss>
+    """
+    wave2_rss = """<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel><title>DMHY</title>
+      <item>
+        <title>[LoliHouse] 葬送的芙莉莲 - 02 [WebRip 1080p][简繁内封字幕]</title>
+        <guid>anyfb-loli-02</guid>
+        <enclosure url="magnet:?xt=urn:btih:4040404040404040404040404040404040404040" type="application/x-bittorrent" />
+      </item>
+    </channel></rss>
+    """
+
+    with respx.mock(assert_all_called=False) as mock:
+        mock.get("https://api.bgm.tv/v0/subjects/400602").mock(
+            return_value=httpx.Response(200, json={"id": 400602, "name": "葬送のフリーレン", "name_cn": "葬送的芙莉莲"})
+        )
+        dmhy_route = mock.get("https://share.dmhy.org/topics/rss/rss.xml").mock(
+            return_value=httpx.Response(200, text=wave1_rss)
+        )
+
+        app = create_app(
+            cfg,
+            p115_downloader=downloader,
+            renamer_client=AnimeRenamerClient(cfg),
+            bgm_api_client=BangumiApiClient(cfg),
+            archive_importer=BgmArchiveImporter(cfg),
+            indexer_manager=IndexerManager(cfg),
+        )
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                await client.post(
+                    "/api/catalog/sync-archive",
+                    params={"local_zip_path": str(archive_zip), "async_mode": False},
+                )
+                preset = (
+                    await client.post(
+                        "/api/presets",
+                        json={
+                            "name": "允许任意兜底测试预设",
+                            "downloader_type": "p115",
+                            "transfer_mode": "move",
+                            "preferred_subgroups": ["LoliHouse"],
+                            "fallback_subgroups": ["ANi"],
+                            "allow_any_fallback": True,
+                        },
+                    )
+                ).json()
+                assert preset["allow_any_fallback"] is True
+
+                sub = (
+                    await client.post(
+                        "/api/series",
+                        json={"bangumi_id": 400602, "preset_id": preset["id"], "season": 1},
+                    )
+                ).json()
+                series_id = sub["id"]
+
+                # Wave 1: EP1 chooses configured fallback ANi over higher-res RandomGroup;
+                # EP2 falls back to RandomGroup (stored as 'fallback').
+                res1 = (
+                    await client.post(
+                        f"/api/series/{series_id}/search-missing",
+                        params={"channels": "dmhy", "dry_run": False},
+                    )
+                ).json()
+                by_ep = {g["episode_key"]: g for g in res1["grabbed"]}
+                assert by_ep[1]["subgroup"] == "ANi"
+                assert by_ep[1]["subgroup_tier"] == "fallback"
+                assert by_ep[2]["subgroup"] == "RandomGroup"
+                assert by_ep[2]["subgroup_tier"] == "fallback"
+                assert res1["locked_subgroup"] == ""
+
+                # Wave 2: Preferred LoliHouse arrives for EP2 -> locks & upgrades RandomGroup EP2!
+                dmhy_route.mock(return_value=httpx.Response(200, text=wave2_rss))
+                res2 = (
+                    await client.post(
+                        f"/api/series/{series_id}/search-missing",
+                        params={"channels": "dmhy", "dry_run": False},
+                    )
+                ).json()
+                assert res2["locked_subgroup"] == "LoliHouse"
+                assert len(res2["grabbed"]) == 1
+                assert res2["grabbed"][0]["episode_key"] == 2
+                assert res2["grabbed"][0]["subgroup"] == "LoliHouse"
+                assert res2["grabbed"][0]["subgroup_tier"] == "preferred"
+                assert res2["grabbed"][0]["is_upgrade"] is True
+
+
+@pytest.mark.asyncio
+async def test_bd_upgrade_multi_rank_backoff_and_qb_cleanup(tmp_path: Path) -> None:
+    """End-to-end verification of:
+    1. Stepped backoff intervals by work age & empty checks.
+    2. Full-season batch only (rejects single-ep BD and partial Vol.1 01-03).
+    3. Keyword constraints with '|' OR syntax.
+    4. `bd_only` old-anime mode skips WEB grabbing.
+    5. Multi-rank BD upgrade: WEB -> LoliHouse BD (rank 1) -> VCB-Studio BD (rank 0, completed),
+       sending rule's `workflow_preset_id`, cleaning up stale subtitles/videos, and deleting
+       old qBittorrent torrents with `deleteFiles=true` after Anime Renamer confirms done.
+    """
+    from datetime import datetime, timezone
+
+    from app.services.indexers.bd_scanner import compute_bd_backoff_days
+    from app.services.parser.anime_parser import match_bd_release, parse_anime_title
+
+    now_ref = datetime(2026, 12, 11, tzinfo=timezone.utc)
+    assert compute_bd_backoff_days(air_date="2026-04-01", empty_checks=0, has_lower_bd=False, now=now_ref) == 3
+    assert compute_bd_backoff_days(air_date="2026-04-01", empty_checks=2, has_lower_bd=False, now=now_ref) == 6
+    assert compute_bd_backoff_days(air_date="2026-04-01", empty_checks=0, has_lower_bd=True, now=now_ref) == 7
+    assert compute_bd_backoff_days(air_date="2023-04-01", empty_checks=0, has_lower_bd=False, now=now_ref) == 30
+    assert compute_bd_backoff_days(air_date="2018-04-01", empty_checks=0, has_lower_bd=False, now=now_ref) == 90
+    assert compute_bd_backoff_days(air_date="2018-04-01", empty_checks=10, has_lower_bd=False, max_backoff_days=60, now=now_ref) == 60
+
+    rule_sample = {
+        "preferred_subgroups": ["VCB-Studio", "LoliHouse", "ReinForce"],
+        "allow_any_fallback": False,
+        "include_keywords": ["简|繁|CHS|CHT|字幕"],
+        "exclude_keywords": ["生肉", "720p"],
+        "preferred_resolutions": ["1080p", "2160p"],
+    }
+    # Reject single ep, partial vol, and raw without subtitle keyword
+    p_single = parse_anime_title("[VCB-Studio] Frieren - 01 [BDRip 1080p][CHS]")
+    assert match_bd_release("[VCB-Studio] Frieren - 01 [BDRip 1080p][CHS]", p_single, rule_sample, total_episodes=12)[0] is False
+    p_vol = parse_anime_title("[VCB-Studio] Frieren [01-03][BDRip 1080p][CHS]")
+    assert match_bd_release("[VCB-Studio] Frieren [01-03][BDRip 1080p][CHS]", p_vol, rule_sample, total_episodes=12)[0] is False
+    p_raw = parse_anime_title("[VCB-Studio] Frieren [01-12 Fin][BDRip 1080p]")
+    assert match_bd_release("[VCB-Studio] Frieren [01-12 Fin][BDRip 1080p]", p_raw, rule_sample, total_episodes=12)[0] is False
+    # Accept full batch with CHS
+    p_ok = parse_anime_title("[LoliHouse] Frieren [01-12 合集][BDRip 1080p][简繁内封字幕]")
+    ok, rank, grp, _, _ = match_bd_release(
+        "[LoliHouse] Frieren [01-12 合集][BDRip 1080p][简繁内封字幕]",
+        p_ok,
+        rule_sample,
+        total_episodes=12,
+    )
+    assert ok is True and rank == 1 and grp == "LoliHouse"
+
+    # Full closed-loop HTTP test with qBittorrent deletion + multi-rank BD wash
+    media_root = tmp_path / "media"
+    media_root.mkdir()
+    archive_zip = _build_sample_archive_zip(tmp_path / "dump-bd.zip")
+
+    old_web_hash = "1111111111111111111111111111111111111111"
+    loli_bd_hash = "2222222222222222222222222222222222222222"
+    vcb_bd_hash = "3333333333333333333333333333333333333333"
+
+    wave1_bd_rss = f"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel><title>DMHY</title>
+      <item>
+        <title>[LoliHouse] 葬送的芙莉莲 [01-28 合集][BDRip 1080p][简繁内封字幕]</title>
+        <guid>bd-loli-batch</guid>
+        <enclosure url="magnet:?xt=urn:btih:{loli_bd_hash}" type="application/x-bittorrent" />
+      </item>
+      <item>
+        <title>[ReinForce] 葬送的芙莉莲 [01-28 Fin][BDRip 1080p][CHS]</title>
+        <guid>bd-rf-batch</guid>
+        <enclosure url="magnet:?xt=urn:btih:4444444444444444444444444444444444444444" type="application/x-bittorrent" />
+      </item>
+    </channel></rss>"""
+
+    wave2_bd_rss = f"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel><title>DMHY</title>
+      <item>
+        <title>[VCB-Studio] 葬送的芙莉莲 [01-28 Complete][BDRip 1080p][简日双语字幕]</title>
+        <guid>bd-vcb-batch</guid>
+        <enclosure url="magnet:?xt=urn:btih:{vcb_bd_hash}" type="application/x-bittorrent" />
+      </item>
+    </channel></rss>"""
+
+    cfg = Settings(
+        database_url=f"sqlite+aiosqlite:///{tmp_path / 'bd.db'}",
+        media_root=media_root,
+        qb_base_url="http://qb.test:8080",
+        qb_username="admin",
+        qb_password="pwd",
+        qb_save_path="/downloads/ani-radar",
+        qb_relative_path="downloads/ani-radar",
+        anime_renamer_base_url="http://renamer.test/api",
+        webhook_base_url="http://ani-radar:8000",
+        enable_scheduler=False,
+    )
+
+    with respx.mock(assert_all_called=False) as mock:
+        mock.get("https://api.bgm.tv/v0/subjects/400602").mock(
+            return_value=httpx.Response(
+                200,
+                json={"id": 400602, "name": "葬送のフリーレン", "name_cn": "葬送的芙莉莲", "date": "2023-09-29"},
+            )
+        )
+        mock.post("http://qb.test:8080/api/v2/auth/login").mock(
+            return_value=httpx.Response(204, headers={"Set-Cookie": "QBT_SID_8080=sid-bd"})
+        )
+        mock.post("http://qb.test:8080/api/v2/torrents/add").mock(
+            return_value=httpx.Response(200, text="Ok.")
+        )
+        mock.get("http://qb.test:8080/api/v2/torrents/info").mock(
+            return_value=httpx.Response(
+                200, json=[{"name": "Frieren BD", "state": "stalledUP", "progress": 1.0}]
+            )
+        )
+        qb_delete_route = mock.post("http://qb.test:8080/api/v2/torrents/delete").mock(
+            return_value=httpx.Response(200, text="")
+        )
+        ingest_route = mock.post("http://renamer.test/api/integration/ingest").mock(
+            return_value=httpx.Response(200, json={"job_id": "job-bd-1", "status": "queued"})
+        )
+        dmhy_route = mock.get("https://share.dmhy.org/topics/rss/rss.xml").mock(
+            return_value=httpx.Response(200, text=wave1_bd_rss)
+        )
+
+        app = create_app(cfg)
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                await client.post(
+                    "/api/catalog/sync-archive",
+                    params={"local_zip_path": str(archive_zip), "async_mode": False},
+                )
+
+                # 1. Create BD upgrade rule with independent qB + workflow_preset_id + delete old qB
+                bd_rule = (
+                    await client.post(
+                        "/api/bd-rules",
+                        json={
+                            "name": "终极 BD 洗版",
+                            "preferred_subgroups": ["VCB-Studio", "LoliHouse", "ReinForce"],
+                            "allow_any_fallback": False,
+                            "include_keywords": ["简|繁|CHS|CHT|字幕"],
+                            "exclude_keywords": ["生肉"],
+                            "channels": ["dmhy"],
+                            "downloader_type": "qbittorrent",
+                            "transfer_mode": "hardlink",
+                            "target_dir": "library/bd",
+                            "workflow_preset_id": "wf-bd-specials",
+                            "delete_old_qb_torrents": True,
+                            "max_backoff_days": 90,
+                        },
+                    )
+                ).json()
+
+                # 2. Create `bd_only` preset bound to this BD rule & subscribe old anime
+                preset = (
+                    await client.post(
+                        "/api/presets",
+                        json={
+                            "name": "老番仅收BD",
+                            "downloader_type": "qbittorrent",
+                            "transfer_mode": "hardlink",
+                            "subscribe_mode": "bd_only",
+                            "bd_upgrade_rule_id": bd_rule["id"],
+                        },
+                    )
+                ).json()
+                assert preset["subscribe_mode"] == "bd_only"
+
+                sub = (
+                    await client.post(
+                        "/api/series",
+                        json={"bangumi_id": 400602, "preset_id": preset["id"], "season": 1},
+                    )
+                ).json()
+                series_id = sub["id"]
+                assert sub["bd_status"] == "searching"
+
+                # Verify `bd_only` skips WEB search-missing
+                skip_web = (await client.post(f"/api/series/{series_id}/search-missing")).json()
+                assert skip_web["grabbed"] == [] and "BD" in skip_web.get("skipped_reason", "")
+
+                # Seed a pre-existing WEB episode file + subtitle + qB hash to test WEB -> BD wash cleanup
+                season_dir = media_root / "library" / "bd" / "Frieren" / "Season 01"
+                season_dir.mkdir(parents=True)
+                old_web_mp4 = season_dir / "Frieren - S01E01.mp4"
+                old_web_sub = season_dir / "Frieren - S01E01.sc.ass"
+                old_web_mp4.write_bytes(b"old-web")
+                old_web_sub.write_text("old-web-sub", encoding="utf-8")
+
+                # Manually simulate an earlier qB WEB ingest on EP1
+                web_task = (
+                    await client.post(
+                        "/api/indexers/grab",
+                        json={
+                            "series_id": series_id,
+                            "title": "[ANi] 葬送的芙莉莲 - 01 [WEB-DL]",
+                            "magnet_url": f"magnet:?xt=urn:btih:{old_web_hash}",
+                        },
+                    )
+                ).json()
+                await client.post(
+                    "/api/hooks/anime-renamer",
+                    json={
+                        "job_id": "job-web-old",
+                        "external_ref": web_task["id"],
+                        "status": "done",
+                        "operation_id": "op-web-old",
+                        "targets": [
+                            {"target_path": str(old_web_mp4), "category": "video", "status": "done", "season": 1, "episode": 1},
+                        ],
+                    },
+                )
+
+                # 3. Wave 1 BD scan -> picks LoliHouse (rank 1) over ReinForce (rank 2)
+                bd_res1 = (await client.post(f"/api/series/{series_id}/search-bd")).json()
+                assert bd_res1["status"] == "grabbed"
+                assert bd_res1["grabbed"]["subgroup"] == "LoliHouse"
+                assert bd_res1["grabbed"]["bd_subgroup_rank"] == 1
+                loli_task_id = bd_res1["grabbed"]["task_id"]
+
+                # Poll -> triggers Anime Renamer with BD rule's workflow_preset_id
+                await client.post(f"/api/tasks/{loli_task_id}/poll")
+                sent_body = ingest_route.calls.last.request.read().decode("utf-8").replace(" ", "")
+                assert '"workflow_preset_id":"wf-bd-specials"' in sent_body
+                assert '"conflict_policy":"overwrite"' in sent_body
+
+                # Complete LoliHouse BD ingest -> cleans up old WEB file, subtitle, AND deletes old_web_hash in qB!
+                loli_mkv = season_dir / "Frieren - S01E01 [BDRip].mkv"
+                loli_sub = season_dir / "Frieren - S01E01 [BDRip].chs.ass"
+                loli_mkv.write_bytes(b"loli-bd")
+                loli_sub.write_text("loli-sub", encoding="utf-8")
+                await client.post(
+                    "/api/hooks/anime-renamer",
+                    json={
+                        "job_id": "job-bd-loli",
+                        "external_ref": loli_task_id,
+                        "status": "done",
+                        "operation_id": "op-bd-loli",
+                        "targets": [
+                            {"target_path": str(loli_mkv), "category": "video", "status": "done", "season": 1, "episode": 1},
+                            {"target_path": str(loli_sub), "category": "subtitle", "status": "done"},
+                        ],
+                    },
+                )
+                assert not old_web_mp4.exists()
+                assert not old_web_sub.exists()
+                assert loli_mkv.exists() and loli_sub.exists()
+                assert qb_delete_route.call_count == 1
+                del_body1 = qb_delete_route.calls.last.request.read().decode("utf-8")
+                assert old_web_hash in del_body1 and "deleteFiles=true" in del_body1
+
+                det1 = (await client.get(f"/api/series/{series_id}")).json()
+                assert det1["series"]["bd_status"] == "upgradable"
+                assert det1["series"]["bd_subgroup"] == "LoliHouse"
+                assert det1["series"]["bd_subgroup_rank"] == 1
+                assert det1["episodes"][0]["source_tier"] == "bd"
+
+                # 4. Wave 2: VCB-Studio (rank 0) arrives -> upgrades LoliHouse BD -> completed + deletes LoliHouse qB torrent!
+                dmhy_route.mock(return_value=httpx.Response(200, text=wave2_bd_rss))
+                bd_res2 = (await client.post(f"/api/series/{series_id}/search-bd")).json()
+                assert bd_res2["status"] == "grabbed"
+                assert bd_res2["grabbed"]["subgroup"] == "VCB-Studio"
+                assert bd_res2["grabbed"]["bd_subgroup_rank"] == 0
+                vcb_task_id = bd_res2["grabbed"]["task_id"]
+
+                vcb_mkv = season_dir / "Frieren - S01E01 [VCB].mkv"
+                vcb_mkv.write_bytes(b"vcb-bd")
+                await client.post(
+                    "/api/hooks/anime-renamer",
+                    json={
+                        "job_id": "job-bd-vcb",
+                        "external_ref": vcb_task_id,
+                        "status": "done",
+                        "operation_id": "op-bd-vcb",
+                        "targets": [
+                            {"target_path": str(vcb_mkv), "category": "video", "status": "done", "season": 1, "episode": 1},
+                        ],
+                    },
+                )
+                assert not loli_mkv.exists()
+                assert not loli_sub.exists()
+                assert vcb_mkv.exists()
+                assert qb_delete_route.call_count == 2
+                del_body2 = qb_delete_route.calls.last.request.read().decode("utf-8")
+                assert loli_bd_hash in del_body2 and "deleteFiles=true" in del_body2
+
+                det2 = (await client.get(f"/api/series/{series_id}")).json()
+                assert det2["series"]["bd_status"] == "completed"
+                assert det2["series"]["bd_subgroup"] == "VCB-Studio"
+                assert det2["series"]["bd_subgroup_rank"] == 0
+                assert det2["series"]["bd_next_check_at"] is None
+
+                # 5. Verify hide_subscribed catalog filter, batch-update series, and terminal task cleanup
+                browse_all = (await client.get("/api/catalog/browse")).json()
+                assert browse_all["total"] >= 1
+                browse_unsub = (
+                    await client.get("/api/catalog/browse", params={"hide_subscribed": True})
+                ).json()
+                assert all(it["id"] != 400602 for it in browse_unsub["items"])
+
+                bu_res = (
+                    await client.post(
+                        "/api/series/batch-update",
+                        json={
+                            "series_ids": [series_id],
+                            "monitored": False,
+                            "downloader_type": "p115",
+                        },
+                    )
+                ).json()
+                assert bu_res["updated_count"] == 1
+                det3 = (await client.get(f"/api/series/{series_id}")).json()
+                assert det3["series"]["monitored"] is False
+                assert det3["series"]["downloader_type"] == "p115"
+
+                clean_res = (await client.delete("/api/tasks/cleanup", params={"scope": "done"})).json()
+                assert clean_res["deleted_count"] >= 1
+
+
+@pytest.mark.asyncio
+async def test_subgroup_registry_alias_merging_pinyin_and_rss_harvesting(tmp_path: Path) -> None:
+    """Verify canonical alias merging, pinyin generation, alias-aware matcher,
+    and passive harvesting from indexer searches into /api/indexers/subgroups."""
+    from app.services.parser.anime_parser import match_subgroup_tier
+    from app.services.parser.subgroups import canonicalize_subgroup, compute_pinyin_keys
+
+    # 1. Alias merging & cross-alias matching
+    assert canonicalize_subgroup("Nekomoe kissaten") == "喵萌奶茶屋"
+    assert canonicalize_subgroup("SumiSora") == "澄空学园"
+    assert canonicalize_subgroup("VCB-S") == "VCB-Studio"
+    tier, matched, rank = match_subgroup_tier(
+        "Nekomoe kissaten", {"preferred_subgroups": ["喵萌奶茶屋"]}
+    )
+    assert tier == "preferred" and matched == "喵萌奶茶屋" and rank == 0
+
+    py, init = compute_pinyin_keys("喵萌奶茶屋", ("Nekomoe kissaten",))
+    assert "miaomengnaichawu" in py and "mmncw" in init
+
+    # 2. Passive harvesting via /api/indexers/search -> /api/indexers/subgroups
+    rss_xml = """<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel><title>DMHY</title>
+      <item>
+        <title>[Nekomoe kissaten&amp;LoliHouse] 葬送的芙莉莲 - 01 [1080P][CHS]</title>
+        <guid>sg-1</guid>
+        <enclosure url="magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" type="application/x-bittorrent" />
+      </item>
+      <item>
+        <title>[星尘新锐字幕组] 葬送的芙莉莲 - 02 [1080P][CHS]</title>
+        <guid>sg-2</guid>
+        <enclosure url="magnet:?xt=urn:btih:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" type="application/x-bittorrent" />
+      </item>
+      <item>
+        <title>[1080P] 葬送的芙莉莲 - 03 [WEB-DL]</title>
+        <guid>sg-3</guid>
+        <enclosure url="magnet:?xt=urn:btih:cccccccccccccccccccccccccccccccccccccccc" type="application/x-bittorrent" />
+      </item>
+    </channel></rss>"""
+
+    cfg = Settings(
+        database_url=f"sqlite+aiosqlite:///{tmp_path / 'subgroups.db'}",
+        media_root=tmp_path / "media",
+        enable_scheduler=False,
+    )
+
+    with respx.mock(assert_all_called=False) as mock:
+        mock.get("https://share.dmhy.org/topics/rss/rss.xml").mock(
+            return_value=httpx.Response(200, text=rss_xml)
+        )
+        app = create_app(cfg)
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                await client.get("/api/indexers/search", params={"q": "芙莉莲", "channels": "dmhy"})
+
+                sub_res = (await client.get("/api/indexers/subgroups", params={"scope": "web"})).json()
+                names = [it["name"] for it in sub_res["items"]]
+                # Merged: Nekomoe kissaten does NOT appear as a duplicate entry
+                assert "喵萌奶茶屋" in names
+                assert "Nekomoe kissaten" not in names
+                # Harvested brand-new Chinese group gets pinyin & initials automatically!
+                assert "星尘新锐字幕组" in names
+                new_grp = next(it for it in sub_res["items"] if it["name"] == "星尘新锐字幕组")
+                assert new_grp["source"] == "discovered"
+                assert "xingchen" in new_grp["pinyin"]
+                assert "xcxr" in new_grp["initials"]
+                # Noise tag rejected
+                assert "1080P" not in names

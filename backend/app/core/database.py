@@ -58,6 +58,48 @@ class DatabaseManager:
                             "ALTER TABLE download_tasks ADD COLUMN workflow_preset_id VARCHAR(64) DEFAULT ''"
                         )
                     )
+                if "subgroup" not in col_names:
+                    await conn.execute(
+                        text("ALTER TABLE download_tasks ADD COLUMN subgroup VARCHAR(128) DEFAULT ''")
+                    )
+                if "subgroup_tier" not in col_names:
+                    await conn.execute(
+                        text(
+                            "ALTER TABLE download_tasks ADD COLUMN subgroup_tier VARCHAR(16) DEFAULT ''"
+                        )
+                    )
+                if "is_upgrade" not in col_names:
+                    await conn.execute(
+                        text("ALTER TABLE download_tasks ADD COLUMN is_upgrade BOOLEAN DEFAULT 0")
+                    )
+                if "replaces_file_paths" not in col_names:
+                    await conn.execute(
+                        text(
+                            "ALTER TABLE download_tasks ADD COLUMN replaces_file_paths JSON DEFAULT '[]'"
+                        )
+                    )
+                if "upgrade_kind" not in col_names:
+                    await conn.execute(
+                        text(
+                            "ALTER TABLE download_tasks ADD COLUMN upgrade_kind VARCHAR(16) DEFAULT ''"
+                        )
+                    )
+                if "bd_subgroup_rank" not in col_names:
+                    await conn.execute(
+                        text("ALTER TABLE download_tasks ADD COLUMN bd_subgroup_rank INTEGER")
+                    )
+                if "replaces_qb_hashes" not in col_names:
+                    await conn.execute(
+                        text(
+                            "ALTER TABLE download_tasks ADD COLUMN replaces_qb_hashes JSON DEFAULT '[]'"
+                        )
+                    )
+                if "delete_old_qb_torrents" not in col_names:
+                    await conn.execute(
+                        text(
+                            "ALTER TABLE download_tasks ADD COLUMN delete_old_qb_torrents BOOLEAN DEFAULT 0"
+                        )
+                    )
 
                 bgm_cols = (await conn.execute(text("PRAGMA table_info(bgm_subjects)"))).fetchall()
                 bgm_col_names = {row[1] for row in bgm_cols}
@@ -78,6 +120,102 @@ class DatabaseManager:
                     await conn.execute(
                         text("ALTER TABLE series ADD COLUMN downloader_type VARCHAR(32) DEFAULT 'p115'")
                     )
+                if "locked_subgroup" not in series_col_names:
+                    await conn.execute(
+                        text("ALTER TABLE series ADD COLUMN locked_subgroup VARCHAR(128) DEFAULT ''")
+                    )
+                if "subscribe_mode" not in series_col_names:
+                    await conn.execute(
+                        text(
+                            "ALTER TABLE series ADD COLUMN subscribe_mode VARCHAR(16) DEFAULT 'web_only'"
+                        )
+                    )
+                if "bd_upgrade_rule_id" not in series_col_names:
+                    await conn.execute(
+                        text("ALTER TABLE series ADD COLUMN bd_upgrade_rule_id INTEGER")
+                    )
+                if "bd_status" not in series_col_names:
+                    await conn.execute(
+                        text(
+                            "ALTER TABLE series ADD COLUMN bd_status VARCHAR(16) DEFAULT 'disabled'"
+                        )
+                    )
+                if "bd_subgroup" not in series_col_names:
+                    await conn.execute(
+                        text("ALTER TABLE series ADD COLUMN bd_subgroup VARCHAR(128) DEFAULT ''")
+                    )
+                if "bd_subgroup_rank" not in series_col_names:
+                    await conn.execute(
+                        text("ALTER TABLE series ADD COLUMN bd_subgroup_rank INTEGER")
+                    )
+                if "bd_last_checked_at" not in series_col_names:
+                    await conn.execute(
+                        text("ALTER TABLE series ADD COLUMN bd_last_checked_at DATETIME")
+                    )
+                if "bd_next_check_at" not in series_col_names:
+                    await conn.execute(
+                        text("ALTER TABLE series ADD COLUMN bd_next_check_at DATETIME")
+                    )
+                if "bd_empty_checks" not in series_col_names:
+                    await conn.execute(
+                        text("ALTER TABLE series ADD COLUMN bd_empty_checks INTEGER DEFAULT 0")
+                    )
+
+                ep_cols = (await conn.execute(text("PRAGMA table_info(series_episodes)"))).fetchall()
+                ep_col_names = {row[1] for row in ep_cols}
+                if ep_col_names and "subgroup" not in ep_col_names:
+                    await conn.execute(
+                        text(
+                            "ALTER TABLE series_episodes ADD COLUMN subgroup VARCHAR(128) DEFAULT ''"
+                        )
+                    )
+                if ep_col_names and "subgroup_tier" not in ep_col_names:
+                    await conn.execute(
+                        text(
+                            "ALTER TABLE series_episodes ADD COLUMN subgroup_tier VARCHAR(16) DEFAULT ''"
+                        )
+                    )
+                if ep_col_names and "source_tier" not in ep_col_names:
+                    await conn.execute(
+                        text(
+                            "ALTER TABLE series_episodes ADD COLUMN source_tier VARCHAR(16) DEFAULT ''"
+                        )
+                    )
+                if ep_col_names and "qb_info_hash" not in ep_col_names:
+                    await conn.execute(
+                        text(
+                            "ALTER TABLE series_episodes ADD COLUMN qb_info_hash VARCHAR(128) DEFAULT ''"
+                        )
+                    )
+
+                preset_cols = (
+                    await conn.execute(text("PRAGMA table_info(subscription_presets)"))
+                ).fetchall()
+                preset_col_names = {row[1] for row in preset_cols}
+                if preset_col_names and "fallback_subgroups" not in preset_col_names:
+                    await conn.execute(
+                        text(
+                            "ALTER TABLE subscription_presets ADD COLUMN fallback_subgroups JSON DEFAULT '[]'"
+                        )
+                    )
+                if preset_col_names and "allow_any_fallback" not in preset_col_names:
+                    await conn.execute(
+                        text(
+                            "ALTER TABLE subscription_presets ADD COLUMN allow_any_fallback BOOLEAN DEFAULT 0"
+                        )
+                    )
+                if preset_col_names and "subscribe_mode" not in preset_col_names:
+                    await conn.execute(
+                        text(
+                            "ALTER TABLE subscription_presets ADD COLUMN subscribe_mode VARCHAR(16) DEFAULT 'web_only'"
+                        )
+                    )
+                if preset_col_names and "bd_upgrade_rule_id" not in preset_col_names:
+                    await conn.execute(
+                        text(
+                            "ALTER TABLE subscription_presets ADD COLUMN bd_upgrade_rule_id INTEGER"
+                        )
+                    )
 
                 auto_cols = (
                     await conn.execute(text("PRAGMA table_info(auto_subscribe_rules)"))
@@ -87,6 +225,18 @@ class DatabaseManager:
                     await conn.execute(
                         text(
                             "ALTER TABLE auto_subscribe_rules ADD COLUMN preferred_subgroups JSON DEFAULT '[]'"
+                        )
+                    )
+                if auto_col_names and "fallback_subgroups" not in auto_col_names:
+                    await conn.execute(
+                        text(
+                            "ALTER TABLE auto_subscribe_rules ADD COLUMN fallback_subgroups JSON DEFAULT '[]'"
+                        )
+                    )
+                if auto_col_names and "allow_any_fallback" not in auto_col_names:
+                    await conn.execute(
+                        text(
+                            "ALTER TABLE auto_subscribe_rules ADD COLUMN allow_any_fallback BOOLEAN DEFAULT 0"
                         )
                     )
                 # Clean up any orphaned series_episodes left over from before foreign_keys=ON

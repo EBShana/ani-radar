@@ -31,6 +31,7 @@ export interface CatalogBrowseParams {
   tag?: string
   min_score?: number | null
   hide_nsfw?: boolean
+  hide_subscribed?: boolean
   sort?: string
   page?: number
   page_size?: number
@@ -58,6 +59,8 @@ export interface CoverCrawlerStatus {
   interval_seconds: number
   total_subjects: number
   covered_subjects: number
+  no_cover_subjects?: number
+  processed_subjects?: number
   missing_subjects: number
   priority_queue_size: number
   crawled_this_session: number
@@ -78,6 +81,10 @@ export interface SeriesEpisode {
   status: 'missing' | 'grabbed' | 'available'
   file_path: string
   renamer_operation_id: string
+  subgroup?: string
+  subgroup_tier?: 'preferred' | 'fallback' | ''
+  source_tier?: 'web' | 'bd' | ''
+  qb_info_hash?: string
 }
 
 export interface SeriesItem {
@@ -101,6 +108,15 @@ export interface SeriesItem {
   mikan_bangumi_id: string
   search_keywords: string[]
   filter_rules: Record<string, unknown>
+  locked_subgroup?: string
+  subscribe_mode?: 'web_only' | 'web_and_bd' | 'bd_only'
+  bd_upgrade_rule_id?: number | null
+  bd_status?: 'disabled' | 'waiting_air' | 'searching' | 'upgradable' | 'completed' | 'dormant'
+  bd_subgroup?: string
+  bd_subgroup_rank?: number | null
+  bd_last_checked_at?: string | null
+  bd_next_check_at?: string | null
+  bd_empty_checks?: number
   episode_stats?: {
     total: number
     available: number
@@ -116,6 +132,16 @@ export interface SeriesItem {
   air_weekday?: number | null
   created_at?: string
   updated_at?: string
+}
+
+export interface KnownSubgroupItem {
+  name: string
+  aliases: string[]
+  category: 'web' | 'bd' | 'both' | string
+  source: 'builtin' | 'discovered' | string
+  seen_count: number
+  pinyin: string
+  initials: string
 }
 
 export interface ReleaseItem {
@@ -182,6 +208,11 @@ export interface DownloadTask {
   target_dir: string
   transfer_mode: string
   scrape?: boolean | null
+  subgroup?: string
+  subgroup_tier?: string
+  is_upgrade?: boolean
+  upgrade_kind?: '' | 'subgroup' | 'bd' | string
+  bd_subgroup_rank?: number | null
   status: string
   download_progress: number
   cloud_file_count: number
@@ -278,17 +309,44 @@ export interface SubscriptionPreset {
   conflict_policy: '' | 'skip' | 'overwrite' | 'suffix'
   channels: string[]
   preferred_subgroups: string[]
+  fallback_subgroups: string[]
+  allow_any_fallback: boolean
   include_keywords: string[]
   exclude_keywords: string[]
   preferred_resolutions: string[]
   preferred_languages: string[]
   min_size_mb: number | null
   max_size_mb: number | null
+  subscribe_mode: 'web_only' | 'web_and_bd' | 'bd_only'
+  bd_upgrade_rule_id: number | null
   created_at?: string
   updated_at?: string
 }
 
 export type SubscriptionPresetPayload = Omit<SubscriptionPreset, 'id' | 'created_at' | 'updated_at'>
+
+export interface BdUpgradeRule {
+  id: number
+  name: string
+  description: string
+  preferred_subgroups: string[]
+  allow_any_fallback: boolean
+  include_keywords: string[]
+  exclude_keywords: string[]
+  preferred_resolutions: string[]
+  channels: string[]
+  downloader_type: '' | 'p115' | 'qbittorrent'
+  transfer_mode: '' | 'move' | 'hardlink'
+  target_dir: string
+  workflow_preset_id: string
+  delete_old_qb_torrents: boolean
+  max_backoff_days: number
+  dormant_after_empty_checks: number
+  created_at?: string
+  updated_at?: string
+}
+
+export type BdUpgradeRulePayload = Omit<BdUpgradeRule, 'id' | 'created_at' | 'updated_at'>
 
 export interface AutoSubscribeRule {
   id: number
@@ -311,6 +369,8 @@ export interface AutoSubscribeRule {
   hide_nsfw: boolean
   preset_id: number | null
   preferred_subgroups: string[]
+  fallback_subgroups: string[]
+  allow_any_fallback: boolean
   max_per_run: number
   last_run_at: string | null
   last_matched_count: number
@@ -374,6 +434,7 @@ export const api = {
     if (params.tag) qs.set('tag', params.tag)
     if (params.min_score) qs.set('min_score', String(params.min_score))
     if (params.hide_nsfw !== undefined) qs.set('hide_nsfw', String(params.hide_nsfw))
+    if (params.hide_subscribed !== undefined) qs.set('hide_subscribed', String(params.hide_subscribed))
     if (params.sort) qs.set('sort', params.sort)
     qs.set('page', String(params.page || 1))
     qs.set('page_size', String(params.page_size || 64))
@@ -391,6 +452,7 @@ export const api = {
     if (params.tag) qs.set('tag', params.tag)
     if (params.min_score) qs.set('min_score', String(params.min_score))
     if (params.hide_nsfw !== undefined) qs.set('hide_nsfw', String(params.hide_nsfw))
+    if (params.hide_subscribed !== undefined) qs.set('hide_subscribed', String(params.hide_subscribed))
     if (params.sort) qs.set('sort', params.sort)
     qs.set('max_ids', String(maxIds))
     return request<{
@@ -416,6 +478,11 @@ export const api = {
     request<{ ok: boolean; status: CoverCrawlerStatus }>('/api/catalog/cover-crawler/stop', {
       method: 'POST',
     }),
+  resetNoCoverCrawler: (onlyNsfw = false) =>
+    request<{ ok: boolean; reset_count: number; status: CoverCrawlerStatus }>(
+      `/api/catalog/cover-crawler/reset-none?only_nsfw=${onlyNsfw}`,
+      { method: 'POST' },
+    ),
   reindexLocalArchive: () =>
     request<{ ok: boolean; message: string }>('/api/catalog/reindex-local-archive', {
       method: 'POST',
@@ -434,12 +501,16 @@ export const api = {
     target_dir?: string
     mikan_bangumi_id?: string
     filter_rules?: Record<string, unknown>
+    subscribe_mode?: '' | 'web_only' | 'web_and_bd' | 'bd_only'
+    bd_upgrade_rule_id?: number | null
   }) => request<SeriesItem>('/api/series', { method: 'POST', body: JSON.stringify(body) }),
   batchSubscribeSeries: (body: {
     bangumi_ids: number[]
     preset_id?: number | null
     season?: number
     filter_rules?: Record<string, unknown>
+    subscribe_mode?: '' | 'web_only' | 'web_and_bd' | 'bd_only'
+    bd_upgrade_rule_id?: number | null
   }) =>
     request<{
       ok: boolean
@@ -462,9 +533,28 @@ export const api = {
       deleted_dirs_count: number
       file_errors: string[]
     }>('/api/series/batch-delete', { method: 'POST', body: JSON.stringify(body) }),
+  batchUpdateSeries: (body: {
+    series_ids: number[]
+    apply_preset_id?: number | null
+    monitored?: boolean | null
+    downloader_type?: 'p115' | 'qbittorrent' | null
+    subscribe_mode?: 'web_only' | 'web_and_bd' | 'bd_only' | null
+    bd_upgrade_rule_id?: number | null
+    clear_bd_upgrade_rule?: boolean
+  }) =>
+    request<{ ok: boolean; updated_count: number }>('/api/series/batch-update', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
   updateSeries: (id: number, body: Record<string, unknown>) =>
     request<SeriesItem>(`/api/series/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
-  deleteSeries: (id: number) => request<{ ok: boolean }>(`/api/series/${id}`, { method: 'DELETE' }),
+  deleteSeries: (id: number, deleteFiles = false) =>
+    request<{
+      ok: boolean
+      deleted_files_count?: number
+      deleted_dirs_count?: number
+      file_errors?: string[]
+    }>(`/api/series/${id}?delete_files=${deleteFiles}`, { method: 'DELETE' }),
   searchSeriesReleases: (id: number, channels = 'mikan,dmhy,nyaa', keyword = '') =>
     request<{
       series_id: number
@@ -475,6 +565,48 @@ export const api = {
     }>(
       `/api/series/${id}/search?channels=${encodeURIComponent(channels)}&keyword=${encodeURIComponent(keyword)}`,
     ),
+  searchMissingForSeries: (id: number, dryRun = false) =>
+    request<{
+      series_id: number
+      series_title: string
+      aired_missing_count: number
+      searched_queries: string[]
+      checked_releases: number
+      grabbed: Array<{
+        series_id: number
+        series_title: string
+        episode_key: number | string
+        title: string
+        indexer: string
+        score: number
+        task_id?: string
+        task_status?: string
+      }>
+      errors: Record<string, string>
+      skipped_reason?: string
+    }>(`/api/series/${id}/search-missing?dry_run=${dryRun}`, { method: 'POST' }),
+  searchMissingAllSeries: (seriesIds?: number[], dryRun = false) =>
+    request<{
+      ok: boolean
+      dry_run: boolean
+      total_series_checked: number
+      searched_series_count: number
+      total_grabbed: number
+      grabbed: Array<{
+        series_id: number
+        series_title: string
+        episode_key: number | string
+        title: string
+        indexer: string
+        score: number
+        task_id?: string
+        task_status?: string
+      }>
+      errors: Record<string, string>
+    }>(`/api/series/search-missing-all?dry_run=${dryRun}`, {
+      method: 'POST',
+      body: JSON.stringify(seriesIds && seriesIds.length > 0 ? { series_ids: seriesIds } : {}),
+    }),
 
   // Indexers
   searchIndexers: (q: string, channels = 'mikan,dmhy,nyaa') =>
@@ -487,6 +619,10 @@ export const api = {
   latestIndexers: (channel = 'mikan', limit = 30) =>
     request<{ channel: string; total: number; items: ReleaseItem[] }>(
       `/api/indexers/latest?channel=${encodeURIComponent(channel)}&limit=${limit}`,
+    ),
+  listKnownSubgroups: (scope: 'all' | 'web' | 'bd' = 'all') =>
+    request<{ total: number; scope: string; items: KnownSubgroupItem[] }>(
+      `/api/indexers/subgroups?scope=${scope}`,
     ),
   grabRelease: (body: {
     series_id?: number | null
@@ -512,8 +648,22 @@ export const api = {
     }>(`/api/indexers/auto-poll?dry_run=${dryRun}`, { method: 'POST' }),
 
   // Tasks
-  listTasks: () => request<DownloadTask[]>('/api/tasks?limit=100'),
+  listTasks: () => request<DownloadTask[]>('/api/tasks?limit=150'),
   pollTask: (id: string) => request<DownloadTask>(`/api/tasks/${id}/poll`, { method: 'POST' }),
+  retryTask: (id: string) => request<DownloadTask>(`/api/tasks/${id}/retry`, { method: 'POST' }),
+  cleanupTasks: (scope: 'done' | 'failed' | 'terminal' = 'done') =>
+    request<{ ok: boolean; scope: string; deleted_count: number }>(
+      `/api/tasks/cleanup?scope=${scope}`,
+      { method: 'DELETE' },
+    ),
+  retryAllFailedTasks: () =>
+    request<{
+      ok: boolean
+      total_retried: number
+      succeeded_count: number
+      still_failed_count: number
+      tasks: DownloadTask[]
+    }>('/api/tasks/retry-failed', { method: 'POST' }),
   undoTask: (id: string) => request<{ ok: boolean }>(`/api/tasks/${id}/undo`, { method: 'POST' }),
 
   // 115 & Renamer
@@ -644,6 +794,33 @@ export const api = {
       total_subscribed: number
       results: Array<Record<string, unknown>>
     }>(`/api/auto-subscribe/run-all?dry_run=${dryRun}`, { method: 'POST' }),
+
+  // BD Upgrade Rules & BD Patrol
+  listBdRules: () => request<BdUpgradeRule[]>('/api/bd-rules'),
+  createBdRule: (body: BdUpgradeRulePayload) =>
+    request<BdUpgradeRule>('/api/bd-rules', { method: 'POST', body: JSON.stringify(body) }),
+  updateBdRule: (id: number, body: BdUpgradeRulePayload) =>
+    request<BdUpgradeRule>(`/api/bd-rules/${id}`, { method: 'PUT', body: JSON.stringify(body) }),
+  deleteBdRule: (id: number) =>
+    request<{ ok: boolean }>(`/api/bd-rules/${id}`, { method: 'DELETE' }),
+  scanDueBdUpgrades: (maxSeries = 5, dryRun = false) =>
+    request<{
+      promoted_from_waiting: number
+      due_checked: number
+      grabbed_count: number
+      results: Array<Record<string, unknown>>
+    }>(`/api/bd-rules/scan-due?max_series=${maxSeries}&dry_run=${dryRun}`, { method: 'POST' }),
+  searchSeriesBd: (seriesId: number, dryRun = false) =>
+    request<{
+      series_id: number
+      series_title: string
+      status: string
+      reason: string
+      grabbed: Record<string, unknown> | null
+      candidates_checked: number
+      next_check_at?: string | null
+      errors: Record<string, string>
+    }>(`/api/series/${seriesId}/search-bd?dry_run=${dryRun}`, { method: 'POST' }),
 }
 
 export function formatBytes(bytes: number): string {

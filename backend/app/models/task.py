@@ -76,6 +76,16 @@ class DownloadTask(Base):
     scrape: Mapped[bool | None] = mapped_column(Boolean, nullable=True, default=None)
     conflict_policy: Mapped[str] = mapped_column(String(32), default="")
 
+    # Two-tier subgroup & BD upgrade tracking
+    subgroup: Mapped[str] = mapped_column(String(128), default="")
+    subgroup_tier: Mapped[str] = mapped_column(String(16), default="")
+    is_upgrade: Mapped[bool] = mapped_column(Boolean, default=False)
+    upgrade_kind: Mapped[str] = mapped_column(String(16), default="")  # "" | "subgroup" | "bd"
+    bd_subgroup_rank: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    replaces_file_paths: Mapped[list[str]] = mapped_column(JSON, default=list)
+    replaces_qb_hashes: Mapped[list[str]] = mapped_column(JSON, default=list)
+    delete_old_qb_torrents: Mapped[bool] = mapped_column(Boolean, default=False)
+
     # Progress & state machine
     status: Mapped[TaskStatus] = mapped_column(
         String(32), default=TaskStatus.PENDING, index=True

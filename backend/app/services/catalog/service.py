@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
 from app.models.catalog import (
+    BdUpgradeRule,
     BgmEpisode,
     BgmRelation,
     BgmSubject,
@@ -27,6 +28,7 @@ from app.models.catalog import (
 from app.models.task import DownloadTask
 from app.services.catalog.archive_importer import _clean_studio, infer_region, upsert_fts_rows
 from app.services.catalog.bgm_api import BangumiApiClient
+from app.services.parser.anime_parser import parse_anime_title
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +47,8 @@ _VIDEO_EXTS = {
 _SIDECAR_EXTS = {
     ".nfo", ".jpg", ".jpeg", ".png", ".webp", ".ass", ".ssa", ".srt", ".sub", ".sup", ".vtt", ".idx"
 }
+_SUBTITLE_EXTS = {".ass", ".ssa", ".srt", ".sub", ".sup", ".vtt", ".idx"}
+_META_EXTS = {".nfo", ".jpg", ".jpeg", ".png", ".webp"}
 _SEASON_DIR_RE = re.compile(r"^(?:season\s*\d+|specials|sp)$", re.IGNORECASE)
 
 
@@ -522,6 +526,7 @@ class CatalogService:
         tag: str = "",
         min_score: float | None = None,
         hide_nsfw: bool = True,
+        hide_subscribed: bool = False,
         sort: str = "air_date_desc",
         page: int = 1,
         page_size: int = 24,
@@ -542,6 +547,8 @@ class CatalogService:
             hide_nsfw=hide_nsfw,
             sort=sort,
         )
+        if hide_subscribed:
+            conditions.append(BgmSubject.id.notin_(select(Series.bangumi_id)))
 
         count_stmt = select(func.count(BgmSubject.id))
         if conditions:
@@ -808,6 +815,8 @@ class CatalogService:
         mikan_bangumi_id: str = "",
         search_keywords: list[str] | None = None,
         filter_rules: dict[str, Any] | None = None,
+        subscribe_mode: str = "",
+        bd_upgrade_rule_id: int | None = None,
         skip_api_fetch: bool = False,
     ) -> Series:
         existing = (
@@ -859,6 +868,8 @@ class CatalogService:
         if preset is not None:
             preset_rules = {
                 "preferred_subgroups": list(preset.preferred_subgroups or []),
+                "fallback_subgroups": list(preset.fallback_subgroups or []),
+                "allow_any_fallback": bool(preset.allow_any_fallback),
                 "include_keywords": list(preset.include_keywords or []),
                 "exclude_keywords": list(preset.exclude_keywords or []),
                 "preferred_resolutions": list(preset.preferred_resolutions or []),
@@ -871,6 +882,22 @@ class CatalogService:
                 preset_rules["max_size_mb"] = preset.max_size_mb
 
         merged_rules = {**preset_rules, **(filter_rules or {})}
+
+        resolved_mode = subscribe_mode or (preset.subscribe_mode if preset else "") or "web_only"
+        resolved_bd_rule_id = (
+            bd_upgrade_rule_id
+            if bd_upgrade_rule_id is not None
+            else (preset.bd_upgrade_rule_id if preset else None)
+        )
+        if resolved_mode == "web_only" or resolved_bd_rule_id is None:
+            initial_bd_status = "disabled"
+            initial_bd_next: datetime | None = None
+        elif resolved_mode == "bd_only":
+            initial_bd_status = "searching"
+            initial_bd_next = datetime.now(timezone.utc)
+        else:
+            initial_bd_status = "waiting_air"
+            initial_bd_next = None
 
         series = Series(
             bangumi_id=bangumi_id,
@@ -895,12 +922,17 @@ class CatalogService:
             mikan_bangumi_id=mikan_bangumi_id,
             search_keywords=default_keywords,
             filter_rules=merged_rules,
+            subscribe_mode=resolved_mode,
+            bd_upgrade_rule_id=resolved_bd_rule_id,
+            bd_status=initial_bd_status,
+            bd_next_check_at=initial_bd_next,
         )
         session.add(series)
         await session.flush()
 
         # Populate main + SP episodes into SeriesEpisode
         seen_keys: set[tuple[int, int, int]] = set()
+        created_eps: list[SeriesEpisode] = []
         for ep in bgm_episodes:
             if ep.ep_type not in (0, 1):
                 continue
@@ -910,18 +942,26 @@ class CatalogService:
             if key in seen_keys:
                 continue
             seen_keys.add(key)
-            session.add(
-                SeriesEpisode(
-                    series_id=series.id,
-                    bgm_episode_id=ep.id,
-                    season=ep_season,
-                    ep_number=ep_num,
-                    ep_type=ep.ep_type,
-                    title=ep.name_cn or ep.name,
-                    air_date=ep.air_date,
-                    status=EpisodeStatus.MISSING,
-                )
+            ep_obj = SeriesEpisode(
+                series_id=series.id,
+                bgm_episode_id=ep.id,
+                season=ep_season,
+                ep_number=ep_num,
+                ep_type=ep.ep_type,
+                title=ep.name_cn or ep.name,
+                air_date=ep.air_date,
+                status=EpisodeStatus.MISSING,
             )
+            session.add(ep_obj)
+            created_eps.append(ep_obj)
+
+        # If `web_and_bd` and the anime already finished airing, promote straight to `searching`
+        if resolved_mode == "web_and_bd" and resolved_bd_rule_id is not None:
+            from app.services.indexers.bd_scanner import is_series_finished_airing
+
+            if is_series_finished_airing(series, created_eps):
+                series.bd_status = "searching"
+                series.bd_next_check_at = datetime.now(timezone.utc)
 
         await session.commit()
         await session.refresh(series)
@@ -978,17 +1018,24 @@ class CatalogService:
                 ep.status = EpisodeStatus.MISSING
                 ep.file_path = ""
                 ep.renamer_operation_id = ""
+                ep.subgroup = ""
+                ep.subgroup_tier = ""
             await session.commit()
             return len(eps)
 
-        # Map episode key -> target_path from ingested_targets
+        # Collect all newly produced target paths (videos + subtitles + sidecars) to protect them during upgrade cleanup
+        new_target_paths: set[Path] = set()
         ep_to_path: dict[tuple[int, int], str] = {}
         for target in task.ingested_targets or []:
             if str(target.get("status", "")).lower() not in ("", "done"):
                 continue
+            target_path = str(target.get("target_path") or "")
+            if target_path:
+                resolved_new = self._resolve_media_file_path(target_path)
+                if resolved_new is not None:
+                    new_target_paths.add(resolved_new)
             if str(target.get("category", "")).lower() not in ("", "video"):
                 continue
-            target_path = str(target.get("target_path") or "")
             s_val = target.get("season")
             e_val = target.get("episode")
             if s_val is not None and e_val is not None:
@@ -1007,6 +1054,19 @@ class CatalogService:
         if not ep_to_path:
             return 0
 
+        is_bd_task = (
+            task.upgrade_kind == "bd"
+            or parse_anime_title(task.source_title or "").source == "BDRip"
+        )
+        task_source_tier = "bd" if is_bd_task else "web"
+        new_qb_hash = (
+            (task.info_hash or "").strip().lower()
+            if task.downloader_type == "qbittorrent"
+            else ""
+        )
+
+        old_paths_to_cleanup: list[str] = list(task.replaces_file_paths or [])
+        extra_old_qb_hashes: list[str] = list(task.replaces_qb_hashes or [])
         updated = 0
         for (s_num, e_num), file_path in ep_to_path.items():
             ep_type = 1 if s_num == 0 else 0
@@ -1029,16 +1089,139 @@ class CatalogService:
                     status=EpisodeStatus.AVAILABLE,
                     file_path=file_path,
                     renamer_operation_id=task.renamer_operation_id,
+                    subgroup=task.subgroup or "",
+                    subgroup_tier=task.subgroup_tier or "",
+                    source_tier=task_source_tier,
+                    qb_info_hash=new_qb_hash,
                 )
                 session.add(ep)
             else:
+                if task.is_upgrade and ep.file_path:
+                    old_paths_to_cleanup.append(ep.file_path)
+                if task.is_upgrade and ep.qb_info_hash and ep.qb_info_hash.lower() != new_qb_hash:
+                    extra_old_qb_hashes.append(ep.qb_info_hash.lower())
                 ep.status = EpisodeStatus.AVAILABLE
                 ep.file_path = file_path or ep.file_path
                 ep.renamer_operation_id = task.renamer_operation_id
+                if task.subgroup:
+                    ep.subgroup = task.subgroup
+                if task.subgroup_tier:
+                    ep.subgroup_tier = task.subgroup_tier
+                if is_bd_task or not ep.source_tier:
+                    ep.source_tier = task_source_tier
+                if new_qb_hash:
+                    ep.qb_info_hash = new_qb_hash
             updated += 1
+
+        # Persist any newly discovered replaced qB hashes back onto task for orchestrator cleanup
+        if extra_old_qb_hashes:
+            task.replaces_qb_hashes = list(dict.fromkeys(extra_old_qb_hashes))
+
+        # Clean up superseded video files and stale external subtitles on upgrade
+        if task.is_upgrade and old_paths_to_cleanup:
+            removed = self._cleanup_replaced_episode_files(old_paths_to_cleanup, new_target_paths)
+            if removed > 0:
+                logger.info(
+                    "Upgrade cleanup for task=%s removed %d stale file(s)/subtitle(s)",
+                    task.id,
+                    removed,
+                )
+
+        # Update Series BD upgrade state machine when a BD release is ingested
+        if is_bd_task and updated > 0:
+            rule: BdUpgradeRule | None = None
+            if series.bd_upgrade_rule_id is not None:
+                rule = await session.get(BdUpgradeRule, series.bd_upgrade_rule_id)
+
+            eff_rank = task.bd_subgroup_rank
+            if eff_rank is None and rule is not None:
+                pref_groups = [g.strip().lower() for g in (rule.preferred_subgroups or []) if g.strip()]
+                sub_low = (task.subgroup or "").strip().lower()
+                eff_rank = 999
+                for idx, g_low in enumerate(pref_groups):
+                    if sub_low and g_low in sub_low:
+                        eff_rank = idx
+                        break
+
+            if task.subgroup:
+                series.bd_subgroup = task.subgroup
+            if eff_rank is not None and (
+                series.bd_subgroup_rank is None or eff_rank < series.bd_subgroup_rank
+            ):
+                series.bd_subgroup_rank = eff_rank
+
+            series.bd_empty_checks = 0
+            if series.bd_subgroup_rank == 0 or (
+                rule is not None and not (rule.preferred_subgroups or [])
+            ):
+                series.bd_status = "completed"
+                series.bd_next_check_at = None
+            elif rule is not None and series.subscribe_mode in ("web_and_bd", "bd_only"):
+                from app.services.indexers.bd_scanner import compute_next_bd_check_at
+
+                series.bd_status = "upgradable"
+                series.bd_next_check_at = compute_next_bd_check_at(series, rule)
 
         await session.commit()
         return updated
+
+    def _cleanup_replaced_episode_files(
+        self, old_paths: list[str], new_target_paths: set[Path]
+    ) -> int:
+        """Delete superseded fallback video files (when extension/name changed) and ANY stale
+        external subtitles belonging to the replaced episode that were not output by the upgrade."""
+        removed = 0
+        seen_old: set[Path] = set()
+        for raw in old_paths:
+            old_vp = self._resolve_media_file_path(raw)
+            if old_vp is None or old_vp in seen_old:
+                continue
+            seen_old.add(old_vp)
+            parent_dir = old_vp.parent
+            stem = old_vp.stem
+
+            # 1. Remove old video file if new preferred video has a different filename/extension
+            if old_vp not in new_target_paths and old_vp.exists() and old_vp.is_file():
+                try:
+                    old_vp.unlink()
+                    removed += 1
+                except OSError as exc:
+                    logger.warning("Failed to remove old fallback video %s: %s", old_vp, exc)
+
+            if not parent_dir.exists() or not parent_dir.is_dir():
+                continue
+
+            # 2. Remove stale external subtitles (ALWAYS checked) and old NFO/thumb (if video path changed)
+            video_changed = old_vp not in new_target_paths
+            try:
+                for sibling in list(parent_dir.iterdir()):
+                    if not sibling.is_file() or sibling == old_vp:
+                        continue
+                    try:
+                        sib_resolved = sibling.resolve()
+                    except OSError:
+                        continue
+                    if sib_resolved in new_target_paths:
+                        continue
+                    ext = sibling.suffix.lower()
+                    matches_stem = (
+                        sibling.stem == stem
+                        or sibling.name.startswith(f"{stem}.")
+                        or sibling.name.startswith(f"{stem}-thumb")
+                    )
+                    if not matches_stem:
+                        continue
+                    if ext in _SUBTITLE_EXTS or (video_changed and ext in _META_EXTS):
+                        try:
+                            sibling.unlink()
+                            removed += 1
+                        except OSError as exc:
+                            logger.warning(
+                                "Failed to remove stale fallback sidecar %s: %s", sibling, exc
+                            )
+            except OSError:
+                pass
+        return removed
 
     def _resolve_media_file_path(self, raw_path: str) -> Path | None:
         cleaned = (raw_path or "").strip()

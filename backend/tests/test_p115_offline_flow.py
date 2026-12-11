@@ -910,3 +910,43 @@ async def test_workflow_preset_integration_and_precedence(tmp_path: Path) -> Non
                 assert sent_json2["transfer_mode"] == "move"
                 assert sent_json2["scrape"] is True
                 assert sent_json2["conflict_policy"] == "overwrite"
+
+                # 4. Verify retry heals a failed task (e.g. stale deleted group_id) and re-triggers ingest
+                mock.post("http://renamer.test/api/integration/ingest").mock(
+                    side_effect=[
+                        httpx.Response(404, json={"detail": "指定的目录组不存在：group-old"}),
+                        httpx.Response(
+                            200,
+                            json={
+                                "job_id": "job-wf-retry",
+                                "status": "queued",
+                                "workflow_preset_id": "wf-115-move",
+                                "message": "queued",
+                            },
+                        ),
+                    ]
+                )
+                created3 = (
+                    await client.post(
+                        "/api/tasks/offline",
+                        json={
+                            "url": "magnet:?xt=urn:btih:cccccccccccccccccccccccccccccccccccccccc",
+                            "bangumi_id": 505550,
+                            "group_id": "group-old",
+                        },
+                    )
+                ).json()
+                fake_115.tasks[created3["info_hash"]].update({"status": 2, "percentDone": 100})
+                fake_115.folders[created3["staging_folder_cid"]] = [{"fid": 3, "n": "ep03.mp4"}]
+                failed3 = (await client.post(f"/api/tasks/{created3['id']}/poll")).json()
+                assert failed3["status"] == TaskStatus.FAILED.value
+                assert "group-old" in failed3["error_message"]
+
+                # Batch retry clears stale group_id from current settings ("") and succeeds!
+                retry_batch = (await client.post("/api/tasks/retry-failed")).json()
+                assert retry_batch["ok"] is True
+                assert retry_batch["total_retried"] == 1
+                assert retry_batch["succeeded_count"] == 1
+                assert retry_batch["tasks"][0]["status"] == TaskStatus.INGESTING.value
+                assert retry_batch["tasks"][0]["group_id"] == ""
+                assert retry_batch["tasks"][0]["renamer_job_id"] == "job-wf-retry"

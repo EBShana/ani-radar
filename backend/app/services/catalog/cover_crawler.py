@@ -6,7 +6,7 @@ from collections import deque
 from typing import Any
 
 import httpx
-from sqlalchemy import case, func, select
+from sqlalchemy import case, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
@@ -164,6 +164,28 @@ class CoverCrawler:
         except asyncio.CancelledError:
             raise
 
+    async def reset_no_cover_entries(
+        self, session: AsyncSession, *, only_nsfw: bool = False
+    ) -> int:
+        """Reset `__none__` sentinel entries back to empty so they will be re-crawled
+        (e.g., after configuring a Bangumi Access Token for NSFW subjects)."""
+        stmt = update(BgmSubject).where(BgmSubject.cover_url == NO_COVER_SENTINEL)
+        if only_nsfw:
+            stmt = stmt.where(BgmSubject.nsfw.is_(True))
+        stmt = stmt.values(cover_url="")
+        res = await session.execute(stmt)
+        await session.commit()
+        count = int(res.rowcount or 0)
+        logger.info(
+            "Reset %d __none__ cover entries for re-crawl (only_nsfw=%s)", count, only_nsfw
+        )
+        # Wake crawler immediately if running in idle sleep
+        if count > 0 and self.settings.bgm_cover_crawl_enabled:
+            if self.is_running:
+                await self.stop()
+            self.start()
+        return count
+
     async def get_status(self, session: AsyncSession) -> dict[str, Any]:
         total = int((await session.execute(select(func.count(BgmSubject.id)))).scalar_one())
         covered = int(
@@ -173,6 +195,15 @@ class CoverCrawler:
                         BgmSubject.cover_url != "",
                         BgmSubject.cover_url != NO_COVER_SENTINEL,
                         BgmSubject.cover_url.is_not(None),
+                    )
+                )
+            ).scalar_one()
+        )
+        no_cover = int(
+            (
+                await session.execute(
+                    select(func.count(BgmSubject.id)).where(
+                        BgmSubject.cover_url == NO_COVER_SENTINEL
                     )
                 )
             ).scalar_one()
@@ -192,6 +223,8 @@ class CoverCrawler:
             "interval_seconds": self.settings.bgm_cover_crawl_interval_seconds,
             "total_subjects": total,
             "covered_subjects": covered,
+            "no_cover_subjects": no_cover,
+            "processed_subjects": covered + no_cover,
             "missing_subjects": missing,
             "priority_queue_size": len(self._priority_queue),
             "crawled_this_session": self.crawled_this_session,

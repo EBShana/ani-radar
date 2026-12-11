@@ -181,9 +181,17 @@ class AutoSubscribeService:
         rule_subgroups = [
             s.strip() for s in (rule.preferred_subgroups or []) if s and s.strip()
         ]
-        rule_filter_override: dict[str, Any] | None = (
-            {"preferred_subgroups": rule_subgroups} if rule_subgroups else None
-        )
+        rule_fallbacks = [
+            s.strip() for s in (rule.fallback_subgroups or []) if s and s.strip()
+        ]
+        rule_filter_override: dict[str, Any] = {
+            "allow_any_fallback": bool(rule.allow_any_fallback),
+        }
+        if rule_subgroups:
+            rule_filter_override["preferred_subgroups"] = rule_subgroups
+        if rule_fallbacks:
+            rule_filter_override["fallback_subgroups"] = rule_fallbacks
+        final_override = rule_filter_override
 
         for sub in matches:
             try:
@@ -191,7 +199,7 @@ class AutoSubscribeService:
                     session,
                     bangumi_id=sub.id,
                     preset_id=rule.preset_id,
-                    filter_rules=rule_filter_override,
+                    filter_rules=final_override,
                 )
                 subscribed.append(
                     {

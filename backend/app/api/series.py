@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -7,15 +8,18 @@ from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import (
+    get_auto_rss_poller,
+    get_bd_scanner,
     get_catalog_service,
     get_cover_crawler,
     get_db_session,
     get_indexer_manager,
 )
-from app.models.catalog import BgmSubject, Series, SeriesEpisode
+from app.models.catalog import BgmSubject, Series, SeriesEpisode, SubscriptionPreset
 from app.schemas.catalog import (
     BatchDeleteSeriesRequest,
     BatchSubscribeSeriesRequest,
+    BatchUpdateSeriesRequest,
     SeriesEpisodeResponse,
     SeriesResponse,
     SubscribeSeriesRequest,
@@ -23,6 +27,8 @@ from app.schemas.catalog import (
 )
 from app.services.catalog.cover_crawler import CoverCrawler
 from app.services.catalog.service import CatalogService
+from app.services.indexers.auto_grabber import AutoRssPoller
+from app.services.indexers.bd_scanner import BdUpgradeScanner, is_series_finished_airing
 from app.services.indexers.manager import IndexerManager
 
 router = APIRouter(prefix="/api/series", tags=["series"])
@@ -50,6 +56,8 @@ async def subscribe_series(
             mikan_bangumi_id=body.mikan_bangumi_id,
             search_keywords=body.search_keywords,
             filter_rules=body.filter_rules,
+            subscribe_mode=body.subscribe_mode,
+            bd_upgrade_rule_id=body.bd_upgrade_rule_id,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -95,6 +103,8 @@ async def batch_subscribe_series(
                 season=body.season,
                 preset_id=body.preset_id,
                 filter_rules=body.filter_rules,
+                subscribe_mode=body.subscribe_mode,
+                bd_upgrade_rule_id=body.bd_upgrade_rule_id,
                 skip_api_fetch=True,
             )
             if not series.cover_url:
@@ -133,6 +143,116 @@ async def batch_delete_series(
     """Batch delete subscribed series, optionally deleting ingested local media files too."""
     return await catalog.delete_series_batch(
         session, body.series_ids, delete_files=body.delete_files
+    )
+
+
+@router.post("/batch-update")
+async def batch_update_series(
+    body: BatchUpdateSeriesRequest,
+    session: AsyncSession = Depends(get_db_session),
+) -> dict[str, Any]:
+    """Batch update monitored/downloader/BD upgrade mode & rule or apply a preset across selected series."""
+    unique_ids = list(dict.fromkeys(body.series_ids))
+    preset: SubscriptionPreset | None = None
+    if body.apply_preset_id is not None:
+        preset = await session.get(SubscriptionPreset, body.apply_preset_id)
+        if preset is None:
+            raise HTTPException(status_code=404, detail=f"未找到订阅预设 {body.apply_preset_id}")
+
+    rows = list(
+        (await session.execute(select(Series).where(Series.id.in_(unique_ids)))).scalars().all()
+    )
+    now_dt = datetime.now(timezone.utc)
+    updated_count = 0
+
+    for series in rows:
+        bd_touched = False
+        if preset is not None:
+            series.preset_id = preset.id
+            series.downloader_type = preset.downloader_type or series.downloader_type
+            series.transfer_mode = preset.transfer_mode or series.transfer_mode
+            if preset.target_dir:
+                series.target_dir = preset.target_dir
+            series.filter_rules = {
+                **(series.filter_rules or {}),
+                "preferred_subgroups": list(preset.preferred_subgroups or []),
+                "fallback_subgroups": list(preset.fallback_subgroups or []),
+                "allow_any_fallback": bool(preset.allow_any_fallback),
+                "include_keywords": list(preset.include_keywords or []),
+                "exclude_keywords": list(preset.exclude_keywords or []),
+                "preferred_resolutions": list(preset.preferred_resolutions or []),
+                "preferred_languages": list(preset.preferred_languages or []),
+                "channels": list(preset.channels or ["mikan", "dmhy", "nyaa"]),
+            }
+            series.subscribe_mode = preset.subscribe_mode or "web_only"
+            series.bd_upgrade_rule_id = preset.bd_upgrade_rule_id
+            bd_touched = True
+
+        if body.monitored is not None:
+            series.monitored = body.monitored
+        if body.downloader_type is not None:
+            series.downloader_type = body.downloader_type
+            series.transfer_mode = "hardlink" if body.downloader_type == "qbittorrent" else "move"
+        if body.subscribe_mode is not None:
+            series.subscribe_mode = body.subscribe_mode
+            bd_touched = True
+        if body.clear_bd_upgrade_rule:
+            series.bd_upgrade_rule_id = None
+            bd_touched = True
+        elif body.bd_upgrade_rule_id is not None:
+            series.bd_upgrade_rule_id = body.bd_upgrade_rule_id
+            bd_touched = True
+
+        if bd_touched:
+            if series.subscribe_mode == "web_only" or series.bd_upgrade_rule_id is None:
+                series.bd_status = "disabled"
+                series.bd_next_check_at = None
+            elif series.bd_subgroup_rank == 0:
+                series.bd_status = "completed"
+                series.bd_next_check_at = None
+            else:
+                eps = list(
+                    (
+                        await session.execute(
+                            select(SeriesEpisode).where(
+                                SeriesEpisode.series_id == series.id,
+                                SeriesEpisode.ep_type == 0,
+                            )
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                if is_series_finished_airing(series, eps, now_dt):
+                    series.bd_status = (
+                        "upgradable" if series.bd_subgroup_rank is not None else "searching"
+                    )
+                    series.bd_next_check_at = now_dt
+                else:
+                    series.bd_status = "waiting_air"
+                    series.bd_next_check_at = None
+
+        updated_count += 1
+
+    await session.commit()
+    return {"ok": True, "updated_count": updated_count}
+
+
+@router.post("/search-missing-all")
+async def search_missing_all_series(
+    dry_run: bool = Query(default=False, description="true 时仅预览命中结果，不实际提交下载"),
+    channels: str = Query(default="", description="可选，逗号分隔渠道，留空沿用番剧规则"),
+    body: dict[str, Any] | None = None,
+    session: AsyncSession = Depends(get_db_session),
+    poller: AutoRssPoller = Depends(get_auto_rss_poller),
+) -> dict[str, Any]:
+    """Actively search indexers for aired missing episodes across monitored (or specified) series."""
+    series_ids: list[int] | None = None
+    if body and isinstance(body.get("series_ids"), list) and body["series_ids"]:
+        series_ids = [int(x) for x in body["series_ids"]]
+    channel_list = [c.strip().lower() for c in channels.split(",") if c.strip()] or None
+    return await poller.search_missing_all(
+        session, series_ids=series_ids, channels=channel_list, dry_run=dry_run
     )
 
 
@@ -220,8 +340,56 @@ async def update_series(
         raise HTTPException(status_code=404, detail=f"未找到订阅番剧 {series_id}")
 
     updates = body.model_dump(exclude_unset=True)
+    clear_bd_rule = bool(updates.pop("clear_bd_upgrade_rule", False))
+    reset_bd_state = bool(updates.pop("reset_bd_state", False))
+
+    bd_config_touched = (
+        clear_bd_rule
+        or reset_bd_state
+        or "subscribe_mode" in updates
+        or "bd_upgrade_rule_id" in updates
+    )
     for field_name, value in updates.items():
         setattr(series, field_name, value)
+    if clear_bd_rule:
+        series.bd_upgrade_rule_id = None
+
+    if reset_bd_state:
+        series.bd_subgroup = ""
+        series.bd_subgroup_rank = None
+        series.bd_empty_checks = 0
+        series.bd_last_checked_at = None
+
+    if bd_config_touched:
+        if series.subscribe_mode == "web_only" or series.bd_upgrade_rule_id is None:
+            series.bd_status = "disabled"
+            series.bd_next_check_at = None
+        elif series.bd_subgroup_rank == 0 and not reset_bd_state:
+            series.bd_status = "completed"
+            series.bd_next_check_at = None
+        else:
+            eps = list(
+                (
+                    await session.execute(
+                        select(SeriesEpisode).where(
+                            SeriesEpisode.series_id == series.id,
+                            SeriesEpisode.ep_type == 0,
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            now_dt = datetime.now(timezone.utc)
+            if is_series_finished_airing(series, eps, now_dt):
+                series.bd_status = (
+                    "upgradable" if series.bd_subgroup_rank is not None else "searching"
+                )
+                series.bd_next_check_at = now_dt
+            else:
+                series.bd_status = "waiting_air"
+                series.bd_next_check_at = None
+
     await session.commit()
     await session.refresh(series)
 
@@ -282,3 +450,35 @@ async def search_series_releases(
         "errors": res["errors"],
         "items": [it.to_dict() for it in res["items"]],
     }
+
+
+@router.post("/{series_id}/search-missing")
+async def search_missing_single_series(
+    series_id: int,
+    dry_run: bool = Query(default=False, description="true 时仅预览，不提交下载"),
+    channels: str = Query(default="", description="可选，逗号分隔渠道"),
+    session: AsyncSession = Depends(get_db_session),
+    poller: AutoRssPoller = Depends(get_auto_rss_poller),
+) -> dict[str, Any]:
+    """Actively search indexers and grab aired missing episodes for one subscribed series."""
+    series = await session.get(Series, series_id)
+    if series is None:
+        raise HTTPException(status_code=404, detail=f"未找到订阅番剧 {series_id}")
+    channel_list = [c.strip().lower() for c in channels.split(",") if c.strip()] or None
+    return await poller.search_missing_for_series(
+        session, series, channels=channel_list, dry_run=dry_run
+    )
+
+
+@router.post("/{series_id}/search-bd")
+async def search_bd_single_series(
+    series_id: int,
+    dry_run: bool = Query(default=False, description="true 时仅预览命中全集 BD，不提交下载"),
+    session: AsyncSession = Depends(get_db_session),
+    scanner: BdUpgradeScanner = Depends(get_bd_scanner),
+) -> dict[str, Any]:
+    """Manually search indexers immediately for a qualifying full-season BD batch upgrade."""
+    series = await session.get(Series, series_id)
+    if series is None:
+        raise HTTPException(status_code=404, detail=f"未找到订阅番剧 {series_id}")
+    return await scanner.search_bd_for_series(session, series, dry_run=dry_run, force=True)

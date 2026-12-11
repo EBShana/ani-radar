@@ -187,31 +187,61 @@ class QBittorrentDownloader(BaseDownloader):
         if self.settings.qb_category:
             form_data["category"] = self.settings.qb_category
 
-        resp = await self._request("POST", "/api/v2/torrents/add", data=form_data)
-        body = resp.text.strip()
         added_ids: list[str] = []
-        raw_payload: Any = body
-
-        if body:
-            if body.startswith("{"):
-                # qBittorrent v5.3+ (WebAPI >= 2.16) returns JSON:
-                # {"added_torrent_ids":[...],"failure_count":0,"pending_count":0,"success_count":1}
-                try:
-                    parsed = json.loads(body)
-                except json.JSONDecodeError as exc:
-                    raise QBittorrentError(f"qBittorrent 添加任务返回异常 JSON: {body}") from exc
-                raw_payload = parsed
-                success_count = int(parsed.get("success_count", 0) or 0)
-                pending_count = int(parsed.get("pending_count", 0) or 0)
-                added_ids = [
-                    str(x).strip().lower()
-                    for x in (parsed.get("added_torrent_ids") or [])
-                    if str(x).strip()
-                ]
-                if success_count <= 0 and pending_count <= 0 and not added_ids:
+        raw_payload: Any = ""
+        try:
+            resp = await self._request("POST", "/api/v2/torrents/add", data=form_data)
+            body = resp.text.strip()
+            raw_payload = body
+            if body:
+                if body.startswith("{"):
+                    # qBittorrent v5.3+ (WebAPI >= 2.16) returns JSON:
+                    # {"added_torrent_ids":[...],"failure_count":0,"pending_count":0,"success_count":1}
+                    try:
+                        parsed = json.loads(body)
+                    except json.JSONDecodeError as exc:
+                        raise QBittorrentError(f"qBittorrent 添加任务返回异常 JSON: {body}") from exc
+                    raw_payload = parsed
+                    success_count = int(parsed.get("success_count", 0) or 0)
+                    pending_count = int(parsed.get("pending_count", 0) or 0)
+                    added_ids = [
+                        str(x).strip().lower()
+                        for x in (parsed.get("added_torrent_ids") or [])
+                        if str(x).strip()
+                    ]
+                    if success_count <= 0 and pending_count <= 0 and not added_ids:
+                        raise QBittorrentError(f"qBittorrent 添加任务被拒绝: {body}")
+                elif body.lower() != "ok.":
                     raise QBittorrentError(f"qBittorrent 添加任务被拒绝: {body}")
-            elif body.lower() != "ok.":
-                raise QBittorrentError(f"qBittorrent 添加任务被拒绝: {body}")
+        except QBittorrentError as exc:
+            # qBittorrent v5.3+ returns HTTP 409 Conflict when the torrent already exists in qB.
+            # If the torrent is already tracked in qB (by tag or info_hash), adopt it idempotently.
+            if "HTTP 409" not in str(exc):
+                raise
+            mag_hash = extract_magnet_info_hash(url)
+            existing_items: list[dict[str, Any]] = []
+            for query_params in (
+                {"tag": task_id},
+                ({"hashes": mag_hash.lower()} if mag_hash else None),
+            ):
+                if not query_params:
+                    continue
+                lookup = await self._request("GET", "/api/v2/torrents/info", params=query_params)
+                found = lookup.json()
+                if isinstance(found, list) and found:
+                    existing_items = found
+                    break
+            if not existing_items:
+                raise
+            existing_hash = str(existing_items[0].get("hash") or mag_hash).strip().lower()
+            if existing_hash:
+                added_ids = [existing_hash]
+            raw_payload = {"adopted_existing": True, "hash": existing_hash}
+            logger.info(
+                "Adopted existing qBittorrent torrent on HTTP 409 for task=%s hash=%s",
+                task_id,
+                existing_hash,
+            )
 
         info_hash = added_ids[0] if added_ids else extract_magnet_info_hash(url)
         raw_rel = self.settings.qb_relative_path.strip()
@@ -303,5 +333,29 @@ class QBittorrentDownloader(BaseDownloader):
         delete_empty_folder: bool = True,
         delete_task_record: bool = False,
     ) -> None:
-        # Never delete BT source files automatically so seeding continues uninterrupted!
+        # Never delete BT source files automatically on regular ingest so seeding continues uninterrupted!
         return None
+
+    async def delete_torrents(
+        self, hashes: list[str], *, delete_files: bool = True
+    ) -> dict[str, Any]:
+        """Remove old replaced torrents from qBittorrent (and optionally their downloaded files)."""
+        cleaned = [h.strip().lower() for h in hashes if h and h.strip()]
+        unique = list(dict.fromkeys(cleaned))
+        if not unique:
+            return {"ok": True, "deleted": 0, "hashes": []}
+        await self._request(
+            "POST",
+            "/api/v2/torrents/delete",
+            data={
+                "hashes": "|".join(unique),
+                "deleteFiles": "true" if delete_files else "false",
+            },
+        )
+        logger.info(
+            "Deleted %d old qBittorrent torrent(s) (deleteFiles=%s): %s",
+            len(unique),
+            delete_files,
+            unique,
+        )
+        return {"ok": True, "deleted": len(unique), "hashes": unique}

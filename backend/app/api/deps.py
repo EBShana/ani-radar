@@ -15,6 +15,7 @@ from app.services.catalog.service import CatalogService
 from app.services.downloaders.p115 import P115Downloader
 from app.services.downloaders.qbittorrent import QBittorrentDownloader
 from app.services.indexers.auto_grabber import AutoRssPoller
+from app.services.indexers.bd_scanner import BdUpgradeScanner
 from app.services.indexers.manager import IndexerManager
 from app.services.ingest.orchestrator import TaskOrchestrator
 from app.services.renamer.client import AnimeRenamerClient
@@ -72,3 +73,7 @@ def get_indexer_manager(request: Request) -> IndexerManager:
 
 def get_auto_rss_poller(request: Request) -> AutoRssPoller:
     return cast(AutoRssPoller, request.app.state.auto_rss_poller)
+
+
+def get_bd_scanner(request: Request) -> BdUpgradeScanner:
+    return cast(BdUpgradeScanner, request.app.state.bd_scanner)

@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Building2,
@@ -25,6 +25,12 @@ import {
   X,
 } from 'lucide-react'
 import { api, type BgmSubject } from '../api'
+import { useFeedback } from '../components/FeedbackProvider'
+import { TagListInput } from '../components/TagListInput'
+import {
+  COMMON_EXCLUDE_SUGGESTIONS,
+  useSubgroupSuggestions,
+} from '../hooks/useSubgroupSuggestions'
 
 const SEASONS = [
   { id: '', label: '全部季度' },
@@ -48,7 +54,65 @@ const WEEKDAYS = [
 const REGIONS = ['', '日本', '中国', '欧美', '韩国', '其他']
 const PLATFORMS = ['', 'TV', '剧场版', 'OVA', 'WEB']
 const PAGE_SIZE_STORAGE_KEY = 'ani_radar_discover_page_size'
+const DISCOVER_FILTERS_STORAGE_KEY = 'ani_radar_discover_filters_v1'
 const ALLOWED_PAGE_SIZES = [64, 128, 200] as const
+
+interface SavedDiscoverFilters {
+  q: string
+  year: string
+  season: string
+  weekday: number
+  platform: string
+  region: string
+  studio: string
+  tag: string
+  minScore: number
+  hideNsfw: boolean
+  hideSubscribed: boolean
+  sort: string
+  showFilters: boolean
+}
+
+const DEFAULT_DISCOVER_FILTERS: SavedDiscoverFilters = {
+  q: '',
+  year: '',
+  season: '',
+  weekday: 0,
+  platform: '',
+  region: '',
+  studio: '',
+  tag: '',
+  minScore: 0,
+  hideNsfw: true,
+  hideSubscribed: false,
+  sort: 'air_date_desc',
+  showFilters: true,
+}
+
+function loadSavedDiscoverFilters(): SavedDiscoverFilters {
+  try {
+    const raw = localStorage.getItem(DISCOVER_FILTERS_STORAGE_KEY)
+    if (!raw) return DEFAULT_DISCOVER_FILTERS
+    const parsed = JSON.parse(raw) as Partial<SavedDiscoverFilters>
+    return {
+      q: typeof parsed.q === 'string' ? parsed.q : '',
+      year: typeof parsed.year === 'string' ? parsed.year : '',
+      season: typeof parsed.season === 'string' ? parsed.season : '',
+      weekday: typeof parsed.weekday === 'number' ? parsed.weekday : 0,
+      platform: typeof parsed.platform === 'string' ? parsed.platform : '',
+      region: typeof parsed.region === 'string' ? parsed.region : '',
+      studio: typeof parsed.studio === 'string' ? parsed.studio : '',
+      tag: typeof parsed.tag === 'string' ? parsed.tag : '',
+      minScore: typeof parsed.minScore === 'number' ? parsed.minScore : 0,
+      hideNsfw: typeof parsed.hideNsfw === 'boolean' ? parsed.hideNsfw : true,
+      hideSubscribed: typeof parsed.hideSubscribed === 'boolean' ? parsed.hideSubscribed : false,
+      sort: typeof parsed.sort === 'string' ? parsed.sort : 'air_date_desc',
+      showFilters: typeof parsed.showFilters === 'boolean' ? parsed.showFilters : true,
+    }
+  } catch {
+    return DEFAULT_DISCOVER_FILTERS
+  }
+}
 
 function loadSavedPageSize(): number {
   try {
@@ -76,28 +140,58 @@ function buildPageNumbers(current: number, total: number): Array<number | 'ellip
   return pages
 }
 
-export function DiscoverPage() {
+export function DiscoverPage({
+  onOpenSeries,
+}: {
+  onOpenSeries?: (seriesId: number) => void
+} = {}) {
   const qc = useQueryClient()
+  const { toast } = useFeedback()
 
-  // Filter & Pagination state
-  const [searchInput, setSearchInput] = useState('')
-  const [q, setQ] = useState('')
-  const [year, setYear] = useState('')
-  const [season, setSeason] = useState('')
-  const [weekday, setWeekday] = useState<number>(0)
-  const [platform, setPlatform] = useState('')
-  const [region, setRegion] = useState('')
-  const [studio, setStudio] = useState('')
-  const [studioInput, setStudioInput] = useState('')
-  const [tag, setTag] = useState('')
-  const [tagInput, setTagInput] = useState('')
-  const [minScore, setMinScore] = useState<number>(0)
-  const [hideNsfw, setHideNsfw] = useState(true)
-  const [sort, setSort] = useState('air_date_desc')
+  // Filter & Pagination state (restored from localStorage)
+  const [initialFilters] = useState<SavedDiscoverFilters>(loadSavedDiscoverFilters)
+  const [searchInput, setSearchInput] = useState(initialFilters.q)
+  const [q, setQ] = useState(initialFilters.q)
+  const [year, setYear] = useState(initialFilters.year)
+  const [season, setSeason] = useState(initialFilters.season)
+  const [weekday, setWeekday] = useState<number>(initialFilters.weekday)
+  const [platform, setPlatform] = useState(initialFilters.platform)
+  const [region, setRegion] = useState(initialFilters.region)
+  const [studio, setStudio] = useState(initialFilters.studio)
+  const [studioInput, setStudioInput] = useState(initialFilters.studio)
+  const [tag, setTag] = useState(initialFilters.tag)
+  const [tagInput, setTagInput] = useState(initialFilters.tag)
+  const [minScore, setMinScore] = useState<number>(initialFilters.minScore)
+  const [hideNsfw, setHideNsfw] = useState(initialFilters.hideNsfw)
+  const [hideSubscribed, setHideSubscribed] = useState(initialFilters.hideSubscribed)
+  const [sort, setSort] = useState(initialFilters.sort)
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState<number>(loadSavedPageSize)
   const [jumpInput, setJumpInput] = useState('')
-  const [showFilters, setShowFilters] = useState(true)
+  const [showFilters, setShowFilters] = useState(initialFilters.showFilters)
+
+  useEffect(() => {
+    try {
+      const payload: SavedDiscoverFilters = {
+        q,
+        year,
+        season,
+        weekday,
+        platform,
+        region,
+        studio,
+        tag,
+        minScore,
+        hideNsfw,
+        hideSubscribed,
+        sort,
+        showFilters,
+      }
+      localStorage.setItem(DISCOVER_FILTERS_STORAGE_KEY, JSON.stringify(payload))
+    } catch {
+      // ignore storage errors
+    }
+  }, [q, year, season, weekday, platform, region, studio, tag, minScore, hideNsfw, hideSubscribed, sort, showFilters])
 
   // Batch subscribe selection mode
   const [batchMode, setBatchMode] = useState(false)
@@ -105,18 +199,26 @@ export function DiscoverPage() {
   const [selectingAllPages, setSelectingAllPages] = useState(false)
   const [batchModalOpen, setBatchModalOpen] = useState(false)
   const [batchPresetId, setBatchPresetId] = useState<string>('')
-  const [batchSubgroups, setBatchSubgroups] = useState('')
-  const [batchExcludeKws, setBatchExcludeKws] = useState('')
+  const [batchSubscribeMode, setBatchSubscribeMode] = useState<'web_only' | 'web_and_bd' | 'bd_only'>('web_only')
+  const [batchBdRuleId, setBatchBdRuleId] = useState<string>('')
+  const [batchSubgroups, setBatchSubgroups] = useState<string[]>([])
+  const [batchFallbackSubgroups, setBatchFallbackSubgroups] = useState<string[]>([])
+  const [batchAllowAnyFallback, setBatchAllowAnyFallback] = useState(false)
+  const [batchExcludeKws, setBatchExcludeKws] = useState<string[]>([])
   const [batchErr, setBatchErr] = useState('')
 
   // Modals & notifications
   const [detailId, setDetailId] = useState<number | null>(null)
   const [modalSubject, setModalSubject] = useState<BgmSubject | null>(null)
   const [selectedPresetId, setSelectedPresetId] = useState<string>('')
+  const [subscribeMode, setSubscribeMode] = useState<'web_only' | 'web_and_bd' | 'bd_only'>('web_only')
+  const [bdRuleId, setBdRuleId] = useState<string>('')
   const [tmdbId, setTmdbId] = useState('')
   const [subSeason, setSubSeason] = useState('1')
-  const [subgroups, setSubgroups] = useState('')
-  const [excludeKws, setExcludeKws] = useState('')
+  const [subgroups, setSubgroups] = useState<string[]>([])
+  const [fallbackSubgroups, setFallbackSubgroups] = useState<string[]>([])
+  const [allowAnyFallback, setAllowAnyFallback] = useState(false)
+  const [excludeKws, setExcludeKws] = useState<string[]>([])
   const [subErr, setSubErr] = useState('')
   const [notice, setNotice] = useState('')
 
@@ -124,6 +226,13 @@ export function DiscoverPage() {
     queryKey: ['presets'],
     queryFn: api.listPresets,
   })
+
+  const bdRulesQuery = useQuery({
+    queryKey: ['bd-rules'],
+    queryFn: api.listBdRules,
+  })
+
+  const webSubgroupSuggestions = useSubgroupSuggestions('web')
 
   const facetsQuery = useQuery({
     queryKey: ['catalog-facets'],
@@ -149,11 +258,12 @@ export function DiscoverPage() {
       tag,
       min_score: minScore || null,
       hide_nsfw: hideNsfw,
+      hide_subscribed: hideSubscribed,
       sort,
       page,
       page_size: pageSize,
     }),
-    [q, year, season, weekday, platform, studio, region, tag, minScore, hideNsfw, sort, page, pageSize],
+    [q, year, season, weekday, platform, studio, region, tag, minScore, hideNsfw, hideSubscribed, sort, page, pageSize],
   )
 
   const browseQuery = useQuery({
@@ -210,6 +320,15 @@ export function DiscoverPage() {
     onSuccess: () => qc.invalidateQueries({ queryKey: ['cover-crawler-status'] }),
   })
 
+  const resetNoneCrawlerMut = useMutation({
+    mutationFn: (onlyNsfw: boolean) => api.resetNoCoverCrawler(onlyNsfw),
+    onSuccess: (res) => {
+      setNotice(`已重置 ${res.reset_count} 部无图条目，后台封面爬虫已继续补图`)
+      qc.invalidateQueries({ queryKey: ['cover-crawler-status'] })
+    },
+    onError: (e) => setNotice(`重置失败: ${e instanceof Error ? e.message : String(e)}`),
+  })
+
   const subscribeMut = useMutation({
     mutationFn: api.subscribeSeries,
     onSuccess: (s) => {
@@ -218,14 +337,16 @@ export function DiscoverPage() {
       setTmdbId('')
       setSubSeason('1')
       setSubErr('')
-      setNotice(`已订阅「${s.title}」(BGM #${s.bangumi_id})`)
+      const msg = `已订阅「${s.title}」(BGM #${s.bangumi_id})`
+      setNotice(msg)
+      toast.success(msg)
       qc.invalidateQueries({ queryKey: ['series'] })
       qc.invalidateQueries({ queryKey: ['catalog-browse'] })
     },
     onError: (e) => {
       const msg = `订阅失败: ${e instanceof Error ? e.message : String(e)}`
       setSubErr(msg)
-      setNotice(msg)
+      toast.error(msg)
     },
   })
 
@@ -239,13 +360,16 @@ export function DiscoverPage() {
       const parts = [`批量订阅完成：新增 ${res.subscribed_count} 部`]
       if (res.skipped_count > 0) parts.push(`跳过已订阅 ${res.skipped_count} 部`)
       if (res.failed_count > 0) parts.push(`失败 ${res.failed_count} 部`)
-      setNotice(parts.join('，'))
+      const msg = parts.join('，')
+      setNotice(msg)
+      toast.success(msg)
       qc.invalidateQueries({ queryKey: ['series'] })
       qc.invalidateQueries({ queryKey: ['catalog-browse'] })
     },
     onError: (e) => {
       const msg = `批量订阅失败: ${e instanceof Error ? e.message : String(e)}`
       setBatchErr(msg)
+      toast.error(msg)
     },
   })
 
@@ -278,6 +402,7 @@ export function DiscoverPage() {
     setTagInput('')
     setMinScore(0)
     setHideNsfw(true)
+    setHideSubscribed(false)
     setSort('air_date_desc')
     setPage(1)
   }
@@ -293,11 +418,19 @@ export function DiscoverPage() {
     setSelectedPresetId(presetIdStr)
     const preset = (presetsQuery.data || []).find((p) => String(p.id) === presetIdStr)
     if (preset) {
-      setSubgroups((preset.preferred_subgroups || []).join(', '))
-      setExcludeKws((preset.exclude_keywords || []).join(', '))
+      setSubgroups([...(preset.preferred_subgroups || [])])
+      setFallbackSubgroups([...(preset.fallback_subgroups || [])])
+      setAllowAnyFallback(Boolean(preset.allow_any_fallback))
+      setExcludeKws([...(preset.exclude_keywords || [])])
+      setSubscribeMode(preset.subscribe_mode || 'web_only')
+      setBdRuleId(preset.bd_upgrade_rule_id ? String(preset.bd_upgrade_rule_id) : '')
     } else {
-      setSubgroups('')
-      setExcludeKws('')
+      setSubgroups([])
+      setFallbackSubgroups([])
+      setAllowAnyFallback(false)
+      setExcludeKws([])
+      setSubscribeMode('web_only')
+      setBdRuleId('')
     }
   }
 
@@ -305,11 +438,19 @@ export function DiscoverPage() {
     setBatchPresetId(presetIdStr)
     const preset = (presetsQuery.data || []).find((p) => String(p.id) === presetIdStr)
     if (preset) {
-      setBatchSubgroups((preset.preferred_subgroups || []).join(', '))
-      setBatchExcludeKws((preset.exclude_keywords || []).join(', '))
+      setBatchSubgroups([...(preset.preferred_subgroups || [])])
+      setBatchFallbackSubgroups([...(preset.fallback_subgroups || [])])
+      setBatchAllowAnyFallback(Boolean(preset.allow_any_fallback))
+      setBatchExcludeKws([...(preset.exclude_keywords || [])])
+      setBatchSubscribeMode(preset.subscribe_mode || 'web_only')
+      setBatchBdRuleId(preset.bd_upgrade_rule_id ? String(preset.bd_upgrade_rule_id) : '')
     } else {
-      setBatchSubgroups('')
-      setBatchExcludeKws('')
+      setBatchSubgroups([])
+      setBatchFallbackSubgroups([])
+      setBatchAllowAnyFallback(false)
+      setBatchExcludeKws([])
+      setBatchSubscribeMode('web_only')
+      setBatchBdRuleId('')
     }
   }
 
@@ -405,21 +546,17 @@ export function DiscoverPage() {
 
   function handleConfirmBatchSubscribe() {
     if (selectedIds.size === 0) return
-    const subs = batchSubgroups
-      .split(/[,，]/)
-      .map((s) => s.trim())
-      .filter(Boolean)
-    const excs = batchExcludeKws
-      .split(/[,，]/)
-      .map((s) => s.trim())
-      .filter(Boolean)
     batchSubscribeMut.mutate({
       bangumi_ids: Array.from(selectedIds),
       preset_id: batchPresetId ? Number(batchPresetId) : null,
       season: 1,
+      subscribe_mode: batchSubscribeMode,
+      bd_upgrade_rule_id: batchSubscribeMode === 'web_only' ? null : batchBdRuleId ? Number(batchBdRuleId) : null,
       filter_rules: {
-        preferred_subgroups: subs,
-        exclude_keywords: excs,
+        preferred_subgroups: batchSubgroups,
+        fallback_subgroups: batchFallbackSubgroups,
+        allow_any_fallback: batchAllowAnyFallback,
+        exclude_keywords: batchExcludeKws,
       },
     })
   }
@@ -431,17 +568,27 @@ export function DiscoverPage() {
       preset_id: selectedPresetId ? Number(selectedPresetId) : null,
       tmdb_id: tmdbId.trim() ? Number(tmdbId.trim()) : null,
       season: Number(subSeason) || 1,
+      subscribe_mode: subscribeMode,
+      bd_upgrade_rule_id: subscribeMode === 'web_only' ? null : bdRuleId ? Number(bdRuleId) : null,
       filter_rules: {
-        preferred_subgroups: subgroups.split(/[,，]/).map((s) => s.trim()).filter(Boolean),
-        exclude_keywords: excludeKws.split(/[,，]/).map((s) => s.trim()).filter(Boolean),
+        preferred_subgroups: subgroups,
+        fallback_subgroups: fallbackSubgroups,
+        allow_any_fallback: allowAnyFallback,
+        exclude_keywords: excludeKws,
       },
     })
   }
 
   const crawler = crawlerQuery.data
-  const coverPct =
+  const processedSubjects =
+    crawler?.processed_subjects ??
+    (crawler ? crawler.total_subjects - crawler.missing_subjects : 0)
+  const noCoverSubjects =
+    crawler?.no_cover_subjects ??
+    Math.max(0, processedSubjects - (crawler?.covered_subjects ?? 0))
+  const scanPct =
     crawler && crawler.total_subjects > 0
-      ? Math.round((crawler.covered_subjects / crawler.total_subjects) * 1000) / 10
+      ? Math.round((processedSubjects / crawler.total_subjects) * 1000) / 10
       : 0
 
   const browseData = browseQuery.data
@@ -460,6 +607,7 @@ export function DiscoverPage() {
   if (studio) activeFilterChips.push({ label: `制作公司: ${studio}`, clear: () => { setStudio(''); setStudioInput(''); setPage(1) } })
   if (tag) activeFilterChips.push({ label: `标签: ${tag}`, clear: () => { setTag(''); setTagInput(''); setPage(1) } })
   if (minScore) activeFilterChips.push({ label: `评分 ≥ ${minScore}`, clear: () => changeFilter(setMinScore, 0) })
+  if (hideSubscribed) activeFilterChips.push({ label: '隐藏已订阅', clear: () => changeFilter(setHideSubscribed, false) })
 
   const PaginationBar = ({ showBatchActions = false }: { showBatchActions?: boolean }) => (
     <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-800 bg-slate-900/60 px-4 py-2.5 text-xs">
@@ -627,67 +775,91 @@ export function DiscoverPage() {
         </div>
       </div>
 
-      {/* Gentle Background Cover Crawler Banner */}
+      {/* Gentle Background Cover Crawler Banner (compact when completed) */}
       {crawler && (
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-800 bg-slate-900/60 px-4 py-3 text-xs">
-          <div className="flex min-w-0 flex-1 flex-col gap-1.5">
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-800 bg-slate-900/60 px-4 py-2.5 text-xs">
+          <div className="flex min-w-0 flex-1 flex-col gap-1">
             <div className="flex flex-wrap items-center gap-2">
               <ImageIcon className="h-4 w-4 text-indigo-400" />
-              <span className="font-medium text-slate-200">
-                后台封面缓速爬取：
-                <strong className="ml-1 text-white">
-                  {crawler.covered_subjects.toLocaleString()}
-                </strong>{' '}
-                / {crawler.total_subjects.toLocaleString()} ({coverPct}%)
-              </span>
-              <span
-                className={`rounded-full px-2 py-0.5 text-[11px] ${
-                  crawler.running
-                    ? 'bg-emerald-500/20 text-emerald-300'
-                    : 'bg-slate-800 text-slate-400'
-                }`}
-              >
-                {crawler.running ? `运行中 · 间隔 ${crawler.interval_seconds}s` : '已暂停'}
-              </span>
+              {crawler.missing_subjects === 0 ? (
+                <span className="font-medium text-slate-200">
+                  封面扫描已完成 · 有图{' '}
+                  <strong className="text-emerald-300">
+                    {crawler.covered_subjects.toLocaleString()}
+                  </strong>{' '}
+                  / {crawler.total_subjects.toLocaleString()}
+                  {noCoverSubjects > 0 && (
+                    <span className="ml-1 text-slate-400">
+                      （无图/跳过 {noCoverSubjects.toLocaleString()}）
+                    </span>
+                  )}
+                </span>
+              ) : (
+                <>
+                  <span className="font-medium text-slate-200">
+                    后台封面补图：已扫描{' '}
+                    <strong className="text-white">{processedSubjects.toLocaleString()}</strong> /{' '}
+                    {crawler.total_subjects.toLocaleString()} ({scanPct}%) · 剩余{' '}
+                    <strong className="text-indigo-300">
+                      {crawler.missing_subjects.toLocaleString()}
+                    </strong>
+                  </span>
+                  <span
+                    className={`rounded-full px-2 py-0.5 text-[11px] ${
+                      crawler.running
+                        ? 'bg-emerald-500/20 text-emerald-300'
+                        : 'bg-slate-800 text-slate-400'
+                    }`}
+                  >
+                    {crawler.running ? `运行中 · ${crawler.interval_seconds}s` : '已暂停'}
+                  </span>
+                </>
+              )}
               {crawler.priority_queue_size > 0 && (
-                <span className="text-indigo-300">
-                  当前页优先队列: {crawler.priority_queue_size}
-                </span>
+                <span className="text-indigo-300">优先队列: {crawler.priority_queue_size}</span>
               )}
-              {crawler.last_subject_name && (
+              {crawler.missing_subjects > 0 && crawler.last_subject_name && (
                 <span className="truncate text-slate-400">
-                  最近补图: {crawler.last_subject_name}
+                  最近: {crawler.last_subject_name}
                 </span>
               )}
-            </div>
-            <div className="h-1.5 w-full max-w-md overflow-hidden rounded-full bg-slate-800">
-              <div
-                className="h-full rounded-full bg-gradient-to-r from-indigo-500 to-emerald-400 transition-all"
-                style={{ width: `${Math.min(100, coverPct)}%` }}
-              />
             </div>
             {crawler.last_error && <p className="text-amber-400">{crawler.last_error}</p>}
           </div>
 
-          <button
-            onClick={() => toggleCrawlerMut.mutate(crawler.running)}
-            disabled={toggleCrawlerMut.isPending}
-            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium ${
-              crawler.running
-                ? 'border border-amber-500/40 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20'
-                : 'bg-indigo-600 text-white hover:bg-indigo-500'
-            }`}
-          >
-            {crawler.running ? (
-              <>
-                <Pause className="h-3.5 w-3.5" /> 暂停后台补图
-              </>
-            ) : (
-              <>
-                <Play className="h-3.5 w-3.5" /> 启动后台补图
-              </>
+          <div className="flex items-center gap-2">
+            {noCoverSubjects > 0 && (
+              <button
+                onClick={() => resetNoneCrawlerMut.mutate(false)}
+                disabled={resetNoneCrawlerMut.isPending}
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-300 hover:bg-slate-800 hover:text-white disabled:opacity-50"
+                title="重置无图/跳过的条目，重新尝试向 Bangumi 拉取封面"
+              >
+                <RotateCcw className="h-3 w-3" /> 重爬无图
+              </button>
             )}
-          </button>
+            {crawler.missing_subjects > 0 && (
+              <button
+                onClick={() => toggleCrawlerMut.mutate(crawler.running)}
+                disabled={toggleCrawlerMut.isPending}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium ${
+                  crawler.running
+                    ? 'border border-amber-500/40 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20'
+                    : 'bg-indigo-600 text-white hover:bg-indigo-500'
+                }`}
+              >
+                {crawler.running ? (
+                  <>
+                    <Pause className="h-3.5 w-3.5" /> 暂停补图
+                  </>
+                ) : (
+                  <>
+                    <Play className="h-3.5 w-3.5" /> 继续补图
+                  </>
+                )}
+              </button>
+            )}
+          </div>
         </div>
       )}
 
@@ -859,7 +1031,7 @@ export function DiscoverPage() {
                 <option value={8.5}>评分 ≥ 8.5</option>
               </select>
 
-              <label className="ml-1 inline-flex items-center gap-1.5 text-slate-300">
+              <label className="ml-1 inline-flex items-center gap-1.5 text-slate-300 cursor-pointer">
                 <input
                   type="checkbox"
                   checked={hideNsfw}
@@ -867,6 +1039,16 @@ export function DiscoverPage() {
                   className="h-3.5 w-3.5 rounded border-slate-600 bg-slate-950"
                 />
                 隐藏 NSFW
+              </label>
+
+              <label className="ml-1 inline-flex items-center gap-1.5 text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={hideSubscribed}
+                  onChange={(e) => changeFilter(setHideSubscribed, e.target.checked)}
+                  className="h-3.5 w-3.5 rounded border-slate-600 bg-slate-950 accent-emerald-500"
+                />
+                隐藏已订阅
               </label>
             </div>
 
@@ -1090,7 +1272,17 @@ export function DiscoverPage() {
                   <div className="mt-2 flex items-center justify-between gap-1 pt-1">
                     <span className="font-mono text-[10px] text-slate-500">#{sub.id}</span>
                     {sub.subscribed ? (
-                      <span className="text-[11px] text-emerald-400">已在库</span>
+                      sub.series_id && onOpenSeries ? (
+                        <button
+                          onClick={() => onOpenSeries(sub.series_id!)}
+                          className="rounded-md bg-emerald-500/15 px-2 py-0.5 text-[11px] font-medium text-emerald-300 hover:bg-emerald-500/30"
+                          title="点击跳转到动画库查看入库进度"
+                        >
+                          已在库 →
+                        </button>
+                      ) : (
+                        <span className="text-[11px] text-emerald-400">已在库</span>
+                      )
                     ) : batchMode ? (
                       <button
                         onClick={() => toggleSelectSubject(sub)}
@@ -1316,6 +1508,45 @@ export function DiscoverPage() {
                 </select>
               </label>
 
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <label className="block">
+                  <span className="text-xs text-slate-400">追更与 BD 洗版模式</span>
+                  <select
+                    value={subscribeMode}
+                    onChange={(e) => {
+                      const m = e.target.value as 'web_only' | 'web_and_bd' | 'bd_only'
+                      setSubscribeMode(m)
+                      if (m !== 'web_only' && !bdRuleId && (bdRulesQuery.data || [])[0]) {
+                        setBdRuleId(String((bdRulesQuery.data || [])[0].id))
+                      } else if (m === 'web_only') {
+                        setBdRuleId('')
+                      }
+                    }}
+                    className="mt-1 w-full rounded-lg border border-fuchsia-500/40 bg-slate-950 px-2.5 py-1.5 text-xs text-white"
+                  >
+                    <option value="web_only">仅追更 WEB</option>
+                    <option value="web_and_bd">追更 WEB + 完结洗 BD</option>
+                    <option value="bd_only">老番仅等 BD 全集</option>
+                  </select>
+                </label>
+                <label className="block">
+                  <span className="text-xs text-slate-400">绑定 BD 洗版规则</span>
+                  <select
+                    value={bdRuleId}
+                    disabled={subscribeMode === 'web_only'}
+                    onChange={(e) => setBdRuleId(e.target.value)}
+                    className="mt-1 w-full rounded-lg border border-fuchsia-500/40 bg-slate-950 px-2.5 py-1.5 text-xs text-white disabled:opacity-40"
+                  >
+                    <option value="">（不绑定）</option>
+                    {(bdRulesQuery.data || []).map((r) => (
+                      <option key={r.id} value={r.id}>
+                        {r.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+
               <div className="grid grid-cols-2 gap-3">
                 <label className="block">
                   <span className="text-xs text-slate-400">TMDB ID（可选）</span>
@@ -1337,23 +1568,60 @@ export function DiscoverPage() {
                   />
                 </label>
               </div>
-              <label className="block">
-                <span className="text-xs text-slate-400">偏好字幕组（选择预设自动填入，可按需修改，逗号分隔）</span>
-                <input
-                  value={subgroups}
-                  onChange={(e) => setSubgroups(e.target.value)}
-                  placeholder="选择上方预设自动填入"
-                  className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-white"
-                />
-              </label>
-              <label className="block">
-                <span className="text-xs text-slate-400">排除关键词（逗号分隔）</span>
-                <input
-                  value={excludeKws}
-                  onChange={(e) => setExcludeKws(e.target.value)}
-                  className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-white"
-                />
-              </label>
+              {subscribeMode === 'bd_only' ? (
+                <div className="rounded-lg border border-fuchsia-500/30 bg-fuchsia-500/10 px-3 py-2 text-xs text-fuchsia-200">
+                  已启用「老番仅等 BD 全集」模式：订阅后将跳过 WEB 单集追更，直接按所选 BD 洗版规则检索全集 BD。
+                </div>
+              ) : (
+                <>
+                  <div className="block">
+                    <span className="text-xs text-slate-400">首选字幕组（可拖动调顺位，首次命中即锁源）</span>
+                    <TagListInput
+                      value={subgroups}
+                      onChange={setSubgroups}
+                      tone="emerald"
+                      showRank
+                      suggestions={webSubgroupSuggestions}
+                      excludeValues={fallbackSubgroups}
+                      placeholder="点选或输入名称/拼音筛选"
+                      emptyText="选择预设自动填入，或点击 + 添加"
+                    />
+                  </div>
+                  <div className="block">
+                    <span className="text-xs text-slate-400">备选字幕组（可拖动排序，首选更新后自动替换）</span>
+                    <TagListInput
+                      value={fallbackSubgroups}
+                      onChange={setFallbackSubgroups}
+                      tone="amber"
+                      showRank
+                      suggestions={webSubgroupSuggestions}
+                      excludeValues={subgroups}
+                      placeholder="点选或输入名称/拼音筛选"
+                      emptyText="点击 + 添加备选字幕组"
+                    />
+                  </div>
+                  <label className="flex items-start gap-2 rounded-lg border border-amber-500/25 bg-amber-500/5 px-2.5 py-2 text-xs text-slate-200 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={allowAnyFallback}
+                      onChange={(e) => setAllowAnyFallback(e.target.checked)}
+                      className="mt-0.5 h-3.5 w-3.5 shrink-0 rounded accent-amber-500"
+                    />
+                    <span>搜索不到设置的备选字幕组时，允许任意其他通过过滤的字幕组作为备选</span>
+                  </label>
+                  <div className="block">
+                    <span className="text-xs text-slate-400">排除关键词</span>
+                    <TagListInput
+                      value={excludeKws}
+                      onChange={setExcludeKws}
+                      tone="rose"
+                      suggestions={COMMON_EXCLUDE_SUGGESTIONS}
+                      placeholder="点选或输入排除词"
+                      emptyText="点击 + 添加排除关键词"
+                    />
+                  </div>
+                </>
+              )}
             </div>
             <div className="flex justify-end gap-2 pt-2">
               <button
@@ -1408,24 +1676,98 @@ export function DiscoverPage() {
                   ))}
                 </select>
               </label>
-              <label className="block">
-                <span className="text-xs text-slate-400">偏好字幕组（选择预设自动填入，可按需修改，逗号分隔）</span>
-                <input
-                  value={batchSubgroups}
-                  onChange={(e) => setBatchSubgroups(e.target.value)}
-                  placeholder="选择上方预设自动填入"
-                  className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-white"
-                />
-              </label>
-              <label className="block">
-                <span className="text-xs text-slate-400">排除关键词（逗号分隔）</span>
-                <input
-                  value={batchExcludeKws}
-                  onChange={(e) => setBatchExcludeKws(e.target.value)}
-                  placeholder="例如 生肉, 720p"
-                  className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-white"
-                />
-              </label>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <label className="block">
+                  <span className="text-xs text-slate-400">追更与 BD 洗版模式</span>
+                  <select
+                    value={batchSubscribeMode}
+                    onChange={(e) => {
+                      const m = e.target.value as 'web_only' | 'web_and_bd' | 'bd_only'
+                      setBatchSubscribeMode(m)
+                      if (m !== 'web_only' && !batchBdRuleId && (bdRulesQuery.data || [])[0]) {
+                        setBatchBdRuleId(String((bdRulesQuery.data || [])[0].id))
+                      } else if (m === 'web_only') {
+                        setBatchBdRuleId('')
+                      }
+                    }}
+                    className="mt-1 w-full rounded-lg border border-fuchsia-500/40 bg-slate-950 px-2.5 py-1.5 text-xs text-white"
+                  >
+                    <option value="web_only">仅追更 WEB</option>
+                    <option value="web_and_bd">追更 WEB + 完结洗 BD</option>
+                    <option value="bd_only">老番仅等 BD 全集</option>
+                  </select>
+                </label>
+                <label className="block">
+                  <span className="text-xs text-slate-400">绑定 BD 洗版规则</span>
+                  <select
+                    value={batchBdRuleId}
+                    disabled={batchSubscribeMode === 'web_only'}
+                    onChange={(e) => setBatchBdRuleId(e.target.value)}
+                    className="mt-1 w-full rounded-lg border border-fuchsia-500/40 bg-slate-950 px-2.5 py-1.5 text-xs text-white disabled:opacity-40"
+                  >
+                    <option value="">（不绑定）</option>
+                    {(bdRulesQuery.data || []).map((r) => (
+                      <option key={r.id} value={r.id}>
+                        {r.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+              {batchSubscribeMode === 'bd_only' ? (
+                <div className="rounded-lg border border-fuchsia-500/30 bg-fuchsia-500/10 px-3 py-2 text-xs text-fuchsia-200">
+                  已启用「老番仅等 BD 全集」模式：批量订阅后将跳过 WEB 单集追更，直接按所选 BD 洗版规则检索全集 BD。
+                </div>
+              ) : (
+                <>
+                  <div className="block">
+                    <span className="text-xs text-slate-400">首选字幕组（可拖动调顺位，首次命中即锁源）</span>
+                    <TagListInput
+                      value={batchSubgroups}
+                      onChange={setBatchSubgroups}
+                      tone="emerald"
+                      showRank
+                      suggestions={webSubgroupSuggestions}
+                      excludeValues={batchFallbackSubgroups}
+                      placeholder="点选或输入名称/拼音筛选"
+                      emptyText="选择预设自动填入，或点击 + 添加"
+                    />
+                  </div>
+                  <div className="block">
+                    <span className="text-xs text-slate-400">备选字幕组（可拖动排序，首选更新后自动替换）</span>
+                    <TagListInput
+                      value={batchFallbackSubgroups}
+                      onChange={setBatchFallbackSubgroups}
+                      tone="amber"
+                      showRank
+                      suggestions={webSubgroupSuggestions}
+                      excludeValues={batchSubgroups}
+                      placeholder="点选或输入名称/拼音筛选"
+                      emptyText="点击 + 添加备选字幕组"
+                    />
+                  </div>
+                  <label className="flex items-start gap-2 rounded-lg border border-amber-500/25 bg-amber-500/5 px-2.5 py-2 text-xs text-slate-200 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={batchAllowAnyFallback}
+                      onChange={(e) => setBatchAllowAnyFallback(e.target.checked)}
+                      className="mt-0.5 h-3.5 w-3.5 shrink-0 rounded accent-amber-500"
+                    />
+                    <span>搜索不到设置的备选字幕组时，允许任意其他通过过滤的字幕组作为备选</span>
+                  </label>
+                  <div className="block">
+                    <span className="text-xs text-slate-400">排除关键词</span>
+                    <TagListInput
+                      value={batchExcludeKws}
+                      onChange={setBatchExcludeKws}
+                      tone="rose"
+                      suggestions={COMMON_EXCLUDE_SUGGESTIONS}
+                      placeholder="点选或输入排除词"
+                      emptyText="点击 + 添加排除关键词"
+                    />
+                  </div>
+                </>
+              )}
             </div>
             <div className="flex justify-end gap-2 pt-2">
               <button

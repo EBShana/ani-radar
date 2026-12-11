@@ -2,6 +2,9 @@ import { useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Edit3, Eye, Play, Plus, Sparkles, Star, Trash2, X } from 'lucide-react'
 import { api, type AutoSubscribeRule, type AutoSubscribeRulePayload } from '../api'
+import { useFeedback } from './FeedbackProvider'
+import { TagListInput } from './TagListInput'
+import { useSubgroupSuggestions } from '../hooks/useSubgroupSuggestions'
 
 const EMPTY_RULE: AutoSubscribeRulePayload = {
   name: '',
@@ -23,6 +26,8 @@ const EMPTY_RULE: AutoSubscribeRulePayload = {
   hide_nsfw: true,
   preset_id: null,
   preferred_subgroups: [],
+  fallback_subgroups: [],
+  allow_any_fallback: false,
   max_per_run: 15,
 }
 
@@ -35,22 +40,11 @@ const SEASON_LABELS: Record<string, string> = {
   fall: '10月秋',
 }
 
-function toCsv(arr: string[]): string {
-  return (arr || []).join(', ')
-}
-
-function fromCsv(str: string): string[] {
-  return str
-    .split(/[,，]/)
-    .map((s) => s.trim())
-    .filter(Boolean)
-}
-
 export function AutoSubscribePanel() {
   const qc = useQueryClient()
+  const { toast, confirmDialog } = useFeedback()
   const [editingId, setEditingId] = useState<number | 'new' | null>(null)
   const [form, setForm] = useState<AutoSubscribeRulePayload>(EMPTY_RULE)
-  const [subgroupsText, setSubgroupsText] = useState('')
   const [notice, setNotice] = useState('')
   const [err, setErr] = useState('')
   const [previewData, setPreviewData] = useState<{
@@ -68,6 +62,8 @@ export function AutoSubscribePanel() {
     queryFn: api.listPresets,
   })
 
+  const webSubgroupSuggestions = useSubgroupSuggestions('web')
+
   const saveMut = useMutation({
     mutationFn: () =>
       editingId === 'new'
@@ -76,7 +72,9 @@ export function AutoSubscribePanel() {
     onSuccess: (r) => {
       setEditingId(null)
       setErr('')
-      setNotice(`已保存自动订阅规则「${r.name}」`)
+      const msg = `已保存自动订阅规则「${r.name}」`
+      setNotice(msg)
+      toast.success(msg)
       qc.invalidateQueries({ queryKey: ['auto-subscribe-rules'] })
     },
     onError: (e) => setErr(e instanceof Error ? e.message : String(e)),
@@ -92,6 +90,7 @@ export function AutoSubscribePanel() {
     mutationFn: api.deleteAutoSubscribeRule,
     onSuccess: () => {
       setNotice('已删除自动订阅规则')
+      toast.success('已删除自动订阅规则')
       qc.invalidateQueries({ queryKey: ['auto-subscribe-rules'] })
     },
   })
@@ -99,12 +98,18 @@ export function AutoSubscribePanel() {
   const runAllMut = useMutation({
     mutationFn: () => api.runAllAutoSubscribeRules(false),
     onSuccess: (res) => {
-      setNotice(`已执行 ${res.rules_evaluated} 条启用规则，新自动订阅 ${res.total_subscribed} 部作品`)
+      const msg = `已执行 ${res.rules_evaluated} 条启用规则，新自动订阅 ${res.total_subscribed} 部作品`
+      setNotice(msg)
+      toast.success(msg)
       qc.invalidateQueries({ queryKey: ['auto-subscribe-rules'] })
       qc.invalidateQueries({ queryKey: ['series'] })
       qc.invalidateQueries({ queryKey: ['catalog-browse'] })
     },
-    onError: (e) => setNotice(`执行失败: ${e instanceof Error ? e.message : String(e)}`),
+    onError: (e) => {
+      const msg = `执行失败: ${e instanceof Error ? e.message : String(e)}`
+      setNotice(msg)
+      toast.error(msg)
+    },
   })
 
   async function handleRunRule(rule: AutoSubscribeRule, dryRun: boolean) {
@@ -129,12 +134,14 @@ export function AutoSubscribePanel() {
   function openNew() {
     const defPreset = (presetsQuery.data || []).find((p) => p.is_default) || presetsQuery.data?.[0]
     const presetSubs = [...(defPreset?.preferred_subgroups || [])]
+    const presetFallbacks = [...(defPreset?.fallback_subgroups || [])]
     setForm({
       ...EMPTY_RULE,
       preset_id: defPreset?.id ?? null,
       preferred_subgroups: presetSubs,
+      fallback_subgroups: presetFallbacks,
+      allow_any_fallback: Boolean(defPreset?.allow_any_fallback),
     })
-    setSubgroupsText(toCsv(presetSubs))
     setErr('')
     setEditingId('new')
   }
@@ -144,16 +151,19 @@ export function AutoSubscribePanel() {
       ? (presetsQuery.data || []).find((p) => p.id === nextPresetId)
       : null
     const presetSubs = [...(preset?.preferred_subgroups || [])]
+    const presetFallbacks = [...(preset?.fallback_subgroups || [])]
     setForm((prev) => ({
       ...prev,
       preset_id: nextPresetId,
       preferred_subgroups: presetSubs,
+      fallback_subgroups: presetFallbacks,
+      allow_any_fallback: Boolean(preset?.allow_any_fallback),
     }))
-    setSubgroupsText(toCsv(presetSubs))
   }
 
   function openEdit(r: AutoSubscribeRule) {
     const subs = [...(r.preferred_subgroups || [])]
+    const fbs = [...(r.fallback_subgroups || [])]
     setForm({
       name: r.name,
       description: r.description,
@@ -174,9 +184,10 @@ export function AutoSubscribePanel() {
       hide_nsfw: r.hide_nsfw,
       preset_id: r.preset_id,
       preferred_subgroups: subs,
+      fallback_subgroups: fbs,
+      allow_any_fallback: Boolean(r.allow_any_fallback),
       max_per_run: r.max_per_run,
     })
-    setSubgroupsText(toCsv(subs))
     setErr('')
     setEditingId(r.id)
   }
@@ -202,7 +213,7 @@ export function AutoSubscribePanel() {
         <div className="flex items-center gap-2.5 text-sm text-slate-300">
           <Sparkles className="h-5 w-5 text-indigo-400" />
           <span>
-            每次同步 Bangumi 每日放送 / Archive 归档后自动检测命中条目，按所选「订阅预设」自动加入动漫库追更
+            每次同步 Bangumi 每日放送 / Archive 归档后自动检测命中条目，按所选「订阅预设」自动加入动画库追更
           </span>
         </div>
         <div className="flex flex-wrap gap-2">
@@ -332,8 +343,18 @@ export function AutoSubscribePanel() {
                     </div>
                     {(r.preferred_subgroups || []).length > 0 && (
                       <div className="truncate">
-                        偏好字幕组：
-                        <span className="text-emerald-300">{r.preferred_subgroups.join(', ')}</span>
+                        首选字幕组：
+                        <span className="text-emerald-300">{r.preferred_subgroups.join(' > ')}</span>
+                      </div>
+                    )}
+                    {((r.fallback_subgroups || []).length > 0 || r.allow_any_fallback) && (
+                      <div className="truncate">
+                        备选字幕组：
+                        <span className="text-amber-300">
+                          {(r.fallback_subgroups || []).length > 0
+                            ? `${r.fallback_subgroups.join(', ')}${r.allow_any_fallback ? '（未命中允许任意组兜底）' : ''}`
+                            : '允许任意通过过滤的字幕组兜底'}
+                        </span>
                       </div>
                     )}
                     <div className="flex justify-between">
@@ -367,8 +388,14 @@ export function AutoSubscribePanel() {
                       <Edit3 className="h-3.5 w-3.5" />
                     </button>
                     <button
-                      onClick={() => {
-                        if (confirm(`确定删除自动订阅规则「${r.name}」吗？`)) deleteMut.mutate(r.id)
+                      onClick={async () => {
+                        const ok = await confirmDialog({
+                          title: `确定删除自动订阅规则「${r.name}」吗？`,
+                          description: '删除后仅停止后续自动匹配，不影响已订阅的番剧。',
+                          confirmText: '确认删除',
+                          danger: true,
+                        })
+                        if (ok) deleteMut.mutate(r.id)
                       }}
                       className="rounded-lg bg-rose-500/15 p-1.5 text-rose-400 hover:bg-rose-500/25"
                       title="删除"
@@ -392,7 +419,7 @@ export function AutoSubscribePanel() {
                 <h3 className="text-base font-bold text-white">
                   命中预览：{previewData.ruleName}（共 {previewData.items.length} 部未订阅作品）
                 </h3>
-                <p className="text-xs text-slate-400">已自动排除你动漫库里已经订阅的作品</p>
+                <p className="text-xs text-slate-400">已自动排除你动画库里已经订阅的作品</p>
               </div>
               <button onClick={() => setPreviewData(null)} className="text-slate-400 hover:text-white">
                 <X className="h-5 w-5" />
@@ -501,20 +528,51 @@ export function AutoSubscribePanel() {
                 />
               </label>
 
-              <label className="block sm:col-span-2">
+              <div className="block sm:col-span-2">
                 <span className="text-xs text-slate-400">
-                  偏好字幕组（选择预设后自动带入，可在此基础上增删修改，逗号分隔）
+                  首选字幕组（选预设自动填入，可拖动调整顺位）
                 </span>
-                <input
-                  value={subgroupsText}
-                  onChange={(e) => {
-                    const raw = e.target.value
-                    setSubgroupsText(raw)
-                    patch('preferred_subgroups', fromCsv(raw))
-                  }}
-                  placeholder="例如 LoliHouse, VCB-Studio, ANi（选择上方预设自动填入）"
-                  className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
+                <TagListInput
+                  value={form.preferred_subgroups}
+                  onChange={(next) => patch('preferred_subgroups', next)}
+                  tone="emerald"
+                  showRank
+                  suggestions={webSubgroupSuggestions}
+                  excludeValues={form.fallback_subgroups}
+                  placeholder="点选或输入名称/拼音筛选"
+                  emptyText="点击 + 添加首选字幕组"
                 />
+              </div>
+
+              <div className="block sm:col-span-2">
+                <span className="text-xs text-slate-400">
+                  备选字幕组（可拖动排序，可多源，首选更新后自动洗版替换）
+                </span>
+                <TagListInput
+                  value={form.fallback_subgroups}
+                  onChange={(next) => patch('fallback_subgroups', next)}
+                  tone="amber"
+                  showRank
+                  suggestions={webSubgroupSuggestions}
+                  excludeValues={form.preferred_subgroups}
+                  placeholder="点选或输入名称/拼音筛选"
+                  emptyText="点击 + 添加备选字幕组"
+                />
+              </div>
+
+              <label className="flex items-start gap-2 rounded-lg border border-amber-500/25 bg-amber-500/5 px-3 py-2 text-xs text-slate-200 sm:col-span-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={Boolean(form.allow_any_fallback)}
+                  onChange={(e) => patch('allow_any_fallback', e.target.checked)}
+                  className="mt-0.5 h-4 w-4 shrink-0 rounded accent-amber-500"
+                />
+                <span>
+                  <strong className="text-amber-300">未命中备选字幕组时允许任意其他组兜底</strong>
+                  <span className="block text-[11px] text-slate-400">
+                    搜索不到首选和上方设置的备选字幕组时，允许任意其他通过过滤的字幕组作为备选
+                  </span>
+                </span>
               </label>
 
               <label className="block">
@@ -628,65 +686,70 @@ export function AutoSubscribePanel() {
                 </div>
               </div>
 
-              <label className="block sm:col-span-2">
-                <span className="text-xs text-slate-400">制作公司（命中任一即符合，逗号分隔）</span>
-                <input
-                  value={toCsv(form.studios)}
-                  onChange={(e) => patch('studios', fromCsv(e.target.value))}
-                  placeholder="例如 MADHOUSE, CloverWorks, 京都动画, MAPPA"
-                  className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
+              <div className="block sm:col-span-2">
+                <span className="text-xs text-slate-400">制作公司（命中任一即符合）</span>
+                <TagListInput
+                  value={form.studios}
+                  onChange={(next) => patch('studios', next)}
+                  tone="sky"
+                  placeholder="如 MADHOUSE、CloverWorks、MAPPA"
+                  emptyText="留空不限，点击 + 添加制作公司"
                 />
-              </label>
+              </div>
 
-              <label className="block">
-                <span className="text-xs text-slate-400">包含标签（逗号分隔）</span>
-                <input
-                  value={toCsv(form.include_tags)}
-                  onChange={(e) => patch('include_tags', fromCsv(e.target.value))}
-                  placeholder="例如 奇幻, 治愈, 原创"
-                  className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
-                />
-              </label>
-
-              <label className="block">
-                <span className="text-xs text-slate-400">标签匹配方式 & 排除标签</span>
-                <div className="mt-1 flex gap-2">
+              <div className="block sm:col-span-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs text-slate-400">包含标签</span>
                   <select
                     value={form.tag_match_mode}
                     onChange={(e) => patch('tag_match_mode', e.target.value as 'any' | 'all')}
-                    className="rounded-lg border border-slate-700 bg-slate-950 px-2 py-2 text-xs text-white"
+                    className="rounded-md border border-slate-700 bg-slate-950 px-2 py-0.5 text-[11px] text-slate-200"
                   >
-                    <option value="any">任一标签</option>
-                    <option value="all">全部标签</option>
+                    <option value="any">命中任一标签即可</option>
+                    <option value="all">需同时命中全部标签</option>
                   </select>
-                  <input
-                    value={toCsv(form.exclude_tags)}
-                    onChange={(e) => patch('exclude_tags', fromCsv(e.target.value))}
-                    placeholder="排除标签，如 泡面番, 少儿"
-                    className="flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
-                  />
                 </div>
-              </label>
-
-              <label className="block">
-                <span className="text-xs text-slate-400">标题必须包含关键词（逗号分隔）</span>
-                <input
-                  value={toCsv(form.include_keywords)}
-                  onChange={(e) => patch('include_keywords', fromCsv(e.target.value))}
-                  placeholder="留空不限"
-                  className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
+                <TagListInput
+                  value={form.include_tags}
+                  onChange={(next) => patch('include_tags', next)}
+                  tone="indigo"
+                  placeholder="如 奇幻、治愈、原创"
+                  emptyText="留空不限，点击 + 添加包含标签"
                 />
-              </label>
+              </div>
 
-              <label className="block">
-                <span className="text-xs text-slate-400">标题排除关键词（逗号分隔）</span>
-                <input
-                  value={toCsv(form.exclude_keywords)}
-                  onChange={(e) => patch('exclude_keywords', fromCsv(e.target.value))}
-                  placeholder="例如 总集篇, 剧场版"
-                  className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
+              <div className="block sm:col-span-2">
+                <span className="text-xs text-slate-400">排除标签</span>
+                <TagListInput
+                  value={form.exclude_tags}
+                  onChange={(next) => patch('exclude_tags', next)}
+                  tone="rose"
+                  placeholder="如 泡面番、少儿"
+                  emptyText="点击 + 添加排除标签"
                 />
-              </label>
+              </div>
+
+              <div className="block sm:col-span-2">
+                <span className="text-xs text-slate-400">标题必须包含关键词</span>
+                <TagListInput
+                  value={form.include_keywords}
+                  onChange={(next) => patch('include_keywords', next)}
+                  tone="sky"
+                  placeholder="输入关键词后回车"
+                  emptyText="留空不限，点击 + 添加"
+                />
+              </div>
+
+              <div className="block sm:col-span-2">
+                <span className="text-xs text-slate-400">标题排除关键词</span>
+                <TagListInput
+                  value={form.exclude_keywords}
+                  onChange={(next) => patch('exclude_keywords', next)}
+                  tone="rose"
+                  placeholder="如 总集篇、剧场版"
+                  emptyText="点击 + 添加排除关键词"
+                />
+              </div>
             </div>
 
             <div className="flex flex-wrap items-center gap-6 text-xs text-slate-200">

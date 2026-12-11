@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.models.task import TaskStatus
 
@@ -32,6 +32,26 @@ class CreateOfflineTaskRequest(BaseModel):
         default=None, description="是否触发本地刮削；None 跟随工作流预设或默认配置"
     )
     conflict_policy: Literal["", "skip", "overwrite", "suffix"] = Field(default="")
+    subgroup: str = Field(default="", description="发布字幕组名称")
+    subgroup_tier: Literal["", "preferred", "fallback"] = Field(
+        default="", description="字幕组层级：preferred(首选) / fallback(备选)"
+    )
+    is_upgrade: bool = Field(default=False, description="是否为洗版替换任务")
+    upgrade_kind: Literal["", "subgroup", "bd"] = Field(
+        default="", description="洗版类型：subgroup(字幕组洗版) / bd(BD全集洗版)"
+    )
+    bd_subgroup_rank: int | None = Field(
+        default=None, description="BD洗版目标发布组顺位（0为最高顺位，999为兜底）"
+    )
+    replaces_file_paths: list[str] = Field(
+        default_factory=list, description="洗版成功后需同步清理的旧文件路径"
+    )
+    replaces_qb_hashes: list[str] = Field(
+        default_factory=list, description="洗版成功后需从 qBittorrent 删除的旧种子 info_hash 列表"
+    )
+    delete_old_qb_torrents: bool = Field(
+        default=False, description="是否在洗版完成后自动删除旧 qBittorrent 种子及做种源文件"
+    )
 
     @model_validator(mode="after")
     def validate_work_id(self) -> CreateOfflineTaskRequest:
@@ -64,6 +84,14 @@ class DownloadTaskResponse(BaseModel):
     transfer_mode: str
     scrape: bool | None
     conflict_policy: str
+    subgroup: str = ""
+    subgroup_tier: str = ""
+    is_upgrade: bool = False
+    upgrade_kind: str = ""
+    bd_subgroup_rank: int | None = None
+    replaces_file_paths: list[str] = Field(default_factory=list)
+    replaces_qb_hashes: list[str] = Field(default_factory=list)
+    delete_old_qb_torrents: bool = False
     status: TaskStatus
     download_progress: float
     cloud_file_count: int
@@ -93,6 +121,11 @@ class IngestTargetItem(BaseModel):
     season: int | None = None
     episode: int | None = None
 
+    @field_validator("original_path", "target_path", "category", "status", "message", mode="before")
+    @classmethod
+    def _none_to_empty_str(cls, v: Any) -> str:
+        return "" if v is None else str(v)
+
 
 class AnimeRenamerWebhookPayload(BaseModel):
     """Webhook payload sent by Anime Renamer upon ingest completion.
@@ -104,7 +137,7 @@ class AnimeRenamerWebhookPayload(BaseModel):
     event: str = "integration.ingest.completed"
     job_id: str = ""
     external_ref: str = ""
-    status: str
+    status: str = ""
     work: dict[str, Any] | None = None
     operation_id: str = ""
     scan_id: str = ""
@@ -115,6 +148,30 @@ class AnimeRenamerWebhookPayload(BaseModel):
     scrape: dict[str, Any] | None = None
     targets: list[IngestTargetItem] | None = None
     message: str = ""
+
+    @field_validator("scrape", mode="before")
+    @classmethod
+    def _coerce_scrape_summary(cls, v: Any) -> dict[str, Any] | None:
+        # Anime Renamer job status / skipped-ingest webhooks may pass `scrape: true/false` (bool)
+        # instead of a scrape stats dictionary.
+        return v if isinstance(v, dict) else None
+
+    @field_validator(
+        "event",
+        "job_id",
+        "external_ref",
+        "status",
+        "operation_id",
+        "scan_id",
+        "workflow_preset_id",
+        "naming_preset_id",
+        "transfer_mode",
+        "message",
+        mode="before",
+    )
+    @classmethod
+    def _coerce_nullable_str(cls, v: Any) -> str:
+        return "" if v is None else str(v)
 
 
 class P115AuthConfigRequest(BaseModel):

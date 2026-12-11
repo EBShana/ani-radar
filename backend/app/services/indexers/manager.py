@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from datetime import datetime, timezone
 from typing import Any
 
 import httpx
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
+from app.models.catalog import DiscoveredSubgroup
 from app.services.downloaders.p115 import extract_magnet_info_hash
 from app.services.downloaders.torrent import torrent_bytes_to_magnet
 from app.services.indexers.base import BaseIndexer, ReleaseItem
@@ -17,6 +20,7 @@ from app.services.indexers.providers import (
     NyaaIndexer,
 )
 from app.services.parser.anime_parser import evaluate_release, parse_anime_title
+from app.services.parser.subgroups import extract_harvestable_subgroups
 
 logger = logging.getLogger(__name__)
 
@@ -33,7 +37,65 @@ class IndexerManager:
         self.settings = settings
         self._http_client = http_client
         self.builtin: dict[str, BaseIndexer] = {}
+        self._pending_subgroups: dict[str, dict[str, Any]] = {}
         self.rebuild_builtin()
+
+    def record_subgroups_from_items(self, items: list[ReleaseItem]) -> None:
+        """Passively harvest canonical subgroup names from RSS / search results."""
+        for item in items:
+            parsed = item.parsed or parse_anime_title(item.title)
+            if not parsed.subgroup:
+                continue
+            is_bd = parsed.source == "BDRip"
+            for canon in extract_harvestable_subgroups(parsed.subgroup):
+                rec = self._pending_subgroups.get(canon)
+                if rec is None:
+                    self._pending_subgroups[canon] = {
+                        "count": 1,
+                        "is_bd": is_bd,
+                        "is_web": not is_bd,
+                    }
+                else:
+                    rec["count"] += 1
+                    if is_bd:
+                        rec["is_bd"] = True
+                    else:
+                        rec["is_web"] = True
+
+    async def flush_discovered_subgroups(self, session: AsyncSession) -> int:
+        """Persist buffered harvested subgroups into `discovered_subgroups`."""
+        if not self._pending_subgroups:
+            return 0
+        pending = dict(self._pending_subgroups)
+        self._pending_subgroups.clear()
+
+        now_dt = datetime.now(timezone.utc)
+        flushed = 0
+        for name, meta in pending.items():
+            row = await session.get(DiscoveredSubgroup, name)
+            new_cat = (
+                "both"
+                if (meta["is_bd"] and meta["is_web"])
+                else ("bd" if meta["is_bd"] else "web")
+            )
+            if row is None:
+                session.add(
+                    DiscoveredSubgroup(
+                        name=name,
+                        aliases=[],
+                        category=new_cat,
+                        seen_count=int(meta["count"]),
+                        last_seen_at=now_dt,
+                    )
+                )
+            else:
+                row.seen_count = (row.seen_count or 0) + int(meta["count"])
+                row.last_seen_at = now_dt
+                if row.category != new_cat and row.category != "both":
+                    row.category = "both"
+            flushed += 1
+        await session.commit()
+        return flushed
 
     def rebuild_builtin(self) -> None:
         self.builtin = {
@@ -113,6 +175,9 @@ class IndexerManager:
                 if only_accepted and not accepted:
                     continue
                 deduped.append(item)
+
+        # Passively harvest subgroups from all fetched releases
+        self.record_subgroups_from_items(deduped)
 
         # Sort: accepted first, then higher score, then newer publish date
         deduped.sort(

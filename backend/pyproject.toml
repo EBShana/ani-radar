@@ -13,6 +13,7 @@ dependencies = [
     "httpx>=0.28.0",
     "apscheduler>=3.10.4",
     "p115client>=0.0.9",
+    "pypinyin>=0.55.0",
 ]
 
 [dependency-groups]

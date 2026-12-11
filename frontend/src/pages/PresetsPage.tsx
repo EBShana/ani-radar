@@ -2,6 +2,14 @@ import { useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Check, Copy, Edit3, Plus, Star, Trash2, X } from 'lucide-react'
 import { api, type SubscriptionPreset, type SubscriptionPresetPayload } from '../api'
+import { useFeedback } from '../components/FeedbackProvider'
+import { TagListInput } from '../components/TagListInput'
+import {
+  COMMON_EXCLUDE_SUGGESTIONS,
+  COMMON_INCLUDE_SUGGESTIONS,
+  COMMON_RESOLUTION_SUGGESTIONS,
+  useSubgroupSuggestions,
+} from '../hooks/useSubgroupSuggestions'
 
 const EMPTY_FORM: SubscriptionPresetPayload = {
   name: '',
@@ -15,28 +23,28 @@ const EMPTY_FORM: SubscriptionPresetPayload = {
   scrape: true,
   conflict_policy: '',
   channels: ['mikan', 'dmhy', 'nyaa'],
-  preferred_subgroups: ['LoliHouse', 'VCB-Studio', 'ANi'],
+  preferred_subgroups: ['LoliHouse', 'VCB-Studio', 'Nekomoe kissaten'],
+  fallback_subgroups: ['ANi', '喵萌奶茶屋'],
+  allow_any_fallback: false,
   include_keywords: [],
   exclude_keywords: ['生肉', '720p'],
   preferred_resolutions: ['1080p', '2160p', '720p'],
   preferred_languages: ['CHS', 'Bilingual'],
   min_size_mb: null,
   max_size_mb: null,
+  subscribe_mode: 'web_only',
+  bd_upgrade_rule_id: null,
 }
 
-function toCsv(arr: string[]): string {
-  return (arr || []).join(', ')
+const SUBSCRIBE_MODE_LABELS: Record<'web_only' | 'web_and_bd' | 'bd_only', string> = {
+  web_only: '仅追更 WEB',
+  web_and_bd: '追更 WEB + 完结洗 BD',
+  bd_only: '老番仅等 BD 全集',
 }
 
-function fromCsv(str: string): string[] {
-  return str
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean)
-}
-
-export function PresetsPage() {
+export function PresetsPage({ embedded = false }: { embedded?: boolean } = {}) {
   const qc = useQueryClient()
+  const { toast, confirmDialog } = useFeedback()
   const [editingId, setEditingId] = useState<number | 'new' | null>(null)
   const [form, setForm] = useState<SubscriptionPresetPayload>(EMPTY_FORM)
   const [notice, setNotice] = useState('')
@@ -47,6 +55,13 @@ export function PresetsPage() {
     queryFn: api.listPresets,
   })
 
+  const bdRulesQuery = useQuery({
+    queryKey: ['bd-rules'],
+    queryFn: api.listBdRules,
+  })
+
+  const webSubgroupSuggestions = useSubgroupSuggestions('web')
+
   const saveMut = useMutation({
     mutationFn: () =>
       editingId === 'new'
@@ -55,7 +70,9 @@ export function PresetsPage() {
     onSuccess: (p) => {
       setEditingId(null)
       setErr('')
-      setNotice(`已保存订阅预设「${p.name}」`)
+      const msg = `已保存订阅预设「${p.name}」`
+      setNotice(msg)
+      toast.success(msg)
       qc.invalidateQueries({ queryKey: ['presets'] })
     },
     onError: (e) => setErr(e instanceof Error ? e.message : String(e)),
@@ -64,7 +81,9 @@ export function PresetsPage() {
   const defaultMut = useMutation({
     mutationFn: api.setDefaultPreset,
     onSuccess: (p) => {
-      setNotice(`已将「${p.name}」设为默认订阅预设`)
+      const msg = `已将「${p.name}」设为默认订阅预设`
+      setNotice(msg)
+      toast.success(msg)
       qc.invalidateQueries({ queryKey: ['presets'] })
     },
   })
@@ -73,6 +92,7 @@ export function PresetsPage() {
     mutationFn: api.deletePreset,
     onSuccess: () => {
       setNotice('已删除订阅预设')
+      toast.success('已删除订阅预设')
       qc.invalidateQueries({ queryKey: ['presets'] })
     },
   })
@@ -84,7 +104,7 @@ export function PresetsPage() {
   }
 
   function openEdit(p: SubscriptionPreset) {
-    setForm({
+    const nextForm: SubscriptionPresetPayload = {
       name: p.name,
       description: p.description,
       is_default: p.is_default,
@@ -97,13 +117,18 @@ export function PresetsPage() {
       conflict_policy: p.conflict_policy,
       channels: [...(p.channels || [])],
       preferred_subgroups: [...(p.preferred_subgroups || [])],
+      fallback_subgroups: [...(p.fallback_subgroups || [])],
+      allow_any_fallback: Boolean(p.allow_any_fallback),
       include_keywords: [...(p.include_keywords || [])],
       exclude_keywords: [...(p.exclude_keywords || [])],
       preferred_resolutions: [...(p.preferred_resolutions || [])],
       preferred_languages: [...(p.preferred_languages || [])],
       min_size_mb: p.min_size_mb,
       max_size_mb: p.max_size_mb,
-    })
+      subscribe_mode: p.subscribe_mode || 'web_only',
+      bd_upgrade_rule_id: p.bd_upgrade_rule_id ?? null,
+    }
+    setForm(nextForm)
     setErr('')
     setEditingId(p.id)
   }
@@ -121,15 +146,28 @@ export function PresetsPage() {
   }
 
   const presets = presetsQuery.data || []
+  const bdRules = bdRulesQuery.data || []
+  const bdRuleMap = new Map(bdRules.map((r) => [r.id, r]))
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-2xl font-bold text-white">订阅规则预设中心</h1>
-          <p className="text-sm text-slate-400">
-            集中管理下载渠道（115 / qBittorrent）、整理模式、目录与过滤评分规则；订阅新番时一键选用
-          </p>
+          {embedded ? (
+            <>
+              <h2 className="text-base font-bold text-white">订阅规则预设</h2>
+              <p className="text-xs text-slate-400">
+                集中管理下载渠道（115 / qBittorrent）、字幕组规则、老番仅等 BD 模式及关联 BD 洗版规则
+              </p>
+            </>
+          ) : (
+            <>
+              <h1 className="text-2xl font-bold text-white">订阅规则预设中心</h1>
+              <p className="text-sm text-slate-400">
+                集中管理下载渠道（115 / qBittorrent）、整理模式、目录与过滤评分规则；订阅新番时一键选用
+              </p>
+            </>
+          )}
         </div>
         <button
           onClick={openNew}
@@ -190,6 +228,22 @@ export function PresetsPage() {
                 <span className="rounded-md bg-slate-800 px-2 py-0.5 text-slate-300">
                   {p.scrape ? '自动刮削' : '不刮削'}
                 </span>
+                <span
+                  className={`rounded-md px-2 py-0.5 font-medium ${
+                    p.subscribe_mode === 'bd_only'
+                      ? 'bg-fuchsia-500/20 text-fuchsia-300'
+                      : p.subscribe_mode === 'web_and_bd'
+                        ? 'bg-violet-500/20 text-violet-300'
+                        : 'bg-slate-800 text-slate-400'
+                  }`}
+                >
+                  {SUBSCRIBE_MODE_LABELS[p.subscribe_mode || 'web_only']}
+                </span>
+                {p.bd_upgrade_rule_id && bdRuleMap.get(p.bd_upgrade_rule_id) && (
+                  <span className="rounded-md bg-fuchsia-500/15 px-2 py-0.5 text-fuchsia-200">
+                    BD规则: {bdRuleMap.get(p.bd_upgrade_rule_id)?.name}
+                  </span>
+                )}
                 {p.target_dir && (
                   <span className="truncate rounded-md bg-slate-800 px-2 py-0.5 text-slate-400">
                     目标: {p.target_dir}
@@ -199,8 +253,20 @@ export function PresetsPage() {
 
               <div className="space-y-1.5 rounded-xl bg-slate-950/60 p-3 text-xs text-slate-300">
                 <div>
-                  <span className="text-slate-500">字幕组偏好：</span>
-                  {p.preferred_subgroups.length > 0 ? p.preferred_subgroups.join(' > ') : '不限'}
+                  <span className="text-slate-500">首选字幕组：</span>
+                  <span className="text-emerald-300">
+                    {p.preferred_subgroups.length > 0 ? p.preferred_subgroups.join(' > ') : '未设置'}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-slate-500">备选字幕组：</span>
+                  <span className="text-amber-300">
+                    {(p.fallback_subgroups || []).length > 0
+                      ? `${p.fallback_subgroups.join(', ')}${p.allow_any_fallback ? '（未命中时允许任意其他组兜底）' : ''}`
+                      : p.allow_any_fallback || p.preferred_subgroups.length === 0
+                        ? '允许任意通过过滤的字幕组兜底'
+                        : '未设置（仅接受首选）'}
+                  </span>
                 </div>
                 <div>
                   <span className="text-slate-500">排除关键词：</span>
@@ -250,8 +316,14 @@ export function PresetsPage() {
                   </button>
                 )}
                 <button
-                  onClick={() => {
-                    if (confirm(`确定删除预设「${p.name}」吗？`)) deleteMut.mutate(p.id)
+                  onClick={async () => {
+                    const ok = await confirmDialog({
+                      title: `确定删除预设「${p.name}」吗？`,
+                      description: '删除后不影响已订阅番剧现有配置。',
+                      confirmText: '删除预设',
+                      danger: true,
+                    })
+                    if (ok) deleteMut.mutate(p.id)
                   }}
                   className="rounded-lg bg-rose-500/15 p-1.5 text-rose-400 hover:bg-rose-500/25"
                   title="删除预设"
@@ -356,44 +428,128 @@ export function PresetsPage() {
               </label>
 
               <label className="block">
-                <span className="text-xs text-slate-400">偏好字幕组（按优先级逗号分隔）</span>
-                <input
-                  value={toCsv(form.preferred_subgroups)}
-                  onChange={(e) => patch('preferred_subgroups', fromCsv(e.target.value))}
-                  placeholder="LoliHouse, VCB-Studio, ANi"
-                  className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
-                />
+                <span className="text-xs text-slate-400">追更与 BD 洗版模式</span>
+                <select
+                  value={form.subscribe_mode}
+                  onChange={(e) => {
+                    const nextMode = e.target.value as 'web_only' | 'web_and_bd' | 'bd_only'
+                    patch('subscribe_mode', nextMode)
+                    if (nextMode !== 'web_only' && !form.bd_upgrade_rule_id && bdRules[0]) {
+                      patch('bd_upgrade_rule_id', bdRules[0].id)
+                    } else if (nextMode === 'web_only') {
+                      patch('bd_upgrade_rule_id', null)
+                    }
+                  }}
+                  className="mt-1 w-full rounded-lg border border-fuchsia-500/40 bg-slate-950 px-3 py-2 text-white"
+                >
+                  <option value="web_only">仅追更 WEB（不洗 BD）</option>
+                  <option value="web_and_bd">追更 WEB + 完结后自动洗 BD 全集</option>
+                  <option value="bd_only">老番收藏：跳过 WEB，仅等 BD 全集</option>
+                </select>
               </label>
 
               <label className="block">
-                <span className="text-xs text-slate-400">排除关键词（硬过滤，逗号分隔）</span>
-                <input
-                  value={toCsv(form.exclude_keywords)}
-                  onChange={(e) => patch('exclude_keywords', fromCsv(e.target.value))}
-                  placeholder="生肉, 720p"
-                  className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
-                />
+                <span className="text-xs text-slate-400">关联 BD 洗版规则</span>
+                <select
+                  value={form.bd_upgrade_rule_id ?? ''}
+                  disabled={form.subscribe_mode === 'web_only'}
+                  onChange={(e) =>
+                    patch('bd_upgrade_rule_id', e.target.value ? Number(e.target.value) : null)
+                  }
+                  className="mt-1 w-full rounded-lg border border-fuchsia-500/40 bg-slate-950 px-3 py-2 text-white disabled:opacity-40"
+                >
+                  <option value="">（不绑定 BD 洗版规则）</option>
+                  {bdRules.map((r) => (
+                    <option key={r.id} value={r.id}>
+                      {r.name}
+                    </option>
+                  ))}
+                </select>
               </label>
 
-              <label className="block">
+              <div className="block sm:col-span-2">
+                <span className="text-xs text-slate-400">
+                  首选字幕组（可拖动排序；首次命中的最高顺位将锁定为该番剧唯一首选源）
+                </span>
+                <TagListInput
+                  value={form.preferred_subgroups}
+                  onChange={(next) => patch('preferred_subgroups', next)}
+                  tone="emerald"
+                  showRank
+                  suggestions={webSubgroupSuggestions}
+                  excludeValues={form.fallback_subgroups}
+                  placeholder="点选或输入名称/拼音筛选（如 mm / loli）"
+                  emptyText="点击 + 从常见发布组选择或输入"
+                />
+              </div>
+
+              <div className="block sm:col-span-2">
+                <span className="text-xs text-slate-400">
+                  备选字幕组（可拖动排序，可多源；首选未出时先下，后续扫到首选自动洗版替换含字幕）
+                </span>
+                <TagListInput
+                  value={form.fallback_subgroups}
+                  onChange={(next) => patch('fallback_subgroups', next)}
+                  tone="amber"
+                  showRank
+                  suggestions={webSubgroupSuggestions}
+                  excludeValues={form.preferred_subgroups}
+                  placeholder="点选或输入名称/拼音筛选（如 ani / mm）"
+                  emptyText="点击 + 添加备选字幕组"
+                />
+              </div>
+
+              <label className="flex items-start gap-2 rounded-lg border border-amber-500/25 bg-amber-500/5 px-3 py-2 text-xs text-slate-200 sm:col-span-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={Boolean(form.allow_any_fallback)}
+                  onChange={(e) => patch('allow_any_fallback', e.target.checked)}
+                  className="mt-0.5 h-4 w-4 shrink-0 rounded accent-amber-500"
+                />
+                <span>
+                  <strong className="text-amber-300">未命中备选字幕组时允许任意其他组兜底</strong>
+                  <span className="block text-[11px] text-slate-400">
+                    勾选后：当首选和上方指定备选字幕组都搜不到时，允许任意其他通过过滤规则的字幕组作为备选（优先级低于指定备选，后续扫到首选仍会自动洗版替换）
+                  </span>
+                </span>
+              </label>
+
+              <div className="block sm:col-span-2">
+                <span className="text-xs text-slate-400">排除关键词（硬过滤）</span>
+                <TagListInput
+                  value={form.exclude_keywords}
+                  onChange={(next) => patch('exclude_keywords', next)}
+                  tone="rose"
+                  suggestions={COMMON_EXCLUDE_SUGGESTIONS}
+                  placeholder="点选或输入排除词后回车（如 生肉、720p）"
+                  emptyText="点击 + 添加排除关键词"
+                />
+              </div>
+
+              <div className="block sm:col-span-2">
                 <span className="text-xs text-slate-400">必须包含关键词（留空不限）</span>
-                <input
-                  value={toCsv(form.include_keywords)}
-                  onChange={(e) => patch('include_keywords', fromCsv(e.target.value))}
-                  placeholder="例如 简日, CHS"
-                  className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
+                <TagListInput
+                  value={form.include_keywords}
+                  onChange={(next) => patch('include_keywords', next)}
+                  tone="sky"
+                  suggestions={COMMON_INCLUDE_SUGGESTIONS}
+                  placeholder="点选或输入必须包含词后回车（如 简日、CHS）"
+                  emptyText="留空不限，点击 + 添加"
                 />
-              </label>
+              </div>
 
-              <label className="block">
-                <span className="text-xs text-slate-400">分辨率优先级（逗号分隔）</span>
-                <input
-                  value={toCsv(form.preferred_resolutions)}
-                  onChange={(e) => patch('preferred_resolutions', fromCsv(e.target.value))}
-                  placeholder="1080p, 2160p, 720p"
-                  className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
+              <div className="block sm:col-span-2">
+                <span className="text-xs text-slate-400">分辨率优先级（可拖动调整顺序）</span>
+                <TagListInput
+                  value={form.preferred_resolutions}
+                  onChange={(next) => patch('preferred_resolutions', next)}
+                  tone="indigo"
+                  showRank
+                  suggestions={COMMON_RESOLUTION_SUGGESTIONS}
+                  placeholder="点选或输入分辨率后回车"
+                  emptyText="点击 + 添加分辨率"
                 />
-              </label>
+              </div>
 
               <label className="block">
                 <span className="text-xs text-slate-400">最小体积（MB，留空不限）</span>

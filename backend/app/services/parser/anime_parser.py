@@ -4,18 +4,32 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
+from app.services.parser.subgroups import canonicalize_subgroup, subgroup_matches_configured
+
 _SUBGROUP_RE = re.compile(r"^\s*[\[\【]([^\]\】]{1,60})[\]\】]")
 _RESOLUTION_RE = re.compile(r"\b(2160p|4K|1080p|720p|480p)\b", re.IGNORECASE)
-_SOURCE_RE = re.compile(r"\b(BDRip|BDMV|BluRay|Blu-Ray|WEB-DL|WebRip|DVDRip|HDTV)\b", re.IGNORECASE)
+_SOURCE_RE = re.compile(
+    r"\b(BDRip|BD-Rip|BDMV|BDRemux|Blu[-_ ]?Ray|WEB-DL|WebRip|DVDRip|HDTV)\b", re.IGNORECASE
+)
+_BD_TAG_FALLBACK_RE = re.compile(
+    r"(?:[\[\【\(]\s*BD\s*[\]\】\)]|\bBD\s*(?:1080p|2160p|4K|HEVC|AVC|x265|x264|10bit|Ma10p|Hi10p))",
+    re.IGNORECASE,
+)
 _CODEC_RE = re.compile(r"\b(HEVC|x265|H\.?265|AVC|x264|H\.?264|AV1)\b", re.IGNORECASE)
 _BIT_DEPTH_RE = re.compile(r"\b(10[\s-]?bit|Ma10p|Hi10p|8[\s-]?bit)\b", re.IGNORECASE)
 _SPECIAL_RE = re.compile(r"\b(OVA|OAD|SP\d*|NCOP\d*|NCED\d*|PV\d*|CM\d*|Menu|Bonus)\b", re.IGNORECASE)
 
-# Batch episode range patterns: [01-12], 01-24, 01~12, 全12集, 第01-12话
+# Batch episode range patterns: [01-12], 01-24, 01~12, 全12集, 第01-12话, Fin
 _RANGE_RE = re.compile(
     r"(?:[\[\【\(第\s])(\d{1,3})\s*[-~～]\s*(\d{1,3})(?:[\]\】\)话話集\s]|$)"
 )
-_FULL_BATCH_RE = re.compile(r"(?:全\s*(\d{1,3})\s*[话話集]|合集|Complete|Batch)", re.IGNORECASE)
+_FULL_BATCH_RE = re.compile(
+    r"(?:全\s*(\d{1,3})\s*[话話集]|全集|全季|合集|Complete|Batch|\bFin\b|Vol\.?\s*1\s*[-~～]\s*\d+)",
+    re.IGNORECASE,
+)
+_SINGLE_VOL_RE = re.compile(
+    r"\bVol\.?\s*\d{1,2}\b(?!\s*[-~～]\s*\d)", re.IGNORECASE
+)
 
 # Single episode patterns (ordered from most explicit to general)
 _EP_PATTERNS = [
@@ -68,15 +82,17 @@ def parse_anime_title(title: str) -> ParsedRelease:
     source = ""
     m_src = _SOURCE_RE.search(text)
     if m_src:
-        raw_src = m_src.group(1).lower()
-        if raw_src in ("bdrip", "bdmv", "bluray", "blu-ray"):
+        raw_src = m_src.group(1).lower().replace("_", "").replace("-", "").replace(" ", "")
+        if raw_src in ("bdrip", "bdmv", "bdremux", "bluray"):
             source = "BDRip"
-        elif raw_src == "web-dl":
+        elif raw_src == "webdl":
             source = "WEB-DL"
         elif raw_src == "webrip":
             source = "WebRip"
         else:
             source = m_src.group(1)
+    elif _BD_TAG_FALLBACK_RE.search(text):
+        source = "BDRip"
 
     codec = ""
     m_cod = _CODEC_RE.search(text)
@@ -142,19 +158,66 @@ def parse_anime_title(title: str) -> ParsedRelease:
     )
 
 
+def match_subgroup_tier(
+    parsed_subgroup: str,
+    rules: dict[str, Any] | None = None,
+    *,
+    locked_subgroup: str = "",
+) -> tuple[str, str, int]:
+    """Classify a release's subgroup into:
+    ('preferred' | 'fallback' | 'fallback_any' | 'rejected', matched_name, priority_idx).
+
+    Precedence:
+    1. `preferred`: locked subgroup (if set) or highest-priority match in `preferred_subgroups`.
+    2. `fallback`: match in configured `fallback_subgroups` (multiple sources allowed).
+    3. `fallback_any`: any other passing subgroup, ONLY when `allow_any_fallback=True`
+       (or when neither `preferred_subgroups` nor `fallback_subgroups` is configured, or legacy
+       rules where `allow_any_fallback` is omitted and `fallback_subgroups` is empty).
+    """
+    cfg = rules or {}
+    pref_groups = [str(g).strip() for g in (cfg.get("preferred_subgroups") or []) if str(g).strip()]
+    fb_groups = [str(g).strip() for g in (cfg.get("fallback_subgroups") or []) if str(g).strip()]
+    allow_any_raw = cfg.get("allow_any_fallback")
+    allow_any = (not bool(fb_groups)) if allow_any_raw is None else bool(allow_any_raw)
+
+    sub_clean = (parsed_subgroup or "").strip()
+    sub_lower = sub_clean.lower()
+    locked = (locked_subgroup or "").strip()
+
+    if locked:
+        if sub_lower and subgroup_matches_configured(sub_clean, locked):
+            return "preferred", canonicalize_subgroup(locked), 0
+    elif pref_groups and sub_lower:
+        for idx, grp in enumerate(pref_groups):
+            if subgroup_matches_configured(sub_clean, grp):
+                return "preferred", grp, idx
+
+    if fb_groups and sub_lower:
+        for idx, grp in enumerate(fb_groups):
+            if subgroup_matches_configured(sub_clean, grp):
+                return "fallback", grp, idx
+
+    if allow_any or (not pref_groups and not fb_groups and not locked):
+        return "fallback_any", canonicalize_subgroup(sub_clean), 999
+
+    return "rejected", "", 999
+
+
 def evaluate_release(
     title: str,
     parsed: ParsedRelease,
     rules: dict[str, Any] | None = None,
     *,
     size_bytes: int = 0,
+    locked_subgroup: str = "",
 ) -> tuple[bool, int, list[str]]:
     """Score and filter a release against Series filter_rules.
 
     Supported keys in `rules`:
     - `exclude_keywords`: list[str] (hard reject)
     - `include_keywords`: list[str] (at least one must appear if non-empty)
-    - `preferred_subgroups`: list[str] (ordered bonus points)
+    - `preferred_subgroups`: list[str] (ordered preferred tier)
+    - `fallback_subgroups`: list[str] (ordered fallback tier)
     - `preferred_resolutions`: list[str] (default ["1080p", "2160p", "720p"])
     - `preferred_languages`: list[str] (e.g. ["CHS", "Bilingual"])
     - `min_size_mb`: float
@@ -185,16 +248,21 @@ def evaluate_release(
         if max_mb is not None and size_mb > float(max_mb):
             return False, -50, [f"体积过大 ({size_mb:.1f}MB > {max_mb}MB)"]
 
-    # Subgroup preference
-    pref_groups = [str(g) for g in (cfg.get("preferred_subgroups") or []) if g]
-    if pref_groups and parsed.subgroup:
-        sub_lower = parsed.subgroup.lower()
-        for idx, grp in enumerate(pref_groups):
-            if grp.lower() in sub_lower:
-                bonus = max(40 - idx * 8, 10)
-                score += bonus
-                reasons.append(f"字幕组偏好 +{bonus} ({grp})")
-                break
+    # Two-tier subgroup preference (preferred >> fallback)
+    pref_groups = [str(g).strip() for g in (cfg.get("preferred_subgroups") or []) if str(g).strip()]
+    fb_groups = [str(g).strip() for g in (cfg.get("fallback_subgroups") or []) if str(g).strip()]
+    if (pref_groups or fb_groups or locked_subgroup) and parsed.subgroup:
+        tier, matched_grp, rank_idx = match_subgroup_tier(
+            parsed.subgroup, cfg, locked_subgroup=locked_subgroup
+        )
+        if tier == "preferred":
+            bonus = max(80 - rank_idx * 8, 40)
+            score += bonus
+            reasons.append(f"首选字幕组 +{bonus} ({matched_grp})")
+        elif tier == "fallback" and fb_groups:
+            bonus = max(25 - rank_idx * 4, 8)
+            score += bonus
+            reasons.append(f"备选字幕组 +{bonus} ({matched_grp})")
 
     # Resolution score
     pref_res = [str(r).lower() for r in (cfg.get("preferred_resolutions") or ["1080p", "2160p", "720p"])]
@@ -223,3 +291,137 @@ def evaluate_release(
         score += 3
 
     return True, score, reasons
+
+
+def _keyword_group_matches(expr: str, lower_title: str) -> bool:
+    """Match a keyword expression supporting '|' OR alternatives (e.g. '简|繁|CHS|CHT')."""
+    parts = [p.strip().lower() for p in str(expr).split("|") if p.strip()]
+    if not parts:
+        return True
+    return any(p in lower_title for p in parts)
+
+
+def _passes_keyword_filters(
+    lower_title: str,
+    include_keywords: list[str] | None,
+    exclude_keywords: list[str] | None,
+) -> tuple[bool, str]:
+    for kw in exclude_keywords or []:
+        if kw and _keyword_group_matches(str(kw), lower_title):
+            return False, f"命中排除关键词: {kw}"
+
+    inc_list = [str(kw).strip() for kw in (include_keywords or []) if str(kw).strip()]
+    if inc_list:
+        if any("|" in kw for kw in inc_list):
+            # When '|' OR syntax is used, each comma-separated entry is an AND group
+            for grp in inc_list:
+                if not _keyword_group_matches(grp, lower_title):
+                    return False, f"未命中必须关键词组: {grp}"
+        else:
+            # Plain list without '|' -> any keyword matching passes (consistent with evaluate_release)
+            if not any(kw.lower() in lower_title for kw in inc_list):
+                return False, f"未命中必须关键词: {inc_list}"
+    return True, ""
+
+
+def match_bd_release(
+    title: str,
+    parsed: ParsedRelease,
+    rule: dict[str, Any],
+    *,
+    current_bd_rank: int | None = None,
+    media_type: str = "tv",
+    total_episodes: int = 0,
+) -> tuple[bool, int, str, int, list[str]]:
+    """Evaluate a release as a full-season Blu-ray batch upgrade candidate.
+
+    Returns `(passed, cand_rank, matched_subgroup, score, reasons)`.
+    - `cand_rank`: 0 = top preferred BD group, 1..N = lower preferred groups, 999 = any fallback BD.
+    - Strictly rejects partial volumes (e.g. Vol.1 / 01-03 of a 12-ep season) — full-season only!
+    - Strictly requires `cand_rank < current_bd_rank` when `current_bd_rank is not None`
+      to support multi-rank BD upgrades without oscillation.
+    """
+    lower_title = (title or "").lower()
+    reasons: list[str] = []
+
+    if parsed.source != "BDRip":
+        return False, 999, "", -100, ["非 BD 片源"]
+
+    is_movie_or_single = media_type == "movie" or total_episodes == 1
+    if not is_movie_or_single:
+        if not parsed.is_batch:
+            return False, 999, "", -100, ["非全集 BD 合集（跳过单集）"]
+        # Reject single-volume BD releases unless full range/complete is explicitly indicated
+        if _SINGLE_VOL_RE.search(title) and not _FULL_BATCH_RE.search(title):
+            if parsed.episode_range is None:
+                return False, 999, "", -100, ["疑似单卷 BD（跳过分卷）"]
+        if parsed.episode_range is not None and total_episodes >= 4:
+            start_ep, end_ep = parsed.episode_range
+            covered = end_ep - start_ep + 1
+            min_required = max(total_episodes - 1, int(total_episodes * 0.8))
+            if covered < min_required:
+                return (
+                    False,
+                    999,
+                    "",
+                    -100,
+                    [f"分卷/残缺合集 ({start_ep}-{end_ep}，共 {covered}/{total_episodes} 集)"],
+                )
+
+    kw_ok, kw_reason = _passes_keyword_filters(
+        lower_title,
+        rule.get("include_keywords"),
+        rule.get("exclude_keywords"),
+    )
+    if not kw_ok:
+        return False, 999, "", -80, [kw_reason]
+
+    # Match ordered BD preferred subgroups (check parsed.subgroup first, then full title for joint groups)
+    pref_groups = [str(g).strip() for g in (rule.get("preferred_subgroups") or []) if str(g).strip()]
+    allow_any = bool(rule.get("allow_any_fallback", False))
+    sub_lower = (parsed.subgroup or "").strip().lower()
+
+    cand_rank: int | None = None
+    matched_subgroup = ""
+    for idx, grp in enumerate(pref_groups):
+        if subgroup_matches_configured(parsed.subgroup, grp, full_title=title):
+            cand_rank = idx
+            matched_subgroup = grp
+            reasons.append(f"BD 顺位 #{idx + 1} ({grp})")
+            break
+
+    if cand_rank is None:
+        if allow_any or not pref_groups:
+            cand_rank = 999
+            matched_subgroup = canonicalize_subgroup(parsed.subgroup) or "BD"
+            reasons.append(f"BD 兜底组 ({matched_subgroup})")
+        else:
+            return False, 999, "", -60, ["未命中设定的 BD 发布组"]
+
+    if current_bd_rank is not None and cand_rank >= current_bd_rank:
+        return (
+            False,
+            cand_rank,
+            matched_subgroup,
+            -40,
+            [f"当前 BD 顺位 #{current_bd_rank + 1} 已不低于候选顺位 #{cand_rank + 1}"],
+        )
+
+    # Tie-breaker score within the same rank
+    score = 100
+    pref_res = [str(r).lower() for r in (rule.get("preferred_resolutions") or ["1080p", "2160p"])]
+    if parsed.resolution and parsed.resolution.lower() in pref_res:
+        r_idx = pref_res.index(parsed.resolution.lower())
+        bonus = max(30 - r_idx * 8, 5)
+        score += bonus
+        reasons.append(f"分辨率 {parsed.resolution} +{bonus}")
+    if parsed.codec == "HEVC":
+        score += 8
+    if parsed.bit_depth == "10bit":
+        score += 5
+    if "CHS" in parsed.languages or "Bilingual" in parsed.languages:
+        score += 10
+    if "Softsub" in parsed.languages:
+        score += 5
+
+    return True, cand_rank, matched_subgroup, score, reasons

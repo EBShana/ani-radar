@@ -13,6 +13,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.api.auto_subscribe import router as auto_subscribe_router
+from app.api.bd_rules import ensure_default_bd_rules, router as bd_rules_router
 from app.api.catalog import router as catalog_router
 from app.api.hooks import router as hooks_router
 from app.api.indexers import router as indexers_router
@@ -31,6 +32,7 @@ from app.services.catalog.service import CatalogService
 from app.services.downloaders.p115 import P115Downloader
 from app.services.downloaders.qbittorrent import QBittorrentDownloader
 from app.services.indexers.auto_grabber import AutoRssPoller
+from app.services.indexers.bd_scanner import BdUpgradeScanner
 from app.services.indexers.manager import IndexerManager
 from app.services.ingest.mount_checker import MountReadinessChecker
 from app.services.ingest.orchestrator import TaskOrchestrator
@@ -71,8 +73,10 @@ def create_app(
         downloaders={"p115": downloader, "qbittorrent": qb},
     )
     auto_rss_poller = AutoRssPoller(indexers, orchestrator)
+    bd_scanner = BdUpgradeScanner(indexers, orchestrator)
     poll_lock = asyncio.Lock()
     rss_lock = asyncio.Lock()
+    bd_lock = asyncio.Lock()
 
     async def scheduled_poll() -> None:
         if poll_lock.locked():
@@ -109,6 +113,16 @@ def create_app(
             except Exception as exc:
                 logger.warning("Scheduled bangumi/Archive sync failed: %s", exc)
 
+    async def scheduled_bd_scan() -> None:
+        if bd_lock.locked():
+            return
+        async with bd_lock:
+            async with db.session_factory() as session:
+                try:
+                    await bd_scanner.scan_due_series(session, max_series=5, dry_run=False)
+                except Exception as exc:
+                    logger.warning("Scheduled BD upgrade scan failed: %s", exc)
+
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         await db.init_models()
@@ -120,6 +134,7 @@ def create_app(
                 qb.reset_session()
                 logger.info("Loaded %d persisted settings from SQLite", len(loaded))
             await ensure_default_presets(session, cfg)
+            await ensure_default_bd_rules(session)
         scheduler: AsyncIOScheduler | None = None
         if cfg.enable_scheduler:
             scheduler = AsyncIOScheduler()
@@ -154,6 +169,14 @@ def create_app(
                 trigger="interval",
                 minutes=cfg.rss_auto_poll_interval_minutes,
                 id="auto_rss_poller",
+                replace_existing=True,
+                max_instances=1,
+            )
+            scheduler.add_job(
+                scheduled_bd_scan,
+                trigger="interval",
+                hours=1,
+                id="bd_upgrade_patrol",
                 replace_existing=True,
                 max_instances=1,
             )
@@ -194,6 +217,7 @@ def create_app(
     app.state.cover_crawler = cover_crawler
     app.state.indexer_manager = indexers
     app.state.auto_rss_poller = auto_rss_poller
+    app.state.bd_scanner = bd_scanner
     app.state.orchestrator = orchestrator
 
     @app.get("/api/health", tags=["system"])
@@ -202,6 +226,7 @@ def create_app(
 
     app.include_router(p115_router)
     app.include_router(presets_router)
+    app.include_router(bd_rules_router)
     app.include_router(auto_subscribe_router)
     app.include_router(catalog_router)
     app.include_router(series_router)

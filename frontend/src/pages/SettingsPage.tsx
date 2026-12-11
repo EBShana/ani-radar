@@ -18,6 +18,7 @@ import {
   Trash2,
 } from 'lucide-react'
 import { api, type AppSettingsData, type RenamerWorkflowPreset } from '../api'
+import { useFeedback } from '../components/FeedbackProvider'
 
 type SettingsTab = 'p115' | 'qb' | 'renamer' | 'bangumi' | 'indexers'
 
@@ -54,8 +55,10 @@ function formatWorkflowPresetLabel(p: RenamerWorkflowPreset): string {
 
 export function SettingsPage({ onOpenPresets }: { onOpenPresets?: () => void }) {
   const qc = useQueryClient()
+  const { toast } = useFeedback()
   const [activeTab, setActiveTab] = useState<SettingsTab>('p115')
   const [form, setForm] = useState<AppSettingsData | null>(null)
+  const [savedSnapshot, setSavedSnapshot] = useState('')
   const [saveMsg, setSaveMsg] = useState('')
   const [saveErr, setSaveErr] = useState('')
   const [showQbPwd, setShowQbPwd] = useState(false)
@@ -127,20 +130,28 @@ export function SettingsPage({ onOpenPresets }: { onOpenPresets?: () => void }) 
   useEffect(() => {
     if (settingsQuery.data?.settings && !form) {
       setForm(settingsQuery.data.settings)
+      setSavedSnapshot(JSON.stringify(settingsQuery.data.settings))
     }
   }, [settingsQuery.data, form])
+
+  const isDirty = Boolean(form && savedSnapshot && JSON.stringify(form) !== savedSnapshot)
 
   const saveMut = useMutation({
     mutationFn: (payload: Partial<AppSettingsData>) => api.updateSettings(payload),
     onSuccess: (res) => {
       setForm(res.settings)
+      setSavedSnapshot(JSON.stringify(res.settings))
       setSaveErr('')
-      setSaveMsg('设置已持久化保存到数据库并立即热生效（重启容器不丢失）')
+      const msg = '设置已持久化保存到数据库并立即热生效'
+      setSaveMsg(msg)
+      toast.success(msg)
       qc.invalidateQueries({ queryKey: ['app-settings'] })
     },
     onError: (e) => {
       setSaveMsg('')
-      setSaveErr(`保存失败: ${e instanceof Error ? e.message : String(e)}`)
+      const msg = `保存失败: ${e instanceof Error ? e.message : String(e)}`
+      setSaveErr(msg)
+      toast.error(msg)
     },
   })
 
@@ -301,14 +312,25 @@ export function SettingsPage({ onOpenPresets }: { onOpenPresets?: () => void }) 
             所有模块参数均持久化保存在 SQLite 中，修改后立即热生效，无需改 .env 或重启容器
           </p>
         </div>
-        <button
-          onClick={() => saveMut.mutate(form)}
-          disabled={saveMut.isPending}
-          className="inline-flex items-center gap-2 rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-medium text-white shadow-lg shadow-indigo-600/20 hover:bg-indigo-500 disabled:opacity-50"
-        >
-          <Save className="h-4 w-4" />
-          {saveMut.isPending ? '保存中...' : '保存全部设置'}
-        </button>
+        <div className="flex items-center gap-3">
+          {isDirty && (
+            <span className="rounded-full border border-amber-500/40 bg-amber-500/15 px-3 py-1 text-xs font-medium text-amber-300">
+              有未保存修改
+            </span>
+          )}
+          <button
+            onClick={() => saveMut.mutate(form)}
+            disabled={saveMut.isPending}
+            className={`inline-flex items-center gap-2 rounded-xl px-5 py-2.5 text-sm font-medium text-white shadow-lg disabled:opacity-50 ${
+              isDirty
+                ? 'bg-amber-600 shadow-amber-600/25 hover:bg-amber-500'
+                : 'bg-indigo-600 shadow-indigo-600/20 hover:bg-indigo-500'
+            }`}
+          >
+            <Save className="h-4 w-4" />
+            {saveMut.isPending ? '保存中...' : isDirty ? '保存未提交的修改' : '保存全部设置'}
+          </button>
+        </div>
       </div>
 
       {saveMsg && (
@@ -344,7 +366,7 @@ export function SettingsPage({ onOpenPresets }: { onOpenPresets?: () => void }) 
             onClick={onOpenPresets}
             className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-500/40 bg-indigo-500/10 px-3 py-1.5 text-xs font-medium text-indigo-300 hover:bg-indigo-500/20"
           >
-            <Sliders className="h-3.5 w-3.5" /> 管理订阅规则预设
+            <Sliders className="h-3.5 w-3.5" /> 前往规则中心
           </button>
         )}
       </div>

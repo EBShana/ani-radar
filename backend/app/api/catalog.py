@@ -121,6 +121,7 @@ async def browse_catalog(
     tag: str = Query(default="", description="标签"),
     min_score: float | None = Query(default=None, ge=0.0, le=10.0),
     hide_nsfw: bool = Query(default=True),
+    hide_subscribed: bool = Query(default=False),
     sort: str = Query(default="air_date_desc", description="air_date_desc|score_desc|rank_asc|id_desc"),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=64, ge=6, le=200),
@@ -141,6 +142,7 @@ async def browse_catalog(
         tag=tag,
         min_score=min_score,
         hide_nsfw=hide_nsfw,
+        hide_subscribed=hide_subscribed,
         sort=sort,
         page=page,
         page_size=page_size,
@@ -202,6 +204,17 @@ async def get_cover_crawler_status(
     crawler: CoverCrawler = Depends(get_cover_crawler),
 ) -> dict[str, Any]:
     return await crawler.get_status(session)
+
+
+@router.post("/cover-crawler/reset-none")
+async def reset_cover_crawler_none(
+    only_nsfw: bool = Query(default=False, description="true 时仅重置 NSFW 无图条目"),
+    session: AsyncSession = Depends(get_db_session),
+    crawler: CoverCrawler = Depends(get_cover_crawler),
+) -> dict[str, Any]:
+    reset_count = await crawler.reset_no_cover_entries(session, only_nsfw=only_nsfw)
+    status = await crawler.get_status(session)
+    return {"ok": True, "reset_count": reset_count, "status": status}
 
 
 @router.post("/cover-crawler/start")

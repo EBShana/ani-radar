@@ -69,6 +69,8 @@ class SubscribeSeriesRequest(BaseModel):
     mikan_bangumi_id: str = ""
     search_keywords: list[str] | None = None
     filter_rules: dict[str, Any] | None = None
+    subscribe_mode: Literal["", "web_only", "web_and_bd", "bd_only"] = ""
+    bd_upgrade_rule_id: int | None = None
 
 
 class BatchSubscribeSeriesRequest(BaseModel):
@@ -76,11 +78,23 @@ class BatchSubscribeSeriesRequest(BaseModel):
     preset_id: int | None = None
     season: int = Field(default=1, ge=0)
     filter_rules: dict[str, Any] | None = None
+    subscribe_mode: Literal["", "web_only", "web_and_bd", "bd_only"] = ""
+    bd_upgrade_rule_id: int | None = None
 
 
 class BatchDeleteSeriesRequest(BaseModel):
     series_ids: list[int] = Field(..., min_length=1, max_length=1000)
     delete_files: bool = False
+
+
+class BatchUpdateSeriesRequest(BaseModel):
+    series_ids: list[int] = Field(..., min_length=1, max_length=1000)
+    apply_preset_id: int | None = None
+    monitored: bool | None = None
+    downloader_type: Literal["p115", "qbittorrent"] | None = None
+    subscribe_mode: Literal["web_only", "web_and_bd", "bd_only"] | None = None
+    bd_upgrade_rule_id: int | None = None
+    clear_bd_upgrade_rule: bool = False
 
 
 class UpdateSeriesRequest(BaseModel):
@@ -97,6 +111,11 @@ class UpdateSeriesRequest(BaseModel):
     mikan_bangumi_id: str | None = None
     search_keywords: list[str] | None = None
     filter_rules: dict[str, Any] | None = None
+    locked_subgroup: str | None = None
+    subscribe_mode: Literal["web_only", "web_and_bd", "bd_only"] | None = None
+    bd_upgrade_rule_id: int | None = None
+    clear_bd_upgrade_rule: bool = False
+    reset_bd_state: bool = False
 
 
 class SeriesEpisodeResponse(BaseModel):
@@ -113,6 +132,10 @@ class SeriesEpisodeResponse(BaseModel):
     status: str
     file_path: str
     renamer_operation_id: str
+    subgroup: str = ""
+    subgroup_tier: str = ""
+    source_tier: str = ""
+    qb_info_hash: str = ""
 
 
 class SeriesResponse(BaseModel):
@@ -138,6 +161,15 @@ class SeriesResponse(BaseModel):
     mikan_bangumi_id: str
     search_keywords: list[str]
     filter_rules: dict[str, Any]
+    locked_subgroup: str = ""
+    subscribe_mode: str = "web_only"
+    bd_upgrade_rule_id: int | None = None
+    bd_status: str = "disabled"
+    bd_subgroup: str = ""
+    bd_subgroup_rank: int | None = None
+    bd_last_checked_at: datetime | None = None
+    bd_next_check_at: datetime | None = None
+    bd_empty_checks: int = 0
     created_at: datetime
     updated_at: datetime
     episode_stats: dict[str, int] | None = None
@@ -192,15 +224,45 @@ class SubscriptionPresetPayload(BaseModel):
     conflict_policy: Literal["", "skip", "overwrite", "suffix"] = ""
     channels: list[str] = Field(default_factory=lambda: ["mikan", "dmhy", "nyaa"])
     preferred_subgroups: list[str] = Field(default_factory=list)
+    fallback_subgroups: list[str] = Field(default_factory=list)
+    allow_any_fallback: bool = False
     include_keywords: list[str] = Field(default_factory=list)
     exclude_keywords: list[str] = Field(default_factory=list)
     preferred_resolutions: list[str] = Field(default_factory=lambda: ["1080p", "2160p", "720p"])
     preferred_languages: list[str] = Field(default_factory=lambda: ["CHS", "Bilingual"])
     min_size_mb: float | None = None
     max_size_mb: float | None = None
+    subscribe_mode: Literal["web_only", "web_and_bd", "bd_only"] = "web_only"
+    bd_upgrade_rule_id: int | None = None
 
 
 class SubscriptionPresetResponse(SubscriptionPresetPayload):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    created_at: datetime
+    updated_at: datetime
+
+
+class BdUpgradeRulePayload(BaseModel):
+    name: str = Field(..., min_length=1, max_length=128)
+    description: str = ""
+    preferred_subgroups: list[str] = Field(default_factory=list)
+    allow_any_fallback: bool = False
+    include_keywords: list[str] = Field(default_factory=list)
+    exclude_keywords: list[str] = Field(default_factory=list)
+    preferred_resolutions: list[str] = Field(default_factory=lambda: ["1080p", "2160p"])
+    channels: list[str] = Field(default_factory=lambda: ["mikan", "dmhy", "nyaa"])
+    downloader_type: Literal["", "p115", "qbittorrent"] = ""
+    transfer_mode: Literal["", "move", "hardlink"] = ""
+    target_dir: str = ""
+    workflow_preset_id: str = ""
+    delete_old_qb_torrents: bool = True
+    max_backoff_days: int = Field(default=90, ge=1, le=365)
+    dormant_after_empty_checks: int = Field(default=0, ge=0, le=500)
+
+
+class BdUpgradeRuleResponse(BdUpgradeRulePayload):
     model_config = ConfigDict(from_attributes=True)
 
     id: int
@@ -228,6 +290,8 @@ class AutoSubscribeRulePayload(BaseModel):
     hide_nsfw: bool = True
     preset_id: int | None = None
     preferred_subgroups: list[str] = Field(default_factory=list)
+    fallback_subgroups: list[str] = Field(default_factory=list)
+    allow_any_fallback: bool = False
     max_per_run: int = Field(default=20, ge=1, le=200)
 
 
