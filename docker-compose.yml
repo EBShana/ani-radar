@@ -1,0 +1,41 @@
+services:
+  ani-radar:
+    build: .
+    container_name: ani-radar
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      - TZ=Asia/Shanghai
+      - ANI_RADAR_MEDIA_ROOT=/media
+      # 115 staging folder CID (e.g. 云下载 CID) and corresponding path under /media
+      - ANI_RADAR_P115_STAGING_CID=${ANI_RADAR_P115_STAGING_CID:-0}
+      - ANI_RADAR_P115_STAGING_RELATIVE_PATH=${ANI_RADAR_P115_STAGING_RELATIVE_PATH:-115/云下载}
+      - ANI_RADAR_P115_DEFAULT_TARGET_DIR=${ANI_RADAR_P115_DEFAULT_TARGET_DIR:-115/library/anime}
+      - ANI_RADAR_P115_DEFAULT_TRANSFER_MODE=move
+      # Anime Renamer integration (same Docker network)
+      - ANI_RADAR_ANIME_RENAMER_BASE_URL=http://anime-renamer:8080/api
+      - ANI_RADAR_ANIME_RENAMER_API_KEY=${ANI_RADAR_ANIME_RENAMER_API_KEY:-}
+      - ANI_RADAR_WEBHOOK_BASE_URL=http://ani-radar:8000
+    volumes:
+      - ./data:/app/data
+      # Share the exact same /media mount view as Anime Renamer (with CloudDrive2/OpenList rslave propagation)
+      - ${HOST_MEDIA_DIR:-/mnt/media}:/media:rslave
+    networks:
+      - anime-net
+
+  # Example Anime Renamer service on the same Docker network & /media mount
+  # Uncomment or connect to your existing anime-renamer container via external network `anime-net`
+  # anime-renamer:
+  #   image: anime-renamer:latest
+  #   container_name: anime-renamer
+  #   ports:
+  #     - "8080:8080"
+  #   volumes:
+  #     - ${HOST_MEDIA_DIR:-/mnt/media}:/media:rslave
+  #   networks:
+  #     - anime-net
+
+networks:
+  anime-net:
+    name: anime-net
