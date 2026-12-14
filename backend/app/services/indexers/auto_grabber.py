@@ -1091,6 +1091,16 @@ class AutoRssPoller:
             errors=errors,
         )
 
+        logger.info(
+            "缺失集补全 [%s] (模式=%s, 合集优先=%s): queries=%s, 候选=%d, 新推送=%d%s",
+            series.title,
+            series.subscribe_mode,
+            prefer_batch,
+            searched_queries,
+            checked_count,
+            len(grabbed_summary),
+            f" | {bd_fallback_reason}" if bd_fallback_reason else "",
+        )
         out: dict[str, Any] = {
             "series_id": series.id,
             "series_title": series.title,

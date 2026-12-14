@@ -291,19 +291,26 @@ class BdUpgradeScanner:
         seen_guids = {r[0] for r in seen_rows if r[0]}
         seen_hashes = {r[1] for r in seen_rows if r[1]}
 
-        base_titles = _build_search_queries(series)[:2]
+        base_titles = _build_search_queries(series)[:3]
         queries: list[str] = []
-        for t in base_titles:
+        if base_titles:
+            primary = base_titles[0]
+            queries.append(f"{primary} BDRip")
+            queries.append(f"{primary} BD")
+            queries.append(primary)
+        for t in base_titles[1:]:
             queries.append(f"{t} BDRip")
-            queries.append(t)
-        queries = list(dict.fromkeys(queries))[:3]
+            queries.append(f"{t} BD")
+        queries = list(dict.fromkeys(queries))[:5]
 
         target_channels = list(rule.channels or ["mikan", "dmhy", "nyaa"])
         all_items: dict[str, ReleaseItem] = {}
         errors: dict[str, str] = {}
 
         for q_str in queries:
-            res = await self.indexer_manager.search_all(q_str, channels=target_channels)
+            res = await self.indexer_manager.search_all(
+                q_str, channels=target_channels, limit_per_channel=100
+            )
             for ch, err_msg in (res.get("errors") or {}).items():
                 errors[f"{ch}:{q_str}"] = err_msg
             for it in res.get("items") or []:
@@ -314,6 +321,7 @@ class BdUpgradeScanner:
         best: tuple[int, int, str, ReleaseItem, list[str]] | None = None
         # tuple: (cand_rank, -score, matched_subgroup, item, reasons) -> lower tuple is better
         checked = 0
+        reject_counts: dict[str, int] = {}
         total_eps = series.total_episodes or len([e for e in eps if e.season == series.season])
 
         for raw_item in all_items.values():
@@ -321,8 +329,10 @@ class BdUpgradeScanner:
                 continue
             checked += 1
             if raw_item.guid in seen_guids:
+                reject_counts["已抓取/去重跳过"] = reject_counts.get("已抓取/去重跳过", 0) + 1
                 continue
             if raw_item.info_hash and raw_item.info_hash in seen_hashes:
+                reject_counts["已抓取/去重跳过"] = reject_counts.get("已抓取/去重跳过", 0) + 1
                 continue
 
             parsed = parse_anime_title(raw_item.title)
@@ -335,11 +345,23 @@ class BdUpgradeScanner:
                 total_episodes=total_eps,
             )
             if not ok:
+                key = reasons[0] if reasons else "未通过 BD 规则"
+                reject_counts[key] = reject_counts.get(key, 0) + 1
                 continue
             if best is None or (cand_rank, -score) < (best[0], best[1]):
                 best = (cand_rank, -score, matched_grp, raw_item, reasons)
 
         if best is None:
+            top_rejects = ", ".join(
+                f"{k}×{v}" for k, v in sorted(reject_counts.items(), key=lambda kv: -kv[1])[:4]
+            )
+            logger.info(
+                "BD 扫描未命中 [%s]: queries=%s, 候选=%d, 过滤统计=[%s]",
+                series.title,
+                queries,
+                checked,
+                top_rejects or "无匹配关键词条目",
+            )
             if not dry_run:
                 series.bd_last_checked_at = now_dt
                 series.bd_empty_checks = (series.bd_empty_checks or 0) + 1
@@ -367,6 +389,15 @@ class BdUpgradeScanner:
             }
 
         cand_rank, neg_score, matched_grp, winner, reasons = best
+        logger.info(
+            "BD 扫描命中 [%s]: 顺位 #%s (%s) · %s (候选 %d 条, queries=%s)",
+            series.title,
+            cand_rank + 1 if cand_rank < 999 else "兜底",
+            matched_grp,
+            winner.title,
+            checked,
+            queries,
+        )
         if dry_run:
             return {
                 "series_id": series.id,

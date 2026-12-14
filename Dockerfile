@@ -27,6 +27,7 @@ COPY --from=frontend-builder /frontend/dist /app/static
 RUN mkdir -p /app/data /media
 
 ENV TZ=Asia/Shanghai \
+    PYTHONWARNINGS="ignore::SyntaxWarning:iterdir" \
     ANI_RADAR_HOST=0.0.0.0 \
     ANI_RADAR_PORT=8000 \
     ANI_RADAR_MEDIA_ROOT=/media \

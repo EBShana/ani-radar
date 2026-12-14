@@ -22,10 +22,19 @@ async def ensure_default_bd_rules(session: AsyncSession) -> None:
     session.add(
         BdUpgradeRule(
             name="默认 BD 全集洗版",
-            description="优先 VCB-Studio / Snow-Raws / LoliHouse 全集 BDRip，高顺位压制组更新时自动多次洗版并清理旧种",
-            preferred_subgroups=["VCB-Studio", "Snow-Raws", "LoliHouse", "SweetSub", "ReinForce"],
+            description="优先 VCB-Studio / Snow-Raws / LoliHouse / SweetSub / ReinForce 等全集 BDRip，高顺位压制组更新时自动多次洗版并清理旧种",
+            preferred_subgroups=[
+                "VCB-Studio",
+                "Snow-Raws",
+                "LoliHouse",
+                "SweetSub",
+                "ReinForce",
+                "U2-Rip",
+                "千夏字幕组",
+                "诸神字幕组",
+            ],
             allow_any_fallback=False,
-            include_keywords=["简|繁|CHS|CHT|内封|外挂|字幕"],
+            include_keywords=[],
             exclude_keywords=["生肉", "720p", "RAW"],
             preferred_resolutions=["1080p", "2160p"],
             channels=["mikan", "dmhy", "nyaa"],

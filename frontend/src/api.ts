@@ -536,6 +536,21 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  // System
+  getHealth: () =>
+    request<{ status: string; service: string; version?: string }>('/api/health'),
+  getLogs: (params?: { level?: string; q?: string; limit?: number }) => {
+    const sp = new URLSearchParams()
+    if (params?.level) sp.set('level', params.level)
+    if (params?.q) sp.set('q', params.q)
+    if (params?.limit) sp.set('limit', String(params.limit))
+    return request<{
+      items: Array<{ id: number; ts: string; level: string; logger: string; message: string }>
+      total: number
+      log_file: string
+    }>(`/api/logs?${sp.toString()}`)
+  },
+  clearLogs: () => request<{ ok: boolean; cleared: number }>('/api/logs', { method: 'DELETE' }),
   // Catalog
   getSyncStatus: () =>
     request<{

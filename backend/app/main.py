@@ -2,9 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import warnings
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
+
+# Silence benign Python 3.12 SyntaxWarning from p115client's transitive `iterdir` dependency
+warnings.filterwarnings("ignore", category=SyntaxWarning, module=r"^iterdir(\.|$)")
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from fastapi import FastAPI
@@ -16,14 +20,16 @@ from app.api.auto_subscribe import router as auto_subscribe_router
 from app.api.bd_rules import ensure_default_bd_rules, router as bd_rules_router
 from app.api.catalog import router as catalog_router
 from app.api.indexers import router as indexers_router
+from app.api.logs import router as logs_router
 from app.api.p115 import router as p115_router
 from app.api.presets import ensure_default_presets, router as presets_router
 from app.api.renamer import router as renamer_router
 from app.api.series import router as series_router
 from app.api.settings import router as settings_router
 from app.api.tasks import router as tasks_router
-from app.core.config import Settings, settings as default_settings
+from app.core.config import APP_VERSION, Settings, settings as default_settings
 from app.core.database import DatabaseManager
+from app.core.logging_setup import setup_app_logging
 from app.services.catalog.archive_importer import BgmArchiveImporter
 from app.services.catalog.auto_subscriber import AutoSubscribeService
 from app.services.catalog.bgm_api import BangumiApiClient
@@ -53,6 +59,7 @@ def create_app(
     indexer_manager: IndexerManager | None = None,
 ) -> FastAPI:
     cfg = app_settings or default_settings
+    setup_app_logging(cfg.database_url)
     db = DatabaseManager(cfg.database_url)
     downloader = p115_downloader or P115Downloader(cfg)
     qb = qb_downloader or QBittorrentDownloader(cfg)
@@ -199,7 +206,7 @@ def create_app(
                 scheduler.shutdown(wait=False)
             await db.dispose()
 
-    app = FastAPI(title=cfg.app_name, version="0.2.2", lifespan=lifespan)
+    app = FastAPI(title=cfg.app_name, version=APP_VERSION, lifespan=lifespan)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
@@ -223,7 +230,7 @@ def create_app(
 
     @app.get("/api/health", tags=["system"])
     async def health() -> dict[str, str]:
-        return {"status": "ok", "service": cfg.app_name}
+        return {"status": "ok", "service": cfg.app_name, "version": APP_VERSION}
 
     app.include_router(p115_router)
     app.include_router(presets_router)
@@ -233,6 +240,7 @@ def create_app(
     app.include_router(series_router)
     app.include_router(indexers_router)
     app.include_router(settings_router)
+    app.include_router(logs_router)
     app.include_router(tasks_router)
     app.include_router(renamer_router)
 

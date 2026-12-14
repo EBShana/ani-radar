@@ -454,6 +454,7 @@ async def search_series_releases(
     res = await indexers.search_all(
         query_str,
         channels=channel_list,
+        limit_per_channel=80,
         filter_rules=series.filter_rules,
         only_accepted=only_accepted,
     )

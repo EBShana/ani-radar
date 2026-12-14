@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Activity,
+  Copy,
   Disc3,
   ExternalLink,
   Eye,
@@ -9,6 +10,7 @@ import {
   RefreshCw,
   RotateCcw,
   RotateCw,
+  ScrollText,
   Search,
   Sparkles,
   Trash2,
@@ -43,8 +45,9 @@ const STATUS_META: Record<string, { label: string; cls: string }> = {
   undone: { label: '已撤销', cls: 'bg-slate-700 text-slate-400' },
 }
 
-type ViewTab = 'tasks' | 'operations'
+type ViewTab = 'tasks' | 'operations' | 'logs'
 type FilterTab = 'all' | 'active' | 'failed' | 'done'
+type LogLevelFilter = 'ALL' | 'INFO' | 'WARNING' | 'ERROR'
 
 export function ActivityPage({
   onOpenSeries,
@@ -57,6 +60,9 @@ export function ActivityPage({
   const [filterTab, setFilterTab] = useState<FilterTab>('all')
   const [q, setQ] = useState('')
   const [detailOpId, setDetailOpId] = useState<string | null>(null)
+  const [logLevel, setLogLevel] = useState<LogLevelFilter>('ALL')
+  const [logQ, setLogQ] = useState('')
+  const [logAutoRefresh, setLogAutoRefresh] = useState(true)
 
   const tasksQuery = useQuery({
     queryKey: ['tasks'],
@@ -68,6 +74,21 @@ export function ActivityPage({
     queryKey: ['renamer-operations'],
     queryFn: () => api.listOperations(),
     refetchInterval: viewTab === 'operations' ? 8000 : false,
+  })
+
+  const logsQuery = useQuery({
+    queryKey: ['app-logs', logLevel, logQ],
+    queryFn: () => api.getLogs({ level: logLevel === 'ALL' ? '' : logLevel, q: logQ, limit: 400 }),
+    enabled: viewTab === 'logs',
+    refetchInterval: viewTab === 'logs' && logAutoRefresh ? 4000 : false,
+  })
+
+  const clearLogsMut = useMutation({
+    mutationFn: api.clearLogs,
+    onSuccess: () => {
+      toast.info('已清空内存日志缓冲（磁盘日志文件不受影响）')
+      qc.invalidateQueries({ queryKey: ['app-logs'] })
+    },
   })
 
   const opDetailQuery = useQuery({
@@ -254,6 +275,16 @@ export function ActivityPage({
             }`}
           >
             <History className="h-3.5 w-3.5" /> 整理历史与撤销 ({operations.length})
+          </button>
+          <button
+            onClick={() => setViewTab('logs')}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 font-medium transition ${
+              viewTab === 'logs'
+                ? 'bg-emerald-600 text-white shadow'
+                : 'text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            <ScrollText className="h-3.5 w-3.5" /> 运行日志
           </button>
         </div>
       </div>
@@ -624,6 +655,137 @@ export function ActivityPage({
               暂无内置整理历史记录
             </div>
           )}
+        </div>
+      )}
+
+      {viewTab === 'logs' && (
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-800 bg-slate-900/60 p-3">
+            <div className="flex flex-wrap gap-1.5 text-xs">
+              {(
+                [
+                  { id: 'ALL', label: '全部级别' },
+                  { id: 'INFO', label: 'INFO' },
+                  { id: 'WARNING', label: 'WARNING+' },
+                  { id: 'ERROR', label: 'ERROR' },
+                ] as const
+              ).map((lv) => (
+                <button
+                  key={lv.id}
+                  onClick={() => setLogLevel(lv.id)}
+                  className={`rounded-lg px-3 py-1.5 font-medium transition ${
+                    logLevel === lv.id
+                      ? lv.id === 'ERROR'
+                        ? 'bg-rose-600 text-white'
+                        : lv.id === 'WARNING'
+                          ? 'bg-amber-600 text-white'
+                          : 'bg-emerald-600 text-white'
+                      : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+                  }`}
+                >
+                  {lv.label}
+                </button>
+              ))}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="relative">
+                <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-500" />
+                <input
+                  value={logQ}
+                  onChange={(e) => setLogQ(e.target.value)}
+                  placeholder="筛选任务 ID / 番名 / 关键词..."
+                  className="w-56 rounded-lg border border-slate-700 bg-slate-950 py-1.5 pl-8 pr-3 text-xs text-white placeholder:text-slate-500"
+                />
+              </div>
+              <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={logAutoRefresh}
+                  onChange={(e) => setLogAutoRefresh(e.target.checked)}
+                  className="h-3.5 w-3.5 rounded accent-emerald-500"
+                />
+                自动刷新
+              </label>
+              <button
+                onClick={() => logsQuery.refetch()}
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-700 px-2.5 py-1.5 text-xs text-slate-300 hover:bg-slate-800"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${logsQuery.isFetching ? 'animate-spin' : ''}`} /> 刷新
+              </button>
+              <button
+                onClick={async () => {
+                  const lines = (logsQuery.data?.items || [])
+                    .map((it) => `${it.ts} [${it.level}] [${it.logger}] ${it.message}`)
+                    .join('\n')
+                  if (!lines) {
+                    toast.info('当前没有可复制的日志')
+                    return
+                  }
+                  try {
+                    await navigator.clipboard.writeText(lines)
+                    toast.success(`已复制 ${logsQuery.data?.items.length || 0} 条日志`)
+                  } catch {
+                    toast.error('剪贴板复制失败，请手动选中复制')
+                  }
+                }}
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-700 px-2.5 py-1.5 text-xs text-slate-300 hover:bg-slate-800"
+              >
+                <Copy className="h-3.5 w-3.5" /> 复制
+              </button>
+              <button
+                onClick={() => clearLogsMut.mutate()}
+                disabled={clearLogsMut.isPending}
+                className="inline-flex items-center gap-1 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-xs text-rose-300 hover:bg-rose-500/20"
+              >
+                <Trash2 className="h-3.5 w-3.5" /> 清空
+              </button>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-[11px] text-slate-500">
+            <span>
+              最新日志置顶展示 · 共命中 {logsQuery.data?.total ?? 0} 条（最多显示最近 400 条，同时实时输出到 docker logs）
+            </span>
+            {logsQuery.data?.log_file && (
+              <span className="font-mono text-slate-500">落盘文件: {logsQuery.data.log_file}</span>
+            )}
+          </div>
+
+          <div className="max-h-[65vh] overflow-y-auto rounded-2xl border border-slate-800 bg-slate-950 p-3 font-mono text-xs leading-relaxed">
+            {(logsQuery.data?.items || []).length === 0 ? (
+              <div className="py-12 text-center font-sans text-sm text-slate-500">
+                暂无匹配的运行日志
+              </div>
+            ) : (
+              <div className="space-y-1">
+                {(logsQuery.data?.items || []).map((entry) => {
+                  const lvlCls =
+                    entry.level === 'ERROR' || entry.level === 'CRITICAL'
+                      ? 'bg-rose-500/20 text-rose-300'
+                      : entry.level === 'WARNING'
+                        ? 'bg-amber-500/20 text-amber-300'
+                        : 'bg-sky-500/15 text-sky-300'
+                  const shortMod = entry.logger.replace(/^app\./, '')
+                  return (
+                    <div
+                      key={entry.id}
+                      className="flex items-start gap-2 rounded-md px-2 py-1 hover:bg-slate-900/80"
+                    >
+                      <span className="shrink-0 text-slate-500">{entry.ts}</span>
+                      <span className={`shrink-0 rounded px-1.5 py-0.2 text-[10px] font-semibold ${lvlCls}`}>
+                        {entry.level}
+                      </span>
+                      <span className="shrink-0 text-slate-500">[{shortMod}]</span>
+                      <span className="min-w-0 flex-1 whitespace-pre-wrap break-all text-slate-200">
+                        {entry.message}
+                      </span>
+                    </div>
+                  )
+                })}
+              </div>
+            )}
+          </div>
         </div>
       )}
 

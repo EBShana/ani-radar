@@ -2215,7 +2215,7 @@ async def test_per_instance_bgm_user_agent_and_crawl_interval_floor(tmp_path: Pa
         async with db.session_factory() as session:
             await load_persisted_settings(session, cfg1)
         ua1 = cfg1.bgm_user_agent
-        assert ua1.startswith("Ani-Radar/0.2.2 (self-hosted; id-")
+        assert ua1.startswith("Ani-Radar/0.2.3 (self-hosted; id-")
         assert "EBShana" not in ua1
 
         # 2. Subsequent restart reloads the exact same persisted UA
@@ -2231,7 +2231,7 @@ async def test_per_instance_bgm_user_agent_and_crawl_interval_floor(tmp_path: Pa
                 cfg2,
                 {"bgm_user_agent": "   ", "bgm_cover_crawl_interval_seconds": 0.2},
             )
-        assert saved["bgm_user_agent"].startswith("Ani-Radar/0.2.2 (self-hosted; id-")
+        assert saved["bgm_user_agent"].startswith("Ani-Radar/0.2.3 (self-hosted; id-")
         assert saved["bgm_cover_crawl_interval_seconds"] == pytest.approx(0.8)
 
         # 4. Legacy EBShana default UA persisted in older DBs auto-migrates on load
@@ -2243,7 +2243,7 @@ async def test_per_instance_bgm_user_agent_and_crawl_interval_floor(tmp_path: Pa
         cfg3 = Settings(database_url=db_url, media_root=tmp_path, enable_scheduler=False)
         async with db.session_factory() as session:
             await load_persisted_settings(session, cfg3)
-        assert cfg3.bgm_user_agent.startswith("Ani-Radar/0.2.2 (self-hosted; id-")
+        assert cfg3.bgm_user_agent.startswith("Ani-Radar/0.2.3 (self-hosted; id-")
         assert "EBShana" not in cfg3.bgm_user_agent
     finally:
         await db.dispose()
@@ -2519,6 +2519,90 @@ async def test_unified_outbound_proxy_for_bgm_archive_tmdb_and_direct_qb(
         assert res_qb["ok"] is True
         assert "proxy" not in recorded_clients[-1]
         assert recorded_clients[-1].get("trust_env") is False
+
+
+@pytest.mark.asyncio
+async def test_classic_anime_bd_parser_pixel_res_exclusion_and_logs_api(tmp_path: Path) -> None:
+    """Verify:
+    1. Pixel dimensions like 1280x720 / 1920x1080 parse to 720p / 1080p, and exclude_keywords=['720p']
+       blocks [1280x720] old-anime WEB releases.
+    2. Classic BDRip releases like '[VCB-Studio] Ping Pong 10-bit 1080p HEVC BDRip' (without '简/繁'
+       or explicit '01-11') pass match_bd_release cleanly.
+    3. /api/health returns APP_VERSION and /api/logs exposes structured runtime logs."""
+    import logging
+    from app.core.config import APP_VERSION
+    from app.services.parser.anime_parser import evaluate_release, match_bd_release, parse_anime_title
+
+    # 1. Pixel-dimension resolution parsing + 720p exclude blocking 1280x720
+    p720 = parse_anime_title("[豌豆字幕组] 乒乓 - 01 [1280x720][GB][MP4]")
+    assert p720.resolution == "720p"
+    assert p720.episode == 1
+    ok720, _, reasons720 = evaluate_release(
+        "[豌豆字幕组] 乒乓 - 01 [1280x720][GB][MP4]",
+        p720,
+        {"exclude_keywords": ["生肉", "720p"]},
+    )
+    assert ok720 is False
+    assert any("720p" in r for r in reasons720)
+
+    p1080 = parse_anime_title("[VCB-Studio] Ping Pong [1920x1080 HEVC BDRip]")
+    assert p1080.resolution == "1080p"
+    assert p1080.source == "BDRip"
+
+    # 2. Classic BD release without explicit episode range or subtitle keyword passes default BD rule
+    p_bd = parse_anime_title("[VCB-Studio] Ping Pong 10-bit 1080p HEVC BDRip")
+    ok_bd, rank_bd, grp_bd, _, _ = match_bd_release(
+        "[VCB-Studio] Ping Pong 10-bit 1080p HEVC BDRip",
+        p_bd,
+        {
+            "preferred_subgroups": ["VCB-Studio", "Snow-Raws"],
+            "allow_any_fallback": False,
+            "include_keywords": [],
+            "exclude_keywords": ["生肉", "720p", "RAW"],
+            "preferred_resolutions": ["1080p", "2160p"],
+        },
+        media_type="tv",
+        total_episodes=11,
+    )
+    assert ok_bd is True
+    assert rank_bd == 0
+    assert grp_bd == "VCB-Studio"
+
+    # Single-volume BD is still strictly rejected
+    p_vol = parse_anime_title("[VCB-Studio] Ping Pong Vol.1 1080p BDRip")
+    ok_vol, _, _, _, _ = match_bd_release(
+        "[VCB-Studio] Ping Pong Vol.1 1080p BDRip",
+        p_vol,
+        {"preferred_subgroups": ["VCB-Studio"], "allow_any_fallback": False},
+        media_type="tv",
+        total_episodes=11,
+    )
+    assert ok_vol is False
+
+    # 3. Health version & /api/logs API
+    cfg = Settings(
+        database_url=f"sqlite+aiosqlite:///{tmp_path / 'logs.db'}",
+        media_root=tmp_path / "media",
+        enable_scheduler=False,
+    )
+    app = create_app(cfg)
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            health = (await client.get("/api/health")).json()
+            assert health["status"] == "ok"
+            assert health["version"] == APP_VERSION
+
+            logging.getLogger("app.test_marker").info("PINGPONG_LOG_PROBE_123")
+            logs_res = (await client.get("/api/logs", params={"q": "PINGPONG_LOG_PROBE_123"})).json()
+            assert logs_res["total"] >= 1
+            assert any("PINGPONG_LOG_PROBE_123" in it["message"] for it in logs_res["items"])
+
+            clr = (await client.delete("/api/logs")).json()
+            assert clr["ok"] is True
+            logs_after = (await client.get("/api/logs", params={"q": "PINGPONG_LOG_PROBE_123"})).json()
+            assert logs_after["total"] == 0
+
 
 
 

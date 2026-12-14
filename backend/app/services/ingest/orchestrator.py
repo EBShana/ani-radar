@@ -205,6 +205,15 @@ class TaskOrchestrator:
             task.ingest_relative_path = submitted.ingest_relative_path
             task.status = TaskStatus.SUBMITTED
             task.error_message = ""
+            logger.info(
+                "已提交任务 %s [%s] '%s' -> staging_cid=%s, ingest_path='%s', target='%s'",
+                task.id,
+                dl_type,
+                task.source_title or task.source_url[:60],
+                task.staging_parent_cid,
+                task.ingest_relative_path,
+                task.target_dir,
+            )
         except Exception as exc:
             logger.exception("Failed to submit %s download task %s", dl_type, task.id)
             task.status = TaskStatus.FAILED
@@ -248,13 +257,29 @@ class TaskOrchestrator:
                 task.status = TaskStatus.FAILED
                 task.download_progress = result.progress
                 task.error_message = result.error_message or "下载任务失败"
+                logger.warning(
+                    "下载任务失败 %s [%s] '%s': %s",
+                    task.id,
+                    task.downloader_type,
+                    task.source_title,
+                    task.error_message,
+                )
                 await session.commit()
                 await session.refresh(task)
                 return task
 
             if result.state in (CloudDownloadState.QUEUED, CloudDownloadState.DOWNLOADING):
+                prev_status = task.status
                 task.status = TaskStatus.DOWNLOADING
                 task.download_progress = result.progress
+                if prev_status != TaskStatus.DOWNLOADING:
+                    logger.info(
+                        "任务开始下载 %s [%s] '%s' (%.1f%%)",
+                        task.id,
+                        task.downloader_type,
+                        task.source_title,
+                        result.progress,
+                    )
                 await session.commit()
                 await session.refresh(task)
                 return task
@@ -263,6 +288,7 @@ class TaskOrchestrator:
                 if elapsed > 120:
                     task.status = TaskStatus.FAILED
                     task.error_message = "下载器中未找到该任务，可能已被手动删除或失效"
+                    logger.warning("下载器中未找到任务 %s [%s]，已标记失败", task.id, task.downloader_type)
                     await session.commit()
                     await session.refresh(task)
                 return task
@@ -276,6 +302,14 @@ class TaskOrchestrator:
                     task.ingest_relative_path = result.resolved_ingest_path
                 if result.resolved_files is not None:
                     task.ingest_explicit_files = list(result.resolved_files)
+                logger.info(
+                    "下载完成 %s [%s] '%s' -> 待整理路径='%s' (文件数=%d)",
+                    task.id,
+                    task.downloader_type,
+                    task.source_title,
+                    task.ingest_relative_path,
+                    result.file_count,
+                )
                 await session.commit()
                 # Fall through immediately to check mount readiness & run built-in renamer
 
@@ -308,6 +342,7 @@ class TaskOrchestrator:
                     scan_dir_delay_ms=scan_delay,
                 )
                 if not snap.exists or snap.file_count == 0 or not snap.signature:
+                    prev_wait = task.status == TaskStatus.WAITING_MOUNT
                     task.status = TaskStatus.WAITING_MOUNT
                     task.mount_stable_hits = 0
                     task.mount_last_signature = ""
@@ -317,6 +352,8 @@ class TaskOrchestrator:
                         if not snap.exists
                         else f"等待本地挂载盘文件就绪（当前 0 个文件）：{expected_abs}"
                     )
+                    if not prev_wait:
+                        logger.info("任务 %s %s", task.id, task.renamer_message)
                     await session.commit()
                     await session.refresh(task)
                     return task
@@ -408,8 +445,25 @@ class TaskOrchestrator:
         task.status = _map_renamer_status(payload.status)
         if task.status == TaskStatus.FAILED:
             task.error_message = payload.message or "内置整理入库失败"
+            logger.warning(
+                "整理入库失败 %s '%s': %s (src='%s' -> target='%s')",
+                task.id,
+                task.source_title,
+                task.error_message,
+                task.ingest_relative_path,
+                task.target_dir,
+            )
         else:
             task.error_message = ""
+            logger.info(
+                "整理入库完成 %s '%s': status=%s, 入库文件=%d, 集数=%s (%s)",
+                task.id,
+                task.source_title,
+                task.status,
+                len(raw_targets or []),
+                task.ingested_episodes,
+                payload.message,
+            )
 
         await session.commit()
         await session.refresh(task)

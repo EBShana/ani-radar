@@ -772,6 +772,15 @@ class P115Downloader(BaseDownloader):
             resolved_path = (
                 str(PurePosixPath(rel_base) / matched_name) if rel_base else matched_name
             )
+            logger.info(
+                "115 离线完成解析: task='%s', lookup_cid=%s, wp_path_id=%s, file_id=%s -> 匹配='%s', 挂载路径='%s'",
+                task_name,
+                lookup_cid,
+                actual_wp_path_id or "-",
+                target_fid or "-",
+                matched_name,
+                resolved_path,
+            )
             return DownloadPollResult(
                 state=CloudDownloadState.COMPLETED,
                 progress=100.0,

@@ -8,23 +8,31 @@ from app.services.parser.subgroups import canonicalize_subgroup, subgroup_matche
 
 _SUBGROUP_RE = re.compile(r"^\s*[\[\【]([^\]\】]{1,60})[\]\】]")
 _RESOLUTION_RE = re.compile(r"\b(2160p|4K|1080p|720p|480p)\b", re.IGNORECASE)
+_PIXEL_DIM_RE = re.compile(r"\b(\d{3,4})\s*[x×]\s*(\d{3,4})\b", re.IGNORECASE)
+_RESOLUTION_EXCLUDE_MAP = {
+    "2160p": "2160p",
+    "4k": "2160p",
+    "1080p": "1080p",
+    "720p": "720p",
+    "480p": "480p",
+}
 _SOURCE_RE = re.compile(
     r"\b(BDRip|BD-Rip|BDMV|BDRemux|Blu[-_ ]?Ray|WEB-DL|WebRip|DVDRip|HDTV)\b", re.IGNORECASE
 )
 _BD_TAG_FALLBACK_RE = re.compile(
-    r"(?:[\[\【\(]\s*BD\s*[\]\】\)]|\bBD\s*(?:1080p|2160p|4K|HEVC|AVC|x265|x264|10bit|Ma10p|Hi10p))",
+    r"(?:[\[\【\(]\s*BD(?:[-_ ]?Box)?\s*[\]\】\)]|\bBD\s*(?:1080p|2160p|4K|HEVC|AVC|x265|x264|10bit|Ma10p|Hi10p|Box)\b)",
     re.IGNORECASE,
 )
 _CODEC_RE = re.compile(r"\b(HEVC|x265|H\.?265|AVC|x264|H\.?264|AV1)\b", re.IGNORECASE)
 _BIT_DEPTH_RE = re.compile(r"\b(10[\s-]?bit|Ma10p|Hi10p|8[\s-]?bit)\b", re.IGNORECASE)
 _SPECIAL_RE = re.compile(r"\b(OVA|OAD|SP\d*|NCOP\d*|NCED\d*|PV\d*|CM\d*|Menu|Bonus)\b", re.IGNORECASE)
 
-# Batch episode range patterns: [01-12], 01-24, 01~12, 全12集, 第01-12话, Fin
+# Batch episode range patterns: [01-12], 01-24, 01~12, 全12集, 第01-12话, Fin, BD-Box
 _RANGE_RE = re.compile(
     r"(?:[\[\【\(第\s])(\d{1,3})\s*[-~～]\s*(\d{1,3})(?:[\]\】\)话話集\s]|$)"
 )
 _FULL_BATCH_RE = re.compile(
-    r"(?:全\s*(\d{1,3})\s*[话話集]|全集|全季|合集|Complete|Batch|\bFin\b|Vol\.?\s*1\s*[-~～]\s*\d+)",
+    r"(?:全\s*(\d{1,3})\s*[话話集回]|全集|全季|合集|Complete|Batch|BD[-_ ]?Box|Blu[-_ ]?Ray\s*Box|\bFin\b|Vol\.?\s*1\s*[-~～]\s*\d+)",
     re.IGNORECASE,
 )
 _SINGLE_VOL_RE = re.compile(
@@ -83,6 +91,18 @@ def parse_anime_title(title: str) -> ParsedRelease:
     if m_res:
         val = m_res.group(1).upper()
         resolution = "2160p" if val in ("4K", "2160P") else val.lower()
+    else:
+        m_dim = _PIXEL_DIM_RE.search(text)
+        if m_dim:
+            w, h = int(m_dim.group(1)), int(m_dim.group(2))
+            if h >= 2000 or w >= 3800:
+                resolution = "2160p"
+            elif h >= 1000 or w >= 1900:
+                resolution = "1080p"
+            elif h >= 680 or w >= 1200:
+                resolution = "720p"
+            elif h >= 400:
+                resolution = "480p"
 
     source = ""
     m_src = _SOURCE_RE.search(text)
@@ -118,8 +138,9 @@ def parse_anime_title(title: str) -> ParsedRelease:
     languages = [label for label, pat in _LANG_PATTERNS if pat.search(text)]
     is_special = bool(_SPECIAL_RE.search(text))
 
-    # Strip resolution & year tokens before episode extraction to avoid false matches (e.g. 1080, 2024)
+    # Strip resolution, pixel dimensions & year tokens before episode extraction
     cleaned = re.sub(r"\b(?:2160p|1080p|720p|480p|x265|x264|h\.?265|h\.?264|10bit|8bit)\b", " ", text, flags=re.IGNORECASE)
+    cleaned = _PIXEL_DIM_RE.sub(" ", cleaned)
     cleaned = re.sub(r"\b(?:19|20)\d{2}\b", " ", cleaned)
 
     episode_range: tuple[int, int] | None = None
@@ -250,10 +271,14 @@ def evaluate_release(
         kw_str = str(kw).strip()
         if not kw_str:
             continue
-        if prefer_batch and parsed.is_batch and kw_str.lower() in _BATCH_MARKER_EXCLUDES:
+        kw_low = kw_str.lower()
+        if prefer_batch and parsed.is_batch and kw_low in _BATCH_MARKER_EXCLUDES:
             continue
-        if kw_str.lower() in lower_title:
+        if kw_low in lower_title:
             return False, -100, [f"命中排除关键词: {kw_str}"]
+        res_target = _RESOLUTION_EXCLUDE_MAP.get(kw_low)
+        if res_target and parsed.resolution and parsed.resolution.lower() == res_target:
+            return False, -100, [f"命中排除分辨率: {kw_str} ({parsed.resolution})"]
 
     include_kws = [str(kw) for kw in (cfg.get("include_keywords") or []) if kw]
     if include_kws:
@@ -332,10 +357,18 @@ def _passes_keyword_filters(
     lower_title: str,
     include_keywords: list[str] | None,
     exclude_keywords: list[str] | None,
+    *,
+    parsed_resolution: str = "",
 ) -> tuple[bool, str]:
     for kw in exclude_keywords or []:
-        if kw and _keyword_group_matches(str(kw), lower_title):
-            return False, f"命中排除关键词: {kw}"
+        kw_str = str(kw).strip()
+        if not kw_str:
+            continue
+        if _keyword_group_matches(kw_str, lower_title):
+            return False, f"命中排除关键词: {kw_str}"
+        res_target = _RESOLUTION_EXCLUDE_MAP.get(kw_str.lower())
+        if res_target and parsed_resolution and parsed_resolution.lower() == res_target:
+            return False, f"命中排除分辨率: {kw_str} ({parsed_resolution})"
 
     inc_list = [str(kw).strip() for kw in (include_keywords or []) if str(kw).strip()]
     if inc_list:
@@ -376,7 +409,15 @@ def match_bd_release(
 
     is_movie_or_single = media_type == "movie" or total_episodes == 1
     if not is_movie_or_single:
-        if not parsed.is_batch:
+        # Treat classic BDRip/BDMV releases without any single-episode number or single-volume tag
+        # (e.g. "[VCB-Studio] Ping Pong 10-bit 1080p HEVC BDRip") as full-season BD batches too.
+        implicit_full_bd = (
+            not parsed.is_batch
+            and parsed.episode is None
+            and not parsed.is_special
+            and not _SINGLE_VOL_RE.search(title)
+        )
+        if not parsed.is_batch and not implicit_full_bd:
             return False, 999, "", -100, ["非全集 BD 合集（跳过单集）"]
         # Reject single-volume BD releases unless full range/complete is explicitly indicated
         if _SINGLE_VOL_RE.search(title) and not _FULL_BATCH_RE.search(title):
@@ -399,6 +440,7 @@ def match_bd_release(
         lower_title,
         rule.get("include_keywords"),
         rule.get("exclude_keywords"),
+        parsed_resolution=parsed.resolution,
     )
     if not kw_ok:
         return False, 999, "", -80, [kw_reason]

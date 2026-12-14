@@ -8,14 +8,15 @@ from typing import Any, Literal
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-DEFAULT_BGM_USER_AGENT = "Ani-Radar/0.2.2 (self-hosted)"
+APP_VERSION = "0.2.3"
+DEFAULT_BGM_USER_AGENT = f"Ani-Radar/{APP_VERSION} (self-hosted)"
 LEGACY_DEFAULT_BGM_USER_AGENT = "ani-radar/0.2.0 (https://github.com/EBShana/ani-radar)"
 MIN_BGM_COVER_CRAWL_INTERVAL_SECONDS = 0.8
 
 
 def generate_default_bgm_user_agent() -> str:
     """Generate a neutral, per-instance Bangumi API User-Agent to isolate rate limits."""
-    return f"Ani-Radar/0.2.2 (self-hosted; id-{secrets.token_hex(4)})"
+    return f"Ani-Radar/{APP_VERSION} (self-hosted; id-{secrets.token_hex(4)})"
 
 
 def normalize_proxy_url(value: str) -> str:
