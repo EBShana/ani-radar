@@ -8,7 +8,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 # Silence benign Python 3.12 SyntaxWarning from p115client's transitive `iterdir` dependency
-warnings.filterwarnings("ignore", category=SyntaxWarning, module=r"^iterdir(\.|$)")
+warnings.filterwarnings("ignore", category=SyntaxWarning)
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from fastapi import FastAPI

@@ -19,7 +19,7 @@ WORKDIR /app
 RUN pip install --no-cache-dir uv
 
 COPY backend/pyproject.toml backend/uv.lock* ./
-RUN uv sync --no-dev --no-install-project
+RUN uv sync --no-dev --no-install-project --compile-bytecode
 
 COPY backend/app ./app
 COPY --from=frontend-builder /frontend/dist /app/static
@@ -27,7 +27,7 @@ COPY --from=frontend-builder /frontend/dist /app/static
 RUN mkdir -p /app/data /media
 
 ENV TZ=Asia/Shanghai \
-    PYTHONWARNINGS="ignore::SyntaxWarning:iterdir" \
+    PYTHONWARNINGS="ignore::SyntaxWarning" \
     ANI_RADAR_HOST=0.0.0.0 \
     ANI_RADAR_PORT=8000 \
     ANI_RADAR_MEDIA_ROOT=/media \
