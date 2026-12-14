@@ -17,21 +17,23 @@ logger = logging.getLogger(__name__)
 EDITABLE_SETTING_KEYS: tuple[str, ...] = (
     # General / Shared Paths
     "media_root",
-    "webhook_base_url",
     "default_downloader_type",
     # 115 Cloud Drive
     "p115_staging_cid",
     "p115_staging_relative_path",
     "p115_default_target_dir",
     "p115_default_transfer_mode",
-    "p115_workflow_preset_id",
     "p115_poll_interval_seconds",
     "p115_check_mount_readiness",
     "p115_mount_stable_checks",
     "p115_mount_wait_timeout_seconds",
     "p115_download_timeout_seconds",
+    "p115_monthly_quota",
+    "p115_api_min_interval_ms",
     "p115_cleanup_staging_dir_on_done",
     "p115_cleanup_offline_record_on_done",
+    "p115_monthly_quota",
+    "p115_api_min_interval_ms",
     # qBittorrent BT Downloader
     "qb_base_url",
     "qb_username",
@@ -41,16 +43,40 @@ EDITABLE_SETTING_KEYS: tuple[str, ...] = (
     "qb_relative_path",
     "qb_default_target_dir",
     "qb_default_transfer_mode",
-    "qb_workflow_preset_id",
-    # Anime Renamer Integration
-    "anime_renamer_base_url",
-    "anime_renamer_api_key",
-    "anime_renamer_default_group_id",
-    "anime_renamer_default_workflow_preset_id",
-    "anime_renamer_default_naming_preset_id",
-    "anime_renamer_default_scrape",
-    "anime_renamer_default_conflict_policy",
-    "anime_renamer_reconcile_interval_seconds",
+    # Built-in Renamer & Metadata / Scraper Engine
+    "renamer_default_naming_preset_id",
+    "renamer_default_conflict_policy",
+    "renamer_keep_empty_dirs",
+    "renamer_asset_policy",
+    "renamer_scan_all_files",
+    "renamer_ignore_special_dirs",
+    "renamer_special_dir_names",
+    "renamer_write_ignore_markers",
+    "renamer_ignore_marker_files",
+    "renamer_network_drive_mode",
+    "renamer_network_drive_paths",
+    "renamer_item_delay_ms",
+    "renamer_scan_dir_delay_ms",
+    "tmdb_api_key",
+    "tmdb_lang",
+    "name_language_order",
+    "renamer_scraper_enabled",
+    "renamer_scraper_write_nfo",
+    "renamer_scraper_source_title",
+    "renamer_scraper_source_overview",
+    "renamer_scraper_source_episodes",
+    "renamer_scraper_source_rating",
+    "renamer_scraper_source_tags",
+    "renamer_scraper_source_credits",
+    "renamer_scraper_download_poster",
+    "renamer_scraper_source_poster",
+    "renamer_scraper_download_season_poster",
+    "renamer_scraper_source_season_poster",
+    "renamer_scraper_download_fanart",
+    "renamer_scraper_download_episode_thumb",
+    "renamer_scraper_overwrite_existing",
+    "renamer_scraper_write_delay_ms",
+    "renamer_scraper_write_concurrency",
     # Bangumi Archive & API
     "bgm_archive_latest_url",
     "bgm_api_base_url",
@@ -77,6 +103,62 @@ EDITABLE_SETTING_KEYS: tuple[str, ...] = (
     "default_max_size_mb",
 )
 
+_INT_KEYS = {
+    "p115_staging_cid",
+    "p115_poll_interval_seconds",
+    "p115_mount_stable_checks",
+    "p115_mount_wait_timeout_seconds",
+    "p115_download_timeout_seconds",
+    "p115_monthly_quota",
+    "p115_api_min_interval_ms",
+    "renamer_item_delay_ms",
+    "renamer_scan_dir_delay_ms",
+    "renamer_scraper_write_delay_ms",
+    "renamer_scraper_write_concurrency",
+    "bgm_calendar_sync_hours",
+    "rss_auto_poll_interval_minutes",
+}
+
+_FLOAT_KEYS = {
+    "indexer_timeout_seconds",
+    "bgm_cover_crawl_interval_seconds",
+}
+
+_NULLABLE_FLOAT_KEYS = {
+    "default_min_size_mb",
+    "default_max_size_mb",
+}
+
+_BOOL_KEYS = {
+    "p115_check_mount_readiness",
+    "p115_cleanup_staging_dir_on_done",
+    "p115_cleanup_offline_record_on_done",
+    "p115_monthly_quota",
+    "p115_api_min_interval_ms",
+    "renamer_keep_empty_dirs",
+    "renamer_scan_all_files",
+    "renamer_ignore_special_dirs",
+    "renamer_write_ignore_markers",
+    "renamer_network_drive_mode",
+    "renamer_scraper_enabled",
+    "renamer_scraper_write_nfo",
+    "renamer_scraper_download_poster",
+    "renamer_scraper_download_season_poster",
+    "renamer_scraper_download_fanart",
+    "renamer_scraper_download_episode_thumb",
+    "renamer_scraper_overwrite_existing",
+    "rss_auto_poll_enabled",
+    "bgm_cover_crawl_enabled",
+}
+
+_LIST_STR_KEYS = {
+    "rss_default_channels",
+    "default_preferred_subgroups",
+    "default_include_keywords",
+    "default_exclude_keywords",
+    "default_preferred_resolutions",
+}
+
 
 def serialize_settings(cfg: Settings) -> dict[str, Any]:
     out: dict[str, Any] = {}
@@ -89,108 +171,64 @@ def serialize_settings(cfg: Settings) -> dict[str, Any]:
 def _coerce_value(key: str, raw: Any) -> Any:
     if key == "media_root":
         return Path(str(raw).strip() or "/media")
-    if key in (
-        "p115_staging_cid",
-        "p115_poll_interval_seconds",
-        "p115_mount_stable_checks",
-        "p115_mount_wait_timeout_seconds",
-        "p115_download_timeout_seconds",
-        "anime_renamer_reconcile_interval_seconds",
-        "bgm_calendar_sync_hours",
-        "rss_auto_poll_interval_minutes",
-    ):
+    if key in _INT_KEYS:
         return int(raw)
-    if key in ("indexer_timeout_seconds", "bgm_cover_crawl_interval_seconds"):
+    if key in _FLOAT_KEYS:
         return float(raw)
-    if key in ("default_min_size_mb", "default_max_size_mb"):
+    if key in _NULLABLE_FLOAT_KEYS:
         if raw in (None, ""):
             return None
         return float(raw)
-    if key == "anime_renamer_default_scrape":
-        if raw in (None, ""):
-            return None
+    if key in _BOOL_KEYS:
         if isinstance(raw, str):
-            low = raw.strip().lower()
-            if low in ("true", "1", "yes"):
-                return True
-            if low in ("false", "0", "no"):
-                return False
-            return None
+            return raw.strip().lower() in ("true", "1", "yes", "on")
         return bool(raw)
-    if key in (
-        "p115_check_mount_readiness",
-        "p115_cleanup_staging_dir_on_done",
-        "p115_cleanup_offline_record_on_done",
-        "rss_auto_poll_enabled",
-        "bgm_cover_crawl_enabled",
-    ):
-        return bool(raw)
-    if key in (
-        "rss_default_channels",
-        "default_preferred_subgroups",
-        "default_include_keywords",
-        "default_exclude_keywords",
-        "default_preferred_resolutions",
-    ):
+    if key in _LIST_STR_KEYS:
         if isinstance(raw, str):
-            return [s.strip() for s in raw.split(",") if s.strip()]
+            return [x.strip() for x in raw.replace("，", ",").split(",") if x.strip()]
         if isinstance(raw, list):
-            return [str(s).strip() for s in raw if str(s).strip()]
+            return [str(x).strip() for x in raw if str(x).strip()]
         return []
-    return str(raw).strip() if isinstance(raw, str) else raw
+    return "" if raw is None else str(raw).strip()
 
 
-def apply_updates_to_settings(cfg: Settings, updates: dict[str, Any]) -> dict[str, Any]:
-    """Validate and apply updates onto the live Settings object in-place."""
-    applied: dict[str, Any] = {}
-    for key, raw_val in updates.items():
-        if key not in EDITABLE_SETTING_KEYS:
-            continue
-        coerced = _coerce_value(key, raw_val)
-        # Enforce sane minimums on intervals/counts
-        if key == "p115_poll_interval_seconds":
-            coerced = max(5, coerced)
-        elif key == "p115_mount_stable_checks":
-            coerced = max(1, coerced)
-        elif key == "p115_mount_wait_timeout_seconds":
-            coerced = max(30, coerced)
-        elif key == "p115_download_timeout_seconds":
-            coerced = max(60, coerced)
-        elif key == "bgm_calendar_sync_hours":
-            coerced = max(1, coerced)
-        elif key == "rss_auto_poll_interval_minutes":
-            coerced = max(1, coerced)
-        elif key == "indexer_timeout_seconds":
-            coerced = max(3.0, coerced)
-        elif key == "bgm_cover_crawl_interval_seconds":
-            coerced = max(0.3, coerced)
-        setattr(cfg, key, coerced)
-        applied[key] = str(coerced) if isinstance(coerced, Path) else coerced
-    return applied
+def apply_setting_value(cfg: Settings, key: str, raw: Any) -> Any:
+    if key not in EDITABLE_SETTING_KEYS:
+        return None
+    coerced = _coerce_value(key, raw)
+    setattr(cfg, key, coerced)
+    return str(coerced) if isinstance(coerced, Path) else coerced
 
 
 async def load_persisted_settings(session: AsyncSession, cfg: Settings) -> dict[str, Any]:
-    rows = list((await session.execute(select(AppSetting))).scalars().all())
-    stored = {r.key: r.value_json for r in rows}
-    if not stored:
-        return {}
-    return apply_updates_to_settings(cfg, stored)
+    """Load persisted settings from SQLite and apply onto the live Settings object."""
+    rows = (await session.execute(select(AppSetting))).scalars().all()
+    loaded: dict[str, Any] = {}
+    for row in rows:
+        if row.key not in EDITABLE_SETTING_KEYS:
+            continue
+        try:
+            loaded[row.key] = apply_setting_value(cfg, row.key, row.value_json)
+        except Exception as exc:
+            logger.warning("Skipping invalid persisted setting %s=%r: %s", row.key, row.value_json, exc)
+    return loaded
 
 
 async def save_persisted_settings(
-    session: AsyncSession, cfg: Settings, updates: dict[str, Any]
+    session: AsyncSession,
+    cfg: Settings,
+    updates: dict[str, Any],
 ) -> dict[str, Any]:
-    applied = apply_updates_to_settings(cfg, updates)
-    if not applied:
-        return serialize_settings(cfg)
-
-    rows = [{"key": k, "value_json": v} for k, v in applied.items()]
-    stmt = sqlite_insert(AppSetting).values(rows)
-    stmt = stmt.on_conflict_do_update(
-        index_elements=[AppSetting.key],
-        set_={"value_json": stmt.excluded.value_json},
-    )
-    await session.execute(stmt)
+    """Validate, apply in-memory, and persist runtime settings to SQLite."""
+    for key, raw_val in updates.items():
+        if key not in EDITABLE_SETTING_KEYS:
+            continue
+        stored_val = apply_setting_value(cfg, key, raw_val)
+        stmt = sqlite_insert(AppSetting).values(key=key, value_json=stored_val)
+        stmt = stmt.on_conflict_do_update(
+            index_elements=[AppSetting.key],
+            set_={"value_json": stored_val},
+        )
+        await session.execute(stmt)
     await session.commit()
-    logger.info("Persisted %d setting keys to SQLite: %s", len(applied), sorted(applied.keys()))
     return serialize_settings(cfg)

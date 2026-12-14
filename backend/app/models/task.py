@@ -57,8 +57,10 @@ class DownloadTask(Base):
     staging_parent_cid: Mapped[int] = mapped_column(Integer, default=0)
     staging_folder_cid: Mapped[int] = mapped_column(Integer, default=0)
     staging_folder_name: Mapped[str] = mapped_column(String(255), default="")
-    # Path passed to Anime Renamer (relative to MEDIA_ROOT)
+    # Path passed to built-in renamer (relative to MEDIA_ROOT)
     ingest_relative_path: Mapped[str] = mapped_column(String(1024), default="")
+    # Optional explicit file paths (relative to MEDIA_ROOT) for rootless multi-file BT torrents
+    ingest_explicit_files: Mapped[list[str]] = mapped_column(JSON, default=list)
 
     # Work identification bound upfront (never guessed from messy download filenames)
     series_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
@@ -67,10 +69,8 @@ class DownloadTask(Base):
     media_type: Mapped[str] = mapped_column(String(16), default="")
     season: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
-    # Anime Renamer ingest options
-    group_id: Mapped[str] = mapped_column(String(64), default="")
+    # Built-in renamer ingest options
     target_dir: Mapped[str] = mapped_column(String(1024), default="")
-    workflow_preset_id: Mapped[str] = mapped_column(String(64), default="")
     naming_preset_id: Mapped[str] = mapped_column(String(64), default="")
     transfer_mode: Mapped[str] = mapped_column(String(16), default="")
     scrape: Mapped[bool | None] = mapped_column(Boolean, nullable=True, default=None)

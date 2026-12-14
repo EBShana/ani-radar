@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Check, Copy, Edit3, Plus, Star, Trash2, X } from 'lucide-react'
 import { api, type SubscriptionPreset, type SubscriptionPresetPayload } from '../api'
 import { useFeedback } from '../components/FeedbackProvider'
+import { Select } from '../components/Select'
 import { TagListInput } from '../components/TagListInput'
 import {
   COMMON_EXCLUDE_SUGGESTIONS,
@@ -18,7 +19,6 @@ const EMPTY_FORM: SubscriptionPresetPayload = {
   downloader_type: 'p115',
   transfer_mode: 'move',
   target_dir: '',
-  group_id: '',
   naming_preset_id: '',
   scrape: true,
   conflict_policy: '',
@@ -59,6 +59,12 @@ export function PresetsPage({ embedded = false }: { embedded?: boolean } = {}) {
     queryKey: ['bd-rules'],
     queryFn: api.listBdRules,
   })
+
+  const namingPresetsQuery = useQuery({
+    queryKey: ['naming-presets'],
+    queryFn: api.listNamingPresets,
+  })
+  const namingPresets = namingPresetsQuery.data?.presets || []
 
   const webSubgroupSuggestions = useSubgroupSuggestions('web')
 
@@ -111,7 +117,6 @@ export function PresetsPage({ embedded = false }: { embedded?: boolean } = {}) {
       downloader_type: p.downloader_type,
       transfer_mode: p.transfer_mode,
       target_dir: p.target_dir,
-      group_id: p.group_id,
       naming_preset_id: p.naming_preset_id,
       scrape: p.scrape,
       conflict_policy: p.conflict_policy,
@@ -151,19 +156,19 @@ export function PresetsPage({ embedded = false }: { embedded?: boolean } = {}) {
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-800 bg-slate-900/50 p-4">
         <div>
           {embedded ? (
             <>
               <h2 className="text-base font-bold text-white">订阅规则预设</h2>
-              <p className="text-xs text-slate-400">
+              <p className="mt-0.5 text-xs text-slate-400">
                 集中管理下载渠道（115 / qBittorrent）、字幕组规则、老番仅等 BD 模式及关联 BD 洗版规则
               </p>
             </>
           ) : (
             <>
               <h1 className="text-2xl font-bold text-white">订阅规则预设中心</h1>
-              <p className="text-sm text-slate-400">
+              <p className="mt-0.5 text-sm text-slate-400">
                 集中管理下载渠道（115 / qBittorrent）、整理模式、目录与过滤评分规则；订阅新番时一键选用
               </p>
             </>
@@ -171,9 +176,9 @@ export function PresetsPage({ embedded = false }: { embedded?: boolean } = {}) {
         </div>
         <button
           onClick={openNew}
-          className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-500"
+          className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-indigo-500"
         >
-          <Plus className="h-4 w-4" /> 新建规则预设
+          <Plus className="h-3.5 w-3.5" /> 新建规则预设
         </button>
       </div>
 
@@ -187,11 +192,11 @@ export function PresetsPage({ embedded = false }: { embedded?: boolean } = {}) {
       )}
 
       {/* Preset Cards Grid */}
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2 xl:grid-cols-3">
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
         {presets.map((p) => (
           <div
             key={p.id}
-            className={`flex flex-col justify-between rounded-2xl border p-5 transition ${
+            className={`flex h-full min-h-[250px] flex-col justify-between rounded-2xl border p-5 transition ${
               p.is_default
                 ? 'border-indigo-500/60 bg-indigo-950/20'
                 : 'border-slate-800 bg-slate-900/60'
@@ -375,7 +380,7 @@ export function PresetsPage({ embedded = false }: { embedded?: boolean } = {}) {
 
               <label className="block">
                 <span className="text-xs text-slate-400">下载途径</span>
-                <select
+                <Select
                   value={form.downloader_type}
                   onChange={(e) => {
                     const dl = e.target.value as 'p115' | 'qbittorrent'
@@ -386,19 +391,19 @@ export function PresetsPage({ embedded = false }: { embedded?: boolean } = {}) {
                 >
                   <option value="p115">115 网盘云端离线</option>
                   <option value="qbittorrent">qBittorrent (本地 BT 下载)</option>
-                </select>
+                </Select>
               </label>
 
               <label className="block">
-                <span className="text-xs text-slate-400">Anime Renamer 整理模式</span>
-                <select
+                <span className="text-xs text-slate-400">整理模式</span>
+                <Select
                   value={form.transfer_mode}
                   onChange={(e) => patch('transfer_mode', e.target.value as 'move' | 'hardlink')}
                   className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
                 >
-                  <option value="move">move（云端直接移动，推荐 115）</option>
+                  <option value="move">move（直接移动，推荐 115）</option>
                   <option value="hardlink">hardlink（硬链接保种，推荐 qBittorrent）</option>
-                </select>
+                </Select>
               </label>
 
               <label className="block">
@@ -412,24 +417,40 @@ export function PresetsPage({ embedded = false }: { embedded?: boolean } = {}) {
               </label>
 
               <label className="block">
+                <span className="text-xs text-slate-400">重命名模板预设</span>
+                <Select
+                  value={form.naming_preset_id}
+                  onChange={(e) => patch('naming_preset_id', e.target.value)}
+                  className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
+                >
+                  <option value="">跟随全局默认重命名预设</option>
+                  {namingPresets.map((np) => (
+                    <option key={np.id} value={np.id}>
+                      {np.name} ({np.id})
+                    </option>
+                  ))}
+                </Select>
+              </label>
+
+              <label className="block">
                 <span className="text-xs text-slate-400">冲突策略</span>
-                <select
+                <Select
                   value={form.conflict_policy}
                   onChange={(e) =>
                     patch('conflict_policy', e.target.value as '' | 'skip' | 'overwrite' | 'suffix')
                   }
                   className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
                 >
-                  <option value="">沿用全局 / Renamer 设置</option>
+                  <option value="">沿用全局默认设置</option>
                   <option value="skip">skip（跳过冲突）</option>
                   <option value="overwrite">overwrite（覆盖）</option>
                   <option value="suffix">suffix（追加后缀）</option>
-                </select>
+                </Select>
               </label>
 
               <label className="block">
                 <span className="text-xs text-slate-400">追更与 BD 洗版模式</span>
-                <select
+                <Select
                   value={form.subscribe_mode}
                   onChange={(e) => {
                     const nextMode = e.target.value as 'web_only' | 'web_and_bd' | 'bd_only'
@@ -445,12 +466,12 @@ export function PresetsPage({ embedded = false }: { embedded?: boolean } = {}) {
                   <option value="web_only">仅追更 WEB（不洗 BD）</option>
                   <option value="web_and_bd">追更 WEB + 完结后自动洗 BD 全集</option>
                   <option value="bd_only">老番收藏：跳过 WEB，仅等 BD 全集</option>
-                </select>
+                </Select>
               </label>
 
               <label className="block">
                 <span className="text-xs text-slate-400">关联 BD 洗版规则</span>
-                <select
+                <Select
                   value={form.bd_upgrade_rule_id ?? ''}
                   disabled={form.subscribe_mode === 'web_only'}
                   onChange={(e) =>
@@ -464,7 +485,7 @@ export function PresetsPage({ embedded = false }: { embedded?: boolean } = {}) {
                       {r.name}
                     </option>
                   ))}
-                </select>
+                </Select>
               </label>
 
               <div className="block sm:col-span-2">

@@ -63,7 +63,6 @@ class SubscribeSeriesRequest(BaseModel):
     preset_id: int | None = None
     downloader_type: Literal["", "p115", "qbittorrent"] = ""
     target_dir: str = ""
-    group_id: str = ""
     naming_preset_id: str = ""
     transfer_mode: Literal["", "move", "hardlink"] = ""
     mikan_bangumi_id: str = ""
@@ -105,7 +104,6 @@ class UpdateSeriesRequest(BaseModel):
     preset_id: int | None = None
     downloader_type: Literal["p115", "qbittorrent"] | None = None
     target_dir: str | None = None
-    group_id: str | None = None
     naming_preset_id: str | None = None
     transfer_mode: Literal["", "move", "hardlink"] | None = None
     mikan_bangumi_id: str | None = None
@@ -154,7 +152,6 @@ class SeriesResponse(BaseModel):
     total_episodes: int
     preset_id: int | None = None
     downloader_type: str = "p115"
-    group_id: str
     target_dir: str
     naming_preset_id: str
     transfer_mode: str
@@ -218,7 +215,6 @@ class SubscriptionPresetPayload(BaseModel):
     downloader_type: Literal["p115", "qbittorrent"] = "p115"
     transfer_mode: Literal["", "move", "hardlink"] = "move"
     target_dir: str = ""
-    group_id: str = ""
     naming_preset_id: str = ""
     scrape: bool = True
     conflict_policy: Literal["", "skip", "overwrite", "suffix"] = ""
@@ -256,7 +252,7 @@ class BdUpgradeRulePayload(BaseModel):
     downloader_type: Literal["", "p115", "qbittorrent"] = ""
     transfer_mode: Literal["", "move", "hardlink"] = ""
     target_dir: str = ""
-    workflow_preset_id: str = ""
+    naming_preset_id: str = ""
     delete_old_qb_torrents: bool = True
     max_backoff_days: int = Field(default=90, ge=1, le=365)
     dormant_after_empty_checks: int = Field(default=0, ge=0, le=500)

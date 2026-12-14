@@ -438,7 +438,6 @@ class AutoRssPoller:
                     tmdb_id=series.tmdb_id,
                     media_type=series.media_type,  # type: ignore[arg-type]
                     season=series.season,
-                    group_id=series.group_id,
                     target_dir=series.target_dir,
                     naming_preset_id=series.naming_preset_id,
                     transfer_mode=series.transfer_mode,  # type: ignore[arg-type]

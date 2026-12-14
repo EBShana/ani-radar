@@ -101,7 +101,6 @@ export interface SeriesItem {
   total_episodes: number
   preset_id?: number | null
   downloader_type?: 'p115' | 'qbittorrent' | string
-  group_id: string
   target_dir: string
   naming_preset_id: string
   transfer_mode: string
@@ -174,19 +173,101 @@ export interface ReleaseItem {
   match_reasons: string[]
 }
 
-export interface RenamerWorkflowPreset {
-  id: string
-  name: string
-  naming_preset_id?: string
-  transfer_mode?: string
-  scraper_enabled?: boolean
-  is_default?: boolean
+export interface NamingPresetOptions {
+  subtitle_mode: 'follow' | 'keep'
+  auto_append_ext: boolean
+  auto_episode_padding: boolean
+  max_filename_bytes: number
+  forbidden_chars: string
+  show_folder_template: string
+  season_folder_template: string
+  specials_dir: string
+  preserve_structure: boolean
+  movie_layout: 'folder' | 'special'
+  special_folder_suffix: string
+  default_season: number
+  special_season_zero: boolean
+  ova_policy: 'move' | 'ignore'
+  special_video_policy: 'root' | 'season'
+  special_folder_conflict: 'season' | 'merge'
 }
 
-export interface RenamerIntegrationConfig {
-  default_workflow_preset_id?: string
-  default_workflow_preset_name?: string
-  workflow_presets?: RenamerWorkflowPreset[]
+export interface NamingPresetItem {
+  id: string
+  name: string
+  is_default: boolean
+  library_profile: string
+  templates: {
+    episode: { pattern: string; output_mode: string }
+    special: { pattern: string; output_mode: string }
+    movie: { pattern: string; output_mode: string }
+  }
+  options: NamingPresetOptions
+  created_at?: string
+  updated_at?: string
+}
+
+export interface TemplateFieldSpec {
+  key: string
+  label: string
+  category: string
+  example: string
+  description: string
+}
+
+export interface TemplatePreviewSample {
+  pattern: string
+  filename: string
+  relative_path: string
+  subtitle_example: string
+  errors: string[]
+  warnings: string[]
+}
+
+export interface RenamerOperationItem {
+  id: number
+  seq: number
+  category: string
+  kind: string
+  season: number | null
+  episode: number | null
+  ep_title: string
+  original_path: string
+  target_path: string
+  status: string
+  message: string
+}
+
+export interface RenamerOperationRecord {
+  id: string
+  task_id: string
+  series_id: number | null
+  bangumi_id: number | null
+  tmdb_id: number | null
+  work_title: string
+  media_type: string
+  preset_id: string
+  preset_name: string
+  source_path: string
+  target_dir: string
+  transfer_mode: string
+  conflict_policy: string
+  status: string
+  message: string
+  counts: { done?: number; skipped?: number; failed?: number; conflict?: number }
+  scrape_summary: {
+    works_scraped?: number
+    nfo_written?: number
+    images_downloaded?: number
+    skipped?: number
+    failed?: number
+    errors?: string[]
+  } | null
+  scraped_files_count: number
+  show_root: string
+  created_at: string
+  updated_at: string
+  items?: RenamerOperationItem[]
 }
 
 export interface DownloadTask {
@@ -203,7 +284,6 @@ export interface DownloadTask {
   tmdb_id: number | null
   media_type: string
   season: number | null
-  workflow_preset_id?: string
   naming_preset_id?: string
   target_dir: string
   transfer_mode: string
@@ -229,13 +309,11 @@ export interface DownloadTask {
 
 export interface AppSettingsData {
   media_root: string
-  webhook_base_url: string
   default_downloader_type: 'p115' | 'qbittorrent'
   p115_staging_cid: number
   p115_staging_relative_path: string
   p115_default_target_dir: string
-  p115_default_transfer_mode: '' | 'move' | 'hardlink'
-  p115_workflow_preset_id: string
+  p115_default_transfer_mode: 'move' | 'hardlink'
   p115_poll_interval_seconds: number
   p115_check_mount_readiness: boolean
   p115_mount_stable_checks: number
@@ -243,6 +321,8 @@ export interface AppSettingsData {
   p115_download_timeout_seconds: number
   p115_cleanup_staging_dir_on_done: boolean
   p115_cleanup_offline_record_on_done: boolean
+  p115_monthly_quota: number
+  p115_api_min_interval_ms: number
   qb_base_url: string
   qb_username: string
   qb_password: string
@@ -250,16 +330,41 @@ export interface AppSettingsData {
   qb_save_path: string
   qb_relative_path: string
   qb_default_target_dir: string
-  qb_default_transfer_mode: '' | 'hardlink' | 'move'
-  qb_workflow_preset_id: string
-  anime_renamer_base_url: string
-  anime_renamer_api_key: string
-  anime_renamer_default_group_id: string
-  anime_renamer_default_workflow_preset_id: string
-  anime_renamer_default_naming_preset_id: string
-  anime_renamer_default_scrape: boolean | null
-  anime_renamer_default_conflict_policy: '' | 'skip' | 'overwrite' | 'suffix'
-  anime_renamer_reconcile_interval_seconds: number
+  qb_default_transfer_mode: 'hardlink' | 'move'
+  // Built-in Renamer & Scraper
+  renamer_default_naming_preset_id: string
+  renamer_default_conflict_policy: 'skip' | 'overwrite' | 'suffix'
+  renamer_keep_empty_dirs: boolean
+  renamer_asset_policy: 'move' | 'keep'
+  renamer_scan_all_files: boolean
+  renamer_ignore_special_dirs: boolean
+  renamer_special_dir_names: string
+  renamer_write_ignore_markers: boolean
+  renamer_ignore_marker_files: string
+  renamer_network_drive_mode: boolean
+  renamer_network_drive_paths: string
+  renamer_item_delay_ms: number
+  renamer_scan_dir_delay_ms: number
+  tmdb_api_key: string
+  tmdb_lang: string
+  name_language_order: 'cn_tw_jp_en' | 'cn_jp_tw_en' | 'cn_tw_en_jp'
+  renamer_scraper_enabled: boolean
+  renamer_scraper_write_nfo: boolean
+  renamer_scraper_source_title: 'tmdb_first' | 'bangumi_first' | 'tmdb' | 'bangumi'
+  renamer_scraper_source_overview: 'bangumi_first' | 'tmdb_first' | 'tmdb' | 'bangumi'
+  renamer_scraper_source_episodes: 'bangumi_first' | 'tmdb_first' | 'tmdb' | 'bangumi'
+  renamer_scraper_source_rating: 'bangumi_first' | 'tmdb_first' | 'tmdb' | 'bangumi'
+  renamer_scraper_source_tags: 'merge' | 'bangumi_first' | 'tmdb_first' | 'tmdb' | 'bangumi'
+  renamer_scraper_source_credits: 'bangumi_first' | 'tmdb_first' | 'tmdb' | 'bangumi'
+  renamer_scraper_download_poster: boolean
+  renamer_scraper_source_poster: 'tmdb_first' | 'bangumi_first' | 'tmdb' | 'bangumi'
+  renamer_scraper_download_season_poster: boolean
+  renamer_scraper_source_season_poster: 'tmdb_first' | 'bangumi_first' | 'tmdb' | 'bangumi'
+  renamer_scraper_download_fanart: boolean
+  renamer_scraper_download_episode_thumb: boolean
+  renamer_scraper_overwrite_existing: boolean
+  renamer_scraper_write_delay_ms: number
+  renamer_scraper_write_concurrency: number
   bgm_archive_latest_url: string
   bgm_api_base_url: string
   bgm_user_agent: string
@@ -303,7 +408,6 @@ export interface SubscriptionPreset {
   downloader_type: 'p115' | 'qbittorrent'
   transfer_mode: 'move' | 'hardlink'
   target_dir: string
-  group_id: string
   naming_preset_id: string
   scrape: boolean
   conflict_policy: '' | 'skip' | 'overwrite' | 'suffix'
@@ -338,7 +442,7 @@ export interface BdUpgradeRule {
   downloader_type: '' | 'p115' | 'qbittorrent'
   transfer_mode: '' | 'move' | 'hardlink'
   target_dir: string
-  workflow_preset_id: string
+  naming_preset_id: string
   delete_old_qb_torrents: boolean
   max_backoff_days: number
   dormant_after_empty_checks: number
@@ -667,6 +771,14 @@ export const api = {
   undoTask: (id: string) => request<{ ok: boolean }>(`/api/tasks/${id}/undo`, { method: 'POST' }),
 
   // 115 & Renamer
+  getP115Quota: () =>
+    request<{
+      month: string
+      used: number
+      limit: number
+      remaining: number | null
+      exceeded: boolean
+    }>('/api/p115/quota'),
   testP115: () =>
     request<{
       ok: boolean
@@ -693,17 +805,105 @@ export const api = {
     }>(`/api/p115/qrcode?app=${encodeURIComponent(app)}`, { method: 'POST' }),
   checkP115Qr: (uid: string) =>
     request<{ status: string; message: string }>(`/api/p115/qrcode/${encodeURIComponent(uid)}`),
-  testRenamer: () =>
+  // Built-in Renamer: Naming Presets, Template Preview, Operations & TMDB Test
+  getTemplateFields: () =>
     request<{
-      ok: boolean
-      health: unknown
-      groups: Array<{ id?: string; name?: string }> | Record<string, unknown>
-      naming_presets: Array<{ id?: string; name?: string }> | Record<string, unknown>
-      integration_config?: RenamerIntegrationConfig
-      workflow_presets?: RenamerWorkflowPreset[]
-    }>('/api/renamer/test'),
-  getRenamerIntegrationConfig: () =>
-    request<RenamerIntegrationConfig>('/api/renamer/integration-config'),
+      categories: Array<{ key: string; label: string }>
+      fields: TemplateFieldSpec[]
+    }>('/api/renamer/fields'),
+  previewTemplate: (body: {
+    templates?: NamingPresetItem['templates'] | Record<string, unknown>
+    options?: NamingPresetOptions | Record<string, unknown>
+  }) =>
+    request<{
+      samples: Record<'episode' | 'special' | 'movie', TemplatePreviewSample>
+      defaults: {
+        templates: NamingPresetItem['templates']
+        options: NamingPresetOptions
+      }
+    }>('/api/renamer/preview-template', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  listNamingPresets: () =>
+    request<{ presets: NamingPresetItem[] }>('/api/renamer/naming-presets'),
+  createNamingPreset: (body: {
+    name: string
+    library_profile?: string
+    templates: NamingPresetItem['templates']
+    options: NamingPresetOptions
+  }) =>
+    request<{ preset: NamingPresetItem }>('/api/renamer/naming-presets', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  updateNamingPreset: (
+    id: string,
+    body: {
+      name: string
+      library_profile?: string
+      templates: NamingPresetItem['templates']
+      options: NamingPresetOptions
+    },
+  ) =>
+    request<{ preset: NamingPresetItem }>(`/api/renamer/naming-presets/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
+  deleteNamingPreset: (id: string) =>
+    request<{ ok: boolean }>(`/api/renamer/naming-presets/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  setDefaultNamingPreset: (id: string) =>
+    request<{ preset: NamingPresetItem }>(
+      `/api/renamer/naming-presets/${encodeURIComponent(id)}/default`,
+      { method: 'POST' },
+    ),
+  duplicateNamingPreset: (id: string) =>
+    request<{ preset: NamingPresetItem }>(
+      `/api/renamer/naming-presets/${encodeURIComponent(id)}/duplicate`,
+      { method: 'POST' },
+    ),
+  exportNamingPresets: () =>
+    request<{ version: number; naming_presets: unknown[] }>('/api/renamer/naming-presets/export'),
+  importNamingPresets: (body: Record<string, unknown>) =>
+    request<{ ok: boolean; imported_count: number; presets: NamingPresetItem[] }>(
+      '/api/renamer/naming-presets/import',
+      { method: 'POST', body: JSON.stringify(body) },
+    ),
+  listOperations: (status = '') =>
+    request<{ operations: RenamerOperationRecord[] }>(
+      `/api/renamer/operations${status ? `?status=${encodeURIComponent(status)}` : ''}`,
+    ),
+  getOperation: (id: string) =>
+    request<{ operation: RenamerOperationRecord }>(
+      `/api/renamer/operations/${encodeURIComponent(id)}`,
+    ),
+  undoOperation: (id: string) =>
+    request<{
+      operation_id: string
+      status: string
+      message: string
+      counts: Record<string, number>
+    }>(`/api/renamer/operations/${encodeURIComponent(id)}/undo`, { method: 'POST' }),
+  rescrapeOperation: (id: string, overwrite = true) =>
+    request<{
+      operation_id: string
+      scrape: Record<string, unknown>
+      message: string
+    }>(`/api/renamer/operations/${encodeURIComponent(id)}/rescrape`, {
+      method: 'POST',
+      body: JSON.stringify({ overwrite }),
+    }),
+  deleteOperation: (id: string) =>
+    request<{ ok: boolean }>(`/api/renamer/operations/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  testTmdb: (api_key = '') =>
+    request<{ ok: boolean; message?: string; tmdb?: Record<string, unknown> }>(
+      '/api/renamer/test-tmdb',
+      { method: 'POST', body: JSON.stringify({ api_key }) },
+    ),
 
   // Persistent Global Settings
   getSettings: () => request<{ settings: AppSettingsData }>('/api/settings'),

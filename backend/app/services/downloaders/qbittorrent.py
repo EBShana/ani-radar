@@ -175,15 +175,17 @@ class QBittorrentDownloader(BaseDownloader):
         }
 
     async def submit(self, task_id: str, url: str) -> SubmittedDownload:
+        # Save directly into qb_save_path (no opaque task-xxx subfolder).
+        # Exact file or torrent root folder is resolved from qB's `content_path` on completion.
         base_save = self.settings.qb_save_path.rstrip("/")
-        task_save_path = f"{base_save}/{task_id}" if base_save else task_id
 
         form_data: dict[str, Any] = {
             "urls": url,
-            "savepath": task_save_path,
             "tags": task_id,
             "autoTMM": "false",
         }
+        if base_save:
+            form_data["savepath"] = base_save
         if self.settings.qb_category:
             form_data["category"] = self.settings.qb_category
 
@@ -246,22 +248,20 @@ class QBittorrentDownloader(BaseDownloader):
         info_hash = added_ids[0] if added_ids else extract_magnet_info_hash(url)
         raw_rel = self.settings.qb_relative_path.strip()
         rel_base = raw_rel.rstrip("/") if raw_rel != "/" else "/"
-        ingest_rel_path = str(PurePosixPath(rel_base) / task_id) if rel_base else task_id
 
         logger.info(
-            "Submitted qBittorrent task id=%s info_hash=%s savepath=%s ingest_path=%s",
+            "Submitted qBittorrent task id=%s info_hash=%s savepath=%s",
             task_id,
             info_hash,
-            task_save_path,
-            ingest_rel_path,
+            base_save,
         )
         return SubmittedDownload(
             info_hash=info_hash,
             staging_parent_cid=0,
             staging_folder_cid=0,
-            staging_folder_name=task_id,
-            ingest_relative_path=ingest_rel_path,
-            raw_response={"response": raw_payload, "savepath": task_save_path},
+            staging_folder_name="",
+            ingest_relative_path=rel_base,
+            raw_response={"response": raw_payload, "savepath": base_save},
         )
 
     async def poll(
@@ -305,12 +305,17 @@ class QBittorrentDownloader(BaseDownloader):
             )
 
         if progress_ratio >= 1.0 or raw_state in _QB_COMPLETED_STATES:
+            resolved_path, resolved_files = await self._resolve_completed_paths(
+                item=item, info_hash=str(item.get("hash") or info_hash).strip().lower()
+            )
             return DownloadPollResult(
                 state=CloudDownloadState.COMPLETED,
                 progress=100.0,
-                file_count=1,
+                file_count=len(resolved_files) if resolved_files else 1,
                 task_name=name,
                 raw_task=item,
+                resolved_ingest_path=resolved_path,
+                resolved_files=resolved_files,
             )
 
         dl_state = (
@@ -324,6 +329,66 @@ class QBittorrentDownloader(BaseDownloader):
             task_name=name,
             raw_task=item,
         )
+
+    async def _resolve_completed_paths(
+        self, *, item: dict[str, Any], info_hash: str
+    ) -> tuple[str, list[str] | None]:
+        """Map qBittorrent's `content_path` (and torrent file list if rootless) onto MEDIA_ROOT."""
+        raw_rel = self.settings.qb_relative_path.strip()
+        rel_base = raw_rel.rstrip("/") if raw_rel != "/" else ""
+        base_save = self.settings.qb_save_path.replace("\\", "/").rstrip("/")
+        save_path = str(item.get("save_path") or "").replace("\\", "/").rstrip("/")
+        content_path = str(item.get("content_path") or "").replace("\\", "/").rstrip("/")
+        name = str(item.get("name") or "").strip()
+
+        def _join_rel(sub: str) -> str:
+            clean = sub.lstrip("/")
+            if not clean:
+                return rel_base
+            return str(PurePosixPath(rel_base) / clean) if rel_base else clean
+
+        # Compute sub-path relative to qb_save_path (or torrent's save_path)
+        anchor = base_save or save_path
+        if content_path and anchor:
+            if content_path == anchor or content_path == save_path:
+                # Rootless multi-file torrent directly in save_path -> query exact torrent files
+                explicit: list[str] = []
+                if info_hash:
+                    try:
+                        f_resp = await self._request(
+                            "GET", "/api/v2/torrents/files", params={"hash": info_hash}
+                        )
+                        f_items = f_resp.json()
+                        if isinstance(f_items, list):
+                            sub_prefix = ""
+                            if save_path and base_save and save_path.startswith(base_save + "/"):
+                                sub_prefix = save_path[len(base_save) + 1 :]
+                            for f in f_items:
+                                fname = str(f.get("name") or "").replace("\\", "/").lstrip("/")
+                                if fname:
+                                    full_sub = f"{sub_prefix}/{fname}" if sub_prefix else fname
+                                    explicit.append(_join_rel(full_sub))
+                    except Exception as exc:
+                        logger.warning(
+                            "Failed to fetch qB torrent files for %s: %s", info_hash, exc
+                        )
+                base_dir = (
+                    _join_rel(save_path[len(base_save) + 1 :])
+                    if save_path and base_save and save_path.startswith(base_save + "/")
+                    else rel_base
+                )
+                return base_dir, explicit or None
+            if content_path.startswith(anchor + "/"):
+                sub = content_path[len(anchor) + 1 :]
+                return _join_rel(sub), None
+            if save_path and content_path.startswith(save_path + "/"):
+                sub = content_path[len(save_path) + 1 :]
+                return _join_rel(sub), None
+
+        # Fallback when mocked/older qB doesn't return content_path
+        if name:
+            return _join_rel(name), None
+        return rel_base, None
 
     async def cleanup_after_ingest(
         self,

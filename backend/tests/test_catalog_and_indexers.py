@@ -15,8 +15,8 @@ from app.services.catalog.bgm_api import BangumiApiClient
 from app.services.downloaders.p115 import P115Downloader
 from app.services.indexers.manager import IndexerManager
 from app.services.parser.anime_parser import evaluate_release, parse_anime_title
-from app.services.renamer.client import AnimeRenamerClient
-from tests.test_p115_offline_flow import FakeP115Client
+from app.services.renamer_engine import BuiltinRenamerEngine
+from tests.test_p115_offline_flow import FakeP115Client, fake_meta_fetcher
 
 
 def _build_sample_archive_zip(dest: Path) -> Path:
@@ -280,17 +280,10 @@ async def test_archive_import_series_search_grab_to_115_and_episode_sync(tmp_pat
             "https://mikanani.me/Download/20261201/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.torrent"
         ).mock(return_value=httpx.Response(200, content=sample_torrent))
 
-        mock.post("http://anime-renamer:8080/api/integration/ingest").mock(
-            return_value=httpx.Response(200, json={"job_id": "job-e2e-1", "status": "queued"})
-        )
-        mock.post("http://anime-renamer:8080/api/history/op-e2e-1/undo").mock(
-            return_value=httpx.Response(200, json={"ok": True})
-        )
-
         app = create_app(
             cfg,
             p115_downloader=downloader,
-            renamer_client=AnimeRenamerClient(cfg),
+            renamer_engine=BuiltinRenamerEngine(cfg, meta_fetcher=fake_meta_fetcher),
             bgm_api_client=BangumiApiClient(cfg),
             archive_importer=BgmArchiveImporter(cfg),
             indexer_manager=IndexerManager(cfg),
@@ -383,31 +376,19 @@ async def test_archive_import_series_search_grab_to_115_and_episode_sync(tmp_pat
                 assert task["tmdb_id"] == 209867
                 assert task["source_url"].startswith("magnet:?xt=urn:btih:")
 
-                # 9. Simulate 115 completion -> Anime Renamer ingest -> Webhook returns S01E01
-                fake_115.tasks[task["info_hash"]]["status"] = 2
-                fake_115.folders[task["staging_folder_cid"]] = [{"fid": 1, "fn": "ep01.mkv"}]
-                polled = (await client.post(f"/api/tasks/{task['id']}/poll")).json()
-                assert polled["status"] == "ingesting"
-
-                await client.post(
-                    "/api/hooks/anime-renamer",
-                    json={
-                        "event": "integration.ingest.completed",
-                        "job_id": "job-e2e-1",
-                        "external_ref": task["id"],
-                        "status": "done",
-                        "operation_id": "op-e2e-1",
-                        "targets": [
-                            {
-                                "target_path": "/media/115/library/anime/葬送的芙莉莲/Season 01/葬送的芙莉莲 - S01E01.mkv",
-                                "category": "video",
-                                "status": "done",
-                                "season": 1,
-                                "episode": 1,
-                            }
-                        ],
-                    },
+                # 9. Simulate 115 completion -> Built-in renamer ingests S01E01 directly!
+                ep1_name = "[LoliHouse] 葬送的芙莉莲 - 01 [WebRip 1080p].mkv"
+                dl_file = media_root / "115" / "downloads" / "ani-radar" / ep1_name
+                dl_file.parent.mkdir(parents=True, exist_ok=True)
+                dl_file.write_bytes(b"ep1-video")
+                fake_115.tasks[task["info_hash"]].update(
+                    {"status": 2, "percentDone": 100.0, "file_id": 5001, "name": ep1_name}
                 )
+                fake_115.folders[10000] = [{"fid": 5001, "fn": ep1_name}]
+                polled = (await client.post(f"/api/tasks/{task['id']}/poll")).json()
+                assert polled["status"] == "done"
+                op_id = polled["renamer_operation_id"]
+                assert op_id.startswith("op-")
 
                 # Verify SeriesEpisode #1 automatically became `available` while #2 remains `missing`!
                 after_ingest = (await client.get(f"/api/series/{series_id}")).json()
@@ -415,7 +396,7 @@ async def test_archive_import_series_search_grab_to_115_and_episode_sync(tmp_pat
                 assert after_ingest["series"]["episode_stats"]["missing"] == 1
                 ep1 = next(e for e in after_ingest["episodes"] if e["ep_number"] == 1)
                 assert ep1["status"] == "available"
-                assert ep1["renamer_operation_id"] == "op-e2e-1"
+                assert ep1["renamer_operation_id"] == op_id
 
                 # 10. Undo task -> SeriesEpisode #1 reverts cleanly back to `missing`!
                 await client.post(f"/api/tasks/{task['id']}/undo")
@@ -471,7 +452,7 @@ async def test_auto_rss_poller_selects_best_and_deduplicates(tmp_path: Path) -> 
         app = create_app(
             cfg,
             p115_downloader=downloader,
-            renamer_client=AnimeRenamerClient(cfg),
+            renamer_engine=BuiltinRenamerEngine(cfg, meta_fetcher=fake_meta_fetcher),
             bgm_api_client=BangumiApiClient(cfg),
             archive_importer=BgmArchiveImporter(cfg),
             indexer_manager=IndexerManager(cfg),
@@ -590,9 +571,9 @@ async def test_settings_persistence_across_restart_and_custom_indexer_crud(tmp_p
                         "media_root": str(tmp_path / "m2"),
                         "p115_staging_cid": 1956504836899139039,
                         "p115_poll_interval_seconds": 35,
-                        "anime_renamer_base_url": "http://127.0.0.1:8080/api",
-                        "anime_renamer_api_key": "k-123",
-                        "anime_renamer_default_conflict_policy": "skip",
+                        "tmdb_api_key": "tmdb-k-123",
+                        "renamer_default_conflict_policy": "skip",
+                        "renamer_scraper_enabled": True,
                         "mikan_base_url": "https://mikanime.tv",
                         "indexer_proxy": "http://127.0.0.1:7890",
                         "rss_auto_poll_enabled": False,
@@ -626,7 +607,8 @@ async def test_settings_persistence_across_restart_and_custom_indexer_crud(tmp_p
             assert loaded["media_root"] == str(tmp_path / "m2")
             assert loaded["p115_staging_cid"] == 1956504836899139039
             assert loaded["p115_poll_interval_seconds"] == 35
-            assert loaded["anime_renamer_api_key"] == "k-123"
+            assert loaded["tmdb_api_key"] == "tmdb-k-123"
+            assert loaded["renamer_scraper_enabled"] is True
             assert loaded["mikan_base_url"] == "https://mikanime.tv"
             assert loaded["indexer_proxy"] == "http://127.0.0.1:7890"
             assert loaded["rss_auto_poll_enabled"] is False
@@ -768,10 +750,15 @@ async def test_subscription_presets_and_qbittorrent_hardlink_flow(tmp_path: Path
         qb_relative_path="downloads/ani-radar",
         qb_default_target_dir="library/anime",
         qb_default_transfer_mode="hardlink",
-        anime_renamer_base_url="http://anime-renamer:8080/api",
-        webhook_base_url="http://ani-radar:8000",
+        renamer_scraper_enabled=False,
         enable_scheduler=False,
     )
+
+    media_root = tmp_path / "media"
+    dl_folder = media_root / "downloads" / "ani-radar" / "Frieren S01"
+    dl_folder.mkdir(parents=True)
+    src_ep = dl_folder / "[VCB-Studio] Frieren - 01 [1080p].mkv"
+    src_ep.write_bytes(b"qb-hardlink-ep1")
 
     with respx.mock(assert_all_called=False) as mock:
         mock.get("https://api.bgm.tv/v0/subjects/400602").mock(
@@ -797,15 +784,23 @@ async def test_subscription_presets_and_qbittorrent_hardlink_flow(tmp_path: Path
                 ),
                 httpx.Response(
                     200,
-                    json=[{"name": "Frieren S01", "state": "stalledUP", "progress": 1.0}],
+                    json=[
+                        {
+                            "name": "Frieren S01",
+                            "state": "stalledUP",
+                            "progress": 1.0,
+                            "save_path": "/downloads/ani-radar",
+                            "content_path": "/downloads/ani-radar/Frieren S01",
+                        }
+                    ],
                 ),
             ]
         )
-        ingest_route = mock.post("http://anime-renamer:8080/api/integration/ingest").mock(
-            return_value=httpx.Response(200, json={"job_id": "job-qb-1", "status": "queued"})
-        )
 
-        app = create_app(cfg)
+        app = create_app(
+            cfg,
+            renamer_engine=BuiltinRenamerEngine(cfg, meta_fetcher=fake_meta_fetcher),
+        )
         async with app.router.lifespan_context(app):
             transport = httpx.ASGITransport(app=app)
             async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -865,7 +860,7 @@ async def test_subscription_presets_and_qbittorrent_hardlink_flow(tmp_path: Path
                 ).json()
                 assert task["downloader_type"] == "qbittorrent"
                 assert task["transfer_mode"] == "hardlink"
-                assert task["ingest_relative_path"] == f"downloads/ani-radar/{task['id']}"
+                assert task["ingest_relative_path"] == "downloads/ani-radar"
                 assert add_route.called
 
                 # 6. Poll #1 (downloading 45%) -> stays downloading
@@ -873,14 +868,15 @@ async def test_subscription_presets_and_qbittorrent_hardlink_flow(tmp_path: Path
                 assert p1["status"] == "downloading"
                 assert p1["download_progress"] == 45.0
 
-                # 7. Poll #2 (stalledUP 100%) -> triggers Anime Renamer with hardlink!
+                # 7. Poll #2 (stalledUP 100%) -> resolves content_path & runs built-in renamer with hardlink!
                 p2 = (await client.post(f"/api/tasks/{task['id']}/poll")).json()
-                assert p2["status"] == "ingesting"
+                assert p2["status"] == "done"
+                assert p2["ingest_relative_path"] == "downloads/ani-radar/Frieren S01"
+                assert p2["ingested_episodes"] == ["S01E01"]
                 assert qb_info_route.call_count == 2
-                assert ingest_route.called
-                sent = ingest_route.calls.last.request.read().decode("utf-8").replace(" ", "")
-                assert '"transfer_mode":"hardlink"' in sent
-                assert f'"path":"downloads/ani-radar/{task["id"]}"' in sent
+                dst_hl = Path(p2["ingested_targets"][0]["target_path"])
+                assert dst_hl.exists() and src_ep.exists()
+                assert dst_hl.stat().st_ino == src_ep.stat().st_ino
 
                 # 8. Regression: delete series -> re-subscribe must NOT leave orphan episodes!
                 del_resp = await client.delete(f"/api/series/{series['id']}")
@@ -1169,14 +1165,11 @@ async def test_two_tier_subgroup_locking_and_upgrade_with_subtitle_cleanup(tmp_p
         dmhy_route = mock.get("https://share.dmhy.org/topics/rss/rss.xml").mock(
             return_value=httpx.Response(200, text=wave1_rss)
         )
-        ingest_route = mock.post("http://renamer.test/api/integration/ingest").mock(
-            return_value=httpx.Response(200, json={"job_id": "job-upg-1", "status": "queued"})
-        )
 
         app = create_app(
             cfg,
             p115_downloader=downloader,
-            renamer_client=AnimeRenamerClient(cfg),
+            renamer_engine=BuiltinRenamerEngine(cfg, meta_fetcher=fake_meta_fetcher),
             bgm_api_client=BangumiApiClient(cfg),
             archive_importer=BgmArchiveImporter(cfg),
             indexer_manager=IndexerManager(cfg),
@@ -1225,42 +1218,30 @@ async def test_two_tier_subgroup_locking_and_upgrade_with_subtitle_cleanup(tmp_p
                 assert by_ep1[2]["subgroup_tier"] == "fallback"
                 assert res1["locked_subgroup"] == ""
 
-                # Simulate EP1 fallback finished & placed on disk with external subtitles (.sc.ass, .tc.ass)
+                # Simulate EP1 fallback finished via built-in renamer with .mp4 + external subtitles (.sc.ass, .tc.ass)
+                dl_root = media_root / "115" / "downloads" / "ani-radar"
+                fb_dir = dl_root / "[ANi] Frieren - 01 [1080p]"
+                fb_dir.mkdir(parents=True)
+                (fb_dir / "[ANi] 葬送的芙莉莲 - 01 [1080p].mp4").write_bytes(b"old-fallback-video")
+                (fb_dir / "[ANi] 葬送的芙莉莲 - 01 [1080p].sc.ass").write_text("old-sc-sub", encoding="utf-8")
+                (fb_dir / "[ANi] 葬送的芙莉莲 - 01 [1080p].tc.ass").write_text("old-tc-sub", encoding="utf-8")
+
+                ep1_task_id = by_ep1[1]["task_id"]
+                ep1_task = (await client.get(f"/api/tasks/{ep1_task_id}")).json()
+                fake_115.tasks[ep1_task["info_hash"]].update(
+                    {"status": 2, "percentDone": 100, "file_id": 6001, "name": fb_dir.name}
+                )
+                fake_115.folders[10000] = [{"cid": 6001, "n": fb_dir.name}]
+                p_fb = (await client.post(f"/api/tasks/{ep1_task_id}/poll")).json()
+                assert p_fb["status"] == "done"
+
                 season_dir = media_root / "115" / "library" / "anime" / "葬送的芙莉莲 (2023)" / "Season 01"
-                season_dir.mkdir(parents=True)
                 old_mp4 = season_dir / "葬送的芙莉莲 - S01E01 [1080p].mp4"
                 old_nfo = season_dir / "葬送的芙莉莲 - S01E01 [1080p].nfo"
                 old_sub_sc = season_dir / "葬送的芙莉莲 - S01E01 [1080p].sc.ass"
                 old_sub_tc = season_dir / "葬送的芙莉莲 - S01E01 [1080p].tc.ass"
-                old_mp4.write_bytes(b"old-fallback-video")
                 old_nfo.write_text("<episodedetails/>", encoding="utf-8")
-                old_sub_sc.write_text("old-sc-sub", encoding="utf-8")
-                old_sub_tc.write_text("old-tc-sub", encoding="utf-8")
-
-                ep1_task_id = by_ep1[1]["task_id"]
-                await client.post(
-                    "/api/hooks/anime-renamer",
-                    json={
-                        "job_id": "job-fb-1",
-                        "external_ref": ep1_task_id,
-                        "status": "done",
-                        "operation_id": "op-fb-1",
-                        "targets": [
-                            {
-                                "target_path": str(old_mp4),
-                                "category": "video",
-                                "status": "done",
-                                "season": 1,
-                                "episode": 1,
-                            },
-                            {
-                                "target_path": str(old_sub_sc),
-                                "category": "subtitle",
-                                "status": "done",
-                            },
-                        ],
-                    },
-                )
+                assert old_mp4.exists() and old_sub_sc.exists() and old_sub_tc.exists()
 
                 # Wave 2: LoliHouse (idx 1) + Nekomoe (idx 2) appear
                 # -> Locks `LoliHouse`, upgrades EP1 only, does NOT grab EP2 from Nekomoe!
@@ -1284,40 +1265,20 @@ async def test_two_tier_subgroup_locking_and_upgrade_with_subtitle_cleanup(tmp_p
                 assert upg_task["is_upgrade"] is True
                 assert str(old_mp4) in upg_task["replaces_file_paths"]
 
-                # Complete upgrade task through Anime Renamer -> new .mkv + new .chs.ass
-                fake_115.tasks[upg_task["info_hash"]].update({"status": 2, "percentDone": 100})
-                fake_115.folders[upg_task["staging_folder_cid"]] = [{"fid": 10, "n": "loli_01.mkv"}]
-                await client.post(f"/api/tasks/{upg_task['id']}/poll")
-                assert ingest_route.called
+                # Complete upgrade task through built-in renamer -> new .mkv + new .chs.ass
+                upg_dir = dl_root / "[LoliHouse] Frieren - 01 [1080p]"
+                upg_dir.mkdir(parents=True)
+                (upg_dir / "[LoliHouse] 葬送的芙莉莲 - 01 [1080p].mkv").write_bytes(b"new-preferred-video")
+                (upg_dir / "[LoliHouse] 葬送的芙莉莲 - 01 [1080p].chs.ass").write_text("new-chs-sub", encoding="utf-8")
+                fake_115.tasks[upg_task["info_hash"]].update(
+                    {"status": 2, "percentDone": 100, "file_id": 6002, "name": upg_dir.name}
+                )
+                fake_115.folders[10000] = [{"cid": 6002, "n": upg_dir.name}]
+                p_upg = (await client.post(f"/api/tasks/{upg_task['id']}/poll")).json()
+                assert p_upg["status"] == "done"
 
                 new_mkv = season_dir / "葬送的芙莉莲 - S01E01 [1080p].mkv"
                 new_sub_chs = season_dir / "葬送的芙莉莲 - S01E01 [1080p].chs.ass"
-                new_mkv.write_bytes(b"new-preferred-video")
-                new_sub_chs.write_text("new-chs-sub", encoding="utf-8")
-
-                await client.post(
-                    "/api/hooks/anime-renamer",
-                    json={
-                        "job_id": "job-upg-1",
-                        "external_ref": upg_task["id"],
-                        "status": "done",
-                        "operation_id": "op-upg-1",
-                        "targets": [
-                            {
-                                "target_path": str(new_mkv),
-                                "category": "video",
-                                "status": "done",
-                                "season": 1,
-                                "episode": 1,
-                            },
-                            {
-                                "target_path": str(new_sub_chs),
-                                "category": "subtitle",
-                                "status": "done",
-                            },
-                        ],
-                    },
-                )
 
                 # Verify old fallback video, old NFO, and old external subtitles are cleaned up; new files kept!
                 assert not old_mp4.exists()
@@ -1414,7 +1375,7 @@ async def test_allow_any_fallback_precedence_and_upgrade(tmp_path: Path) -> None
         app = create_app(
             cfg,
             p115_downloader=downloader,
-            renamer_client=AnimeRenamerClient(cfg),
+            renamer_engine=BuiltinRenamerEngine(cfg, meta_fetcher=fake_meta_fetcher),
             bgm_api_client=BangumiApiClient(cfg),
             archive_importer=BgmArchiveImporter(cfg),
             indexer_manager=IndexerManager(cfg),
@@ -1568,10 +1529,22 @@ async def test_bd_upgrade_multi_rank_backoff_and_qb_cleanup(tmp_path: Path) -> N
         qb_password="pwd",
         qb_save_path="/downloads/ani-radar",
         qb_relative_path="downloads/ani-radar",
-        anime_renamer_base_url="http://renamer.test/api",
-        webhook_base_url="http://ani-radar:8000",
+        renamer_scraper_enabled=False,
         enable_scheduler=False,
     )
+
+    dl_dir = media_root / "downloads" / "ani-radar"
+    web_src = dl_dir / "[ANi] 葬送的芙莉莲 - 01 [1080p].mp4"
+    web_sub = dl_dir / "[ANi] 葬送的芙莉莲 - 01 [1080p].sc.ass"
+    loli_dir = dl_dir / "[LoliHouse] Frieren BD"
+    vcb_dir = dl_dir / "[VCB-Studio] Frieren BD"
+    loli_dir.mkdir(parents=True)
+    vcb_dir.mkdir(parents=True)
+    web_src.write_bytes(b"old-web")
+    web_sub.write_text("old-web-sub", encoding="utf-8")
+    (loli_dir / "[LoliHouse] 葬送的芙莉莲 - 01 [BDRip 1080p].mkv").write_bytes(b"loli-bd")
+    (loli_dir / "[LoliHouse] 葬送的芙莉莲 - 01 [BDRip 1080p].chs.ass").write_text("loli-sub", encoding="utf-8")
+    (vcb_dir / "[VCB-Studio] 葬送的芙莉莲 - 01 [BDRip 1080p HEVC].mkv").write_bytes(b"vcb-bd")
 
     with respx.mock(assert_all_called=False) as mock:
         mock.get("https://api.bgm.tv/v0/subjects/400602").mock(
@@ -1586,22 +1559,63 @@ async def test_bd_upgrade_multi_rank_backoff_and_qb_cleanup(tmp_path: Path) -> N
         mock.post("http://qb.test:8080/api/v2/torrents/add").mock(
             return_value=httpx.Response(200, text="Ok.")
         )
-        mock.get("http://qb.test:8080/api/v2/torrents/info").mock(
-            return_value=httpx.Response(
-                200, json=[{"name": "Frieren BD", "state": "stalledUP", "progress": 1.0}]
+
+        def _qb_info(request: httpx.Request) -> httpx.Response:
+            h = request.url.params.get("hashes", "")
+            if h == old_web_hash:
+                return httpx.Response(
+                    200,
+                    json=[
+                        {
+                            "hash": old_web_hash,
+                            "name": web_src.name,
+                            "state": "stalledUP",
+                            "progress": 1.0,
+                            "save_path": "/downloads/ani-radar",
+                            "content_path": f"/downloads/ani-radar/{web_src.name}",
+                        }
+                    ],
+                )
+            if h == loli_bd_hash:
+                return httpx.Response(
+                    200,
+                    json=[
+                        {
+                            "hash": loli_bd_hash,
+                            "name": loli_dir.name,
+                            "state": "stalledUP",
+                            "progress": 1.0,
+                            "save_path": "/downloads/ani-radar",
+                            "content_path": f"/downloads/ani-radar/{loli_dir.name}",
+                        }
+                    ],
+                )
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "hash": vcb_bd_hash,
+                        "name": vcb_dir.name,
+                        "state": "stalledUP",
+                        "progress": 1.0,
+                        "save_path": "/downloads/ani-radar",
+                        "content_path": f"/downloads/ani-radar/{vcb_dir.name}",
+                    }
+                ],
             )
-        )
+
+        mock.get("http://qb.test:8080/api/v2/torrents/info").mock(side_effect=_qb_info)
         qb_delete_route = mock.post("http://qb.test:8080/api/v2/torrents/delete").mock(
             return_value=httpx.Response(200, text="")
-        )
-        ingest_route = mock.post("http://renamer.test/api/integration/ingest").mock(
-            return_value=httpx.Response(200, json={"job_id": "job-bd-1", "status": "queued"})
         )
         dmhy_route = mock.get("https://share.dmhy.org/topics/rss/rss.xml").mock(
             return_value=httpx.Response(200, text=wave1_bd_rss)
         )
 
-        app = create_app(cfg)
+        app = create_app(
+            cfg,
+            renamer_engine=BuiltinRenamerEngine(cfg, meta_fetcher=fake_meta_fetcher),
+        )
         async with app.router.lifespan_context(app):
             transport = httpx.ASGITransport(app=app)
             async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -1610,7 +1624,7 @@ async def test_bd_upgrade_multi_rank_backoff_and_qb_cleanup(tmp_path: Path) -> N
                     params={"local_zip_path": str(archive_zip), "async_mode": False},
                 )
 
-                # 1. Create BD upgrade rule with independent qB + workflow_preset_id + delete old qB
+                # 1. Create BD upgrade rule with independent qB + naming_preset_id + delete old qB
                 bd_rule = (
                     await client.post(
                         "/api/bd-rules",
@@ -1624,7 +1638,7 @@ async def test_bd_upgrade_multi_rank_backoff_and_qb_cleanup(tmp_path: Path) -> N
                             "downloader_type": "qbittorrent",
                             "transfer_mode": "hardlink",
                             "target_dir": "library/bd",
-                            "workflow_preset_id": "wf-bd-specials",
+                            "naming_preset_id": "preset-technical",
                             "delete_old_qb_torrents": True,
                             "max_backoff_days": 90,
                         },
@@ -1659,15 +1673,7 @@ async def test_bd_upgrade_multi_rank_backoff_and_qb_cleanup(tmp_path: Path) -> N
                 skip_web = (await client.post(f"/api/series/{series_id}/search-missing")).json()
                 assert skip_web["grabbed"] == [] and "BD" in skip_web.get("skipped_reason", "")
 
-                # Seed a pre-existing WEB episode file + subtitle + qB hash to test WEB -> BD wash cleanup
-                season_dir = media_root / "library" / "bd" / "Frieren" / "Season 01"
-                season_dir.mkdir(parents=True)
-                old_web_mp4 = season_dir / "Frieren - S01E01.mp4"
-                old_web_sub = season_dir / "Frieren - S01E01.sc.ass"
-                old_web_mp4.write_bytes(b"old-web")
-                old_web_sub.write_text("old-web-sub", encoding="utf-8")
-
-                # Manually simulate an earlier qB WEB ingest on EP1
+                # Simulate an earlier qB WEB ingest on EP1 via built-in renamer
                 web_task = (
                     await client.post(
                         "/api/indexers/grab",
@@ -1678,18 +1684,15 @@ async def test_bd_upgrade_multi_rank_backoff_and_qb_cleanup(tmp_path: Path) -> N
                         },
                     )
                 ).json()
-                await client.post(
-                    "/api/hooks/anime-renamer",
-                    json={
-                        "job_id": "job-web-old",
-                        "external_ref": web_task["id"],
-                        "status": "done",
-                        "operation_id": "op-web-old",
-                        "targets": [
-                            {"target_path": str(old_web_mp4), "category": "video", "status": "done", "season": 1, "episode": 1},
-                        ],
-                    },
+                p_web = (await client.post(f"/api/tasks/{web_task['id']}/poll")).json()
+                assert p_web["status"] == "done"
+                old_web_mp4 = Path(
+                    next(t["target_path"] for t in p_web["ingested_targets"] if t["category"] == "video")
                 )
+                old_web_sub = Path(
+                    next(t["target_path"] for t in p_web["ingested_targets"] if t["category"] == "subtitle")
+                )
+                assert old_web_mp4.exists() and old_web_sub.exists()
 
                 # 3. Wave 1 BD scan -> picks LoliHouse (rank 1) over ReinForce (rank 2)
                 bd_res1 = (await client.post(f"/api/series/{series_id}/search-bd")).json()
@@ -1698,30 +1701,18 @@ async def test_bd_upgrade_multi_rank_backoff_and_qb_cleanup(tmp_path: Path) -> N
                 assert bd_res1["grabbed"]["bd_subgroup_rank"] == 1
                 loli_task_id = bd_res1["grabbed"]["task_id"]
 
-                # Poll -> triggers Anime Renamer with BD rule's workflow_preset_id
-                await client.post(f"/api/tasks/{loli_task_id}/poll")
-                sent_body = ingest_route.calls.last.request.read().decode("utf-8").replace(" ", "")
-                assert '"workflow_preset_id":"wf-bd-specials"' in sent_body
-                assert '"conflict_policy":"overwrite"' in sent_body
-
-                # Complete LoliHouse BD ingest -> cleans up old WEB file, subtitle, AND deletes old_web_hash in qB!
-                loli_mkv = season_dir / "Frieren - S01E01 [BDRip].mkv"
-                loli_sub = season_dir / "Frieren - S01E01 [BDRip].chs.ass"
-                loli_mkv.write_bytes(b"loli-bd")
-                loli_sub.write_text("loli-sub", encoding="utf-8")
-                await client.post(
-                    "/api/hooks/anime-renamer",
-                    json={
-                        "job_id": "job-bd-loli",
-                        "external_ref": loli_task_id,
-                        "status": "done",
-                        "operation_id": "op-bd-loli",
-                        "targets": [
-                            {"target_path": str(loli_mkv), "category": "video", "status": "done", "season": 1, "episode": 1},
-                            {"target_path": str(loli_sub), "category": "subtitle", "status": "done"},
-                        ],
-                    },
+                # Poll -> built-in renamer uses BD rule's naming_preset_id ("preset-technical"),
+                # cleans up old WEB file + subtitle, AND deletes old_web_hash in qB!
+                p_loli = (await client.post(f"/api/tasks/{loli_task_id}/poll")).json()
+                assert p_loli["status"] == "done"
+                assert p_loli["naming_preset_id"] == "preset-technical"
+                loli_mkv = Path(
+                    next(t["target_path"] for t in p_loli["ingested_targets"] if t["category"] == "video")
                 )
+                loli_sub = Path(
+                    next(t["target_path"] for t in p_loli["ingested_targets"] if t["category"] == "subtitle")
+                )
+                assert "[LoliHouse]" in loli_mkv.name
                 assert not old_web_mp4.exists()
                 assert not old_web_sub.exists()
                 assert loli_mkv.exists() and loli_sub.exists()
@@ -1743,20 +1734,12 @@ async def test_bd_upgrade_multi_rank_backoff_and_qb_cleanup(tmp_path: Path) -> N
                 assert bd_res2["grabbed"]["bd_subgroup_rank"] == 0
                 vcb_task_id = bd_res2["grabbed"]["task_id"]
 
-                vcb_mkv = season_dir / "Frieren - S01E01 [VCB].mkv"
-                vcb_mkv.write_bytes(b"vcb-bd")
-                await client.post(
-                    "/api/hooks/anime-renamer",
-                    json={
-                        "job_id": "job-bd-vcb",
-                        "external_ref": vcb_task_id,
-                        "status": "done",
-                        "operation_id": "op-bd-vcb",
-                        "targets": [
-                            {"target_path": str(vcb_mkv), "category": "video", "status": "done", "season": 1, "episode": 1},
-                        ],
-                    },
+                p_vcb = (await client.post(f"/api/tasks/{vcb_task_id}/poll")).json()
+                assert p_vcb["status"] == "done"
+                vcb_mkv = Path(
+                    next(t["target_path"] for t in p_vcb["ingested_targets"] if t["category"] == "video")
                 )
+                assert "[VCB-Studio]" in vcb_mkv.name
                 assert not loli_mkv.exists()
                 assert not loli_sub.exists()
                 assert vcb_mkv.exists()

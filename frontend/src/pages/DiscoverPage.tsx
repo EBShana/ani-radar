@@ -26,6 +26,8 @@ import {
 } from 'lucide-react'
 import { api, type BgmSubject } from '../api'
 import { useFeedback } from '../components/FeedbackProvider'
+import { SearchableSelect } from '../components/SearchableSelect'
+import { Select } from '../components/Select'
 import { TagListInput } from '../components/TagListInput'
 import {
   COMMON_EXCLUDE_SUGGESTIONS,
@@ -158,7 +160,6 @@ export function DiscoverPage({
   const [platform, setPlatform] = useState(initialFilters.platform)
   const [region, setRegion] = useState(initialFilters.region)
   const [studio, setStudio] = useState(initialFilters.studio)
-  const [studioInput, setStudioInput] = useState(initialFilters.studio)
   const [tag, setTag] = useState(initialFilters.tag)
   const [tagInput, setTagInput] = useState(initialFilters.tag)
   const [minScore, setMinScore] = useState<number>(initialFilters.minScore)
@@ -397,7 +398,6 @@ export function DiscoverPage({
     setPlatform('')
     setRegion('')
     setStudio('')
-    setStudioInput('')
     setTag('')
     setTagInput('')
     setMinScore(0)
@@ -597,6 +597,16 @@ export function DiscoverPage({
   const totalPages = browseData?.total_pages ?? 1
   const facets = facetsQuery.data
 
+  const studioOptions = useMemo(
+    () =>
+      (facets?.studios || []).map((st) => ({
+        value: st.name,
+        label: st.name,
+        badge: `${st.count}`,
+      })),
+    [facets?.studios],
+  )
+
   const activeFilterChips: Array<{ label: string; clear: () => void }> = []
   if (q) activeFilterChips.push({ label: `关键词: ${q}`, clear: () => { setQ(''); setSearchInput(''); setPage(1) } })
   if (year) activeFilterChips.push({ label: `年份: ${year}`, clear: () => changeFilter(setYear, '') })
@@ -604,7 +614,7 @@ export function DiscoverPage({
   if (weekday) activeFilterChips.push({ label: `星期: ${WEEKDAYS.find((w) => w.id === weekday)?.label}`, clear: () => changeFilter(setWeekday, 0) })
   if (region) activeFilterChips.push({ label: `地区: ${region}`, clear: () => changeFilter(setRegion, '') })
   if (platform) activeFilterChips.push({ label: `类型: ${platform}`, clear: () => changeFilter(setPlatform, '') })
-  if (studio) activeFilterChips.push({ label: `制作公司: ${studio}`, clear: () => { setStudio(''); setStudioInput(''); setPage(1) } })
+  if (studio) activeFilterChips.push({ label: `制作公司: ${studio}`, clear: () => changeFilter(setStudio, '') })
   if (tag) activeFilterChips.push({ label: `标签: ${tag}`, clear: () => { setTag(''); setTagInput(''); setPage(1) } })
   if (minScore) activeFilterChips.push({ label: `评分 ≥ ${minScore}`, clear: () => changeFilter(setMinScore, 0) })
   if (hideSubscribed) activeFilterChips.push({ label: '隐藏已订阅', clear: () => changeFilter(setHideSubscribed, false) })
@@ -616,15 +626,15 @@ export function DiscoverPage({
           共 <strong className="text-white">{total.toLocaleString()}</strong> 部作品 · 第{' '}
           <strong className="text-white">{page}</strong> / {totalPages} 页
         </span>
-        <select
+        <Select
           value={pageSize}
           onChange={(e) => handleChangePageSize(Number(e.target.value))}
-          className="rounded-md border border-slate-700 bg-slate-950 px-2 py-1 text-slate-200"
+          className="rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1 text-slate-200"
         >
           <option value={64}>64 / 页 (8行)</option>
           <option value={128}>128 / 页 (16行)</option>
           <option value={200}>200 / 页 (25行)</option>
-        </select>
+        </Select>
 
         {showBatchActions && (
           <div className="flex items-center gap-1.5 border-l border-slate-800 pl-3">
@@ -717,20 +727,22 @@ export function DiscoverPage({
               setJumpInput('')
             }
           }}
-          className="ml-2 inline-flex items-center gap-1"
+          className="ml-2 inline-flex items-center"
         >
           <input
             value={jumpInput}
-            onChange={(e) => setJumpInput(e.target.value)}
+            onChange={(e) => setJumpInput(e.target.value.replace(/[^\d]/g, ''))}
+            onBlur={() => {
+              const target = Number(jumpInput)
+              if (jumpInput && target >= 1 && target <= totalPages) {
+                goToPage(target)
+                setJumpInput('')
+              }
+            }}
             placeholder="跳页"
-            className="w-14 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-center text-white placeholder-slate-500"
+            title="输入页码后按回车跳转"
+            className="w-16 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-center text-white placeholder-slate-500 focus:border-indigo-500 focus:outline-none"
           />
-          <button
-            type="submit"
-            className="rounded-lg border border-slate-700 px-2 py-1 text-slate-300 hover:bg-slate-800"
-          >
-            Go
-          </button>
         </form>
       </div>
     </div>
@@ -900,7 +912,7 @@ export function DiscoverPage({
           </form>
 
           <div className="flex items-center gap-2">
-            <select
+            <Select
               value={sort}
               onChange={(e) => changeFilter(setSort, e.target.value)}
               className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-200"
@@ -909,7 +921,7 @@ export function DiscoverPage({
               <option value="score_desc">排序：评分最高</option>
               <option value="rank_asc">排序：Bangumi 排名</option>
               <option value="id_desc">排序：最新收录</option>
-            </select>
+            </Select>
 
             <button
               onClick={() => setShowFilters((v) => !v)}
@@ -929,10 +941,10 @@ export function DiscoverPage({
           <div className="space-y-3 border-t border-slate-800/80 pt-3 text-xs">
             {/* Row 1: Broadcast Time (Year / Season / Weekday) */}
             <div className="flex flex-wrap items-center gap-2">
-              <span className="inline-flex w-16 shrink-0 items-center gap-1 text-slate-400">
-                <Calendar className="h-3.5 w-3.5" /> 放送时间
+              <span className="inline-flex w-[5.25rem] shrink-0 items-center gap-1.5 whitespace-nowrap text-slate-400">
+                <Calendar className="h-3.5 w-3.5 shrink-0" /> 放送时间
               </span>
-              <select
+              <Select
                 value={year}
                 onChange={(e) => changeFilter(setYear, e.target.value)}
                 className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-slate-200"
@@ -947,7 +959,7 @@ export function DiscoverPage({
                     {y.name} 年 ({y.count})
                   </option>
                 ))}
-              </select>
+              </Select>
 
               <div className="flex flex-wrap gap-1">
                 {SEASONS.map((s) => (
@@ -965,7 +977,7 @@ export function DiscoverPage({
                 ))}
               </div>
 
-              <select
+              <Select
                 value={weekday}
                 onChange={(e) => changeFilter(setWeekday, Number(e.target.value))}
                 className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-slate-200"
@@ -975,13 +987,13 @@ export function DiscoverPage({
                     {w.label}
                   </option>
                 ))}
-              </select>
+              </Select>
             </div>
 
             {/* Row 2: Region & Platform & Score */}
             <div className="flex flex-wrap items-center gap-2">
-              <span className="inline-flex w-16 shrink-0 items-center gap-1 text-slate-400">
-                <Globe className="h-3.5 w-3.5" /> 地区类型
+              <span className="inline-flex w-[5.25rem] shrink-0 items-center gap-1.5 whitespace-nowrap text-slate-400">
+                <Globe className="h-3.5 w-3.5 shrink-0" /> 地区类型
               </span>
               <div className="flex flex-wrap gap-1">
                 {REGIONS.map((r) => (
@@ -1019,7 +1031,7 @@ export function DiscoverPage({
 
               <span className="text-slate-700">|</span>
 
-              <select
+              <Select
                 value={minScore}
                 onChange={(e) => changeFilter(setMinScore, Number(e.target.value))}
                 className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-slate-200"
@@ -1029,7 +1041,7 @@ export function DiscoverPage({
                 <option value={7.5}>评分 ≥ 7.5</option>
                 <option value={8.0}>评分 ≥ 8.0</option>
                 <option value={8.5}>评分 ≥ 8.5</option>
-              </select>
+              </Select>
 
               <label className="ml-1 inline-flex items-center gap-1.5 text-slate-300 cursor-pointer">
                 <input
@@ -1054,50 +1066,26 @@ export function DiscoverPage({
 
             {/* Row 3: Studio */}
             <div className="flex flex-wrap items-center gap-2">
-              <span className="inline-flex w-16 shrink-0 items-center gap-1 text-slate-400">
-                <Building2 className="h-3.5 w-3.5" /> 制作公司
+              <span className="inline-flex w-[5.25rem] shrink-0 items-center gap-1.5 whitespace-nowrap text-slate-400">
+                <Building2 className="h-3.5 w-3.5 shrink-0" /> 制作公司
               </span>
-              <select
+              <SearchableSelect
                 value={studio}
-                onChange={(e) => {
-                  setStudioInput(e.target.value)
-                  changeFilter(setStudio, e.target.value)
-                }}
-                className="max-w-xs rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-slate-200"
-              >
-                <option value="">全部制作公司</option>
-                {(facets?.studios || []).map((st) => (
-                  <option key={st.name} value={st.name}>
-                    {st.name} ({st.count})
-                  </option>
-                ))}
-              </select>
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault()
-                  changeFilter(setStudio, studioInput.trim())
-                }}
-                className="inline-flex gap-1"
-              >
-                <input
-                  value={studioInput}
-                  onChange={(e) => setStudioInput(e.target.value)}
-                  placeholder="或手动输入制作公司（如 MAPPA / 京都动画）"
-                  className="w-60 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-white placeholder-slate-500"
-                />
-                <button
-                  type="submit"
-                  className="rounded-lg border border-slate-700 px-2.5 py-1 text-slate-300 hover:bg-slate-800"
-                >
-                  应用
-                </button>
-              </form>
+                onChange={(val) => changeFilter(setStudio, val)}
+                options={studioOptions}
+                allowCustom
+                emptyOptionLabel="全部制作公司"
+                placeholder="选择或输入制作公司（如 MAPPA / 京都动画）"
+                customActionPrefix="按制作公司筛选"
+                emptyResultText="无匹配制作公司，回车直接按输入筛选"
+                className="w-80 max-w-full"
+              />
             </div>
 
             {/* Row 4: Tags */}
             <div className="flex flex-wrap items-start gap-2">
-              <span className="mt-1 inline-flex w-16 shrink-0 items-center gap-1 text-slate-400">
-                <Tag className="h-3.5 w-3.5" /> 热门标签
+              <span className="mt-1 inline-flex w-[5.25rem] shrink-0 items-center gap-1.5 whitespace-nowrap text-slate-400">
+                <Tag className="h-3.5 w-3.5 shrink-0" /> 热门标签
               </span>
               <div className="flex flex-1 flex-wrap items-center gap-1.5">
                 <button
@@ -1493,7 +1481,7 @@ export function DiscoverPage({
             <div className="space-y-3 text-sm">
               <label className="block">
                 <span className="text-xs text-slate-400">订阅规则预设（自动带入下载器 / 整理模式 / 过滤规则）</span>
-                <select
+                <Select
                   value={selectedPresetId}
                   onChange={(e) => applyPresetToModal(e.target.value)}
                   className="mt-1 w-full rounded-lg border border-indigo-500/50 bg-slate-950 px-3 py-2 text-white"
@@ -1505,13 +1493,13 @@ export function DiscoverPage({
                       {p.is_default ? ' ★' : ''}
                     </option>
                   ))}
-                </select>
+                </Select>
               </label>
 
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <label className="block">
                   <span className="text-xs text-slate-400">追更与 BD 洗版模式</span>
-                  <select
+                  <Select
                     value={subscribeMode}
                     onChange={(e) => {
                       const m = e.target.value as 'web_only' | 'web_and_bd' | 'bd_only'
@@ -1527,11 +1515,11 @@ export function DiscoverPage({
                     <option value="web_only">仅追更 WEB</option>
                     <option value="web_and_bd">追更 WEB + 完结洗 BD</option>
                     <option value="bd_only">老番仅等 BD 全集</option>
-                  </select>
+                  </Select>
                 </label>
                 <label className="block">
                   <span className="text-xs text-slate-400">绑定 BD 洗版规则</span>
-                  <select
+                  <Select
                     value={bdRuleId}
                     disabled={subscribeMode === 'web_only'}
                     onChange={(e) => setBdRuleId(e.target.value)}
@@ -1543,7 +1531,7 @@ export function DiscoverPage({
                         {r.name}
                       </option>
                     ))}
-                  </select>
+                  </Select>
                 </label>
               </div>
 
@@ -1662,7 +1650,7 @@ export function DiscoverPage({
             <div className="space-y-3 text-sm">
               <label className="block">
                 <span className="text-xs text-slate-400">订阅规则预设</span>
-                <select
+                <Select
                   value={batchPresetId}
                   onChange={(e) => applyPresetToBatchModal(e.target.value)}
                   className="mt-1 w-full rounded-lg border border-indigo-500/50 bg-slate-950 px-3 py-2 text-white"
@@ -1674,12 +1662,12 @@ export function DiscoverPage({
                       {p.is_default ? ' ★' : ''}
                     </option>
                   ))}
-                </select>
+                </Select>
               </label>
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <label className="block">
                   <span className="text-xs text-slate-400">追更与 BD 洗版模式</span>
-                  <select
+                  <Select
                     value={batchSubscribeMode}
                     onChange={(e) => {
                       const m = e.target.value as 'web_only' | 'web_and_bd' | 'bd_only'
@@ -1695,11 +1683,11 @@ export function DiscoverPage({
                     <option value="web_only">仅追更 WEB</option>
                     <option value="web_and_bd">追更 WEB + 完结洗 BD</option>
                     <option value="bd_only">老番仅等 BD 全集</option>
-                  </select>
+                  </Select>
                 </label>
                 <label className="block">
                   <span className="text-xs text-slate-400">绑定 BD 洗版规则</span>
-                  <select
+                  <Select
                     value={batchBdRuleId}
                     disabled={batchSubscribeMode === 'web_only'}
                     onChange={(e) => setBatchBdRuleId(e.target.value)}
@@ -1711,7 +1699,7 @@ export function DiscoverPage({
                         {r.name}
                       </option>
                     ))}
-                  </select>
+                  </Select>
                 </label>
               </div>
               {batchSubscribeMode === 'bd_only' ? (

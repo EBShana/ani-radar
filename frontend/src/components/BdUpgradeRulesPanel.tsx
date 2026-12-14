@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Copy, Disc3, Edit3, Play, Plus, Trash2, X } from 'lucide-react'
 import { api, type BdUpgradeRule, type BdUpgradeRulePayload } from '../api'
 import { useFeedback } from './FeedbackProvider'
+import { Select } from './Select'
 import { TagListInput } from './TagListInput'
 import {
   COMMON_BD_INCLUDE_SUGGESTIONS,
@@ -23,7 +24,7 @@ const EMPTY_BD_RULE: BdUpgradeRulePayload = {
   downloader_type: '',
   transfer_mode: '',
   target_dir: '',
-  workflow_preset_id: '',
+  naming_preset_id: '',
   delete_old_qb_torrents: true,
   max_backoff_days: 90,
   dormant_after_empty_checks: 0,
@@ -42,10 +43,9 @@ export function BdUpgradeRulesPanel() {
     queryFn: api.listBdRules,
   })
 
-  const renamerConfigQuery = useQuery({
-    queryKey: ['renamer-integration-config'],
-    queryFn: api.getRenamerIntegrationConfig,
-    retry: false,
+  const namingPresetsQuery = useQuery({
+    queryKey: ['naming-presets'],
+    queryFn: api.listNamingPresets,
   })
 
   const bdSubgroupSuggestions = useSubgroupSuggestions('bd')
@@ -113,7 +113,7 @@ export function BdUpgradeRulesPanel() {
       downloader_type: r.downloader_type || '',
       transfer_mode: r.transfer_mode || '',
       target_dir: r.target_dir || '',
-      workflow_preset_id: r.workflow_preset_id || '',
+      naming_preset_id: r.naming_preset_id || '',
       delete_old_qb_torrents: Boolean(r.delete_old_qb_torrents),
       max_backoff_days: r.max_backoff_days || 90,
       dormant_after_empty_checks: r.dormant_after_empty_checks || 0,
@@ -138,17 +138,17 @@ export function BdUpgradeRulesPanel() {
   }
 
   const rules = rulesQuery.data || []
-  const wfPresets = renamerConfigQuery.data?.workflow_presets || []
+  const namingPresets = namingPresetsQuery.data?.presets || []
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-800 bg-slate-900/50 p-4">
         <div>
-          <h2 className="text-base font-bold text-white flex items-center gap-2">
+          <h2 className="flex items-center gap-2 text-base font-bold text-white">
             <Disc3 className="h-4 w-4 text-fuchsia-400" /> BD 全集洗版规则模板
           </h2>
-          <p className="text-xs text-slate-400">
-            只抓取全季 BD 合集；支持高顺位压制组多次洗版覆盖低顺位、独立下载器/工作流预设、洗版成功后自动清理旧外挂字幕与 qB 旧种及文件，并按作品年限阶梯退避轮询
+          <p className="mt-0.5 text-xs text-slate-400">
+            只抓取全季 BD 合集；支持高顺位压制组多次洗版覆盖低顺位、独立下载器与重命名预设、洗版成功后自动清理旧外挂字幕与 qB 旧种及文件，并按作品年限阶梯退避轮询
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
@@ -183,11 +183,11 @@ export function BdUpgradeRulesPanel() {
           暂无 BD 洗版规则，点击右上角新建一套后即可在「订阅预设」或番剧详情中绑定
         </div>
       ) : (
-        <div className="grid grid-cols-1 gap-4 lg:grid-cols-2 xl:grid-cols-3">
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
           {rules.map((r) => (
             <div
               key={r.id}
-              className="flex flex-col justify-between rounded-2xl border border-fuchsia-500/25 bg-slate-900/60 p-5"
+              className="flex h-full min-h-[250px] flex-col justify-between rounded-2xl border border-fuchsia-500/25 bg-slate-900/60 p-5"
             >
               <div className="space-y-3">
                 <div>
@@ -207,9 +207,9 @@ export function BdUpgradeRulesPanel() {
                         ? '115 云端'
                         : '继承番剧'}
                   </span>
-                  {r.workflow_preset_id && (
-                    <span className="rounded-md bg-indigo-500/20 px-2 py-0.5 text-indigo-300">
-                      工作流: {wfPresets.find((w) => w.id === r.workflow_preset_id)?.name || r.workflow_preset_id}
+                  {r.naming_preset_id && (
+                    <span className="rounded-md bg-cyan-500/20 px-2 py-0.5 text-cyan-300">
+                      重命名预设: {namingPresets.find((w) => w.id === r.naming_preset_id)?.name || r.naming_preset_id}
                     </span>
                   )}
                   <span
@@ -409,7 +409,7 @@ export function BdUpgradeRulesPanel() {
 
               <label className="block">
                 <span className="text-xs text-slate-400">BD 洗版独立下载器（留空继承番剧设置）</span>
-                <select
+                <Select
                   value={form.downloader_type}
                   onChange={(e) => {
                     const dl = e.target.value as '' | 'p115' | 'qbittorrent'
@@ -423,12 +423,12 @@ export function BdUpgradeRulesPanel() {
                   <option value="">继承番剧默认下载器</option>
                   <option value="p115">115 网盘云端离线</option>
                   <option value="qbittorrent">qBittorrent (本地 BT)</option>
-                </select>
+                </Select>
               </label>
 
               <label className="block">
                 <span className="text-xs text-slate-400">整理模式（留空跟随下载器/工作流）</span>
-                <select
+                <Select
                   value={form.transfer_mode}
                   onChange={(e) => patch('transfer_mode', e.target.value as '' | 'move' | 'hardlink')}
                   className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
@@ -436,7 +436,7 @@ export function BdUpgradeRulesPanel() {
                   <option value="">自动（qB 用 hardlink / 115 用 move）</option>
                   <option value="move">move（直接移动）</option>
                   <option value="hardlink">hardlink（硬链接保种）</option>
-                </select>
+                </Select>
               </label>
 
               <label className="block">
@@ -451,29 +451,20 @@ export function BdUpgradeRulesPanel() {
 
               <label className="block">
                 <span className="text-xs text-slate-400">
-                  Anime Renamer 工作流预设（可指定含 SP/特典处理的工作流）
+                  重命名模板预设（可指定含 SP/特典处理策略的命名预设）
                 </span>
-                {wfPresets.length > 0 ? (
-                  <select
-                    value={form.workflow_preset_id}
-                    onChange={(e) => patch('workflow_preset_id', e.target.value)}
-                    className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
-                  >
-                    <option value="">跟随下载器/全局默认工作流</option>
-                    {wfPresets.map((w) => (
-                      <option key={w.id} value={w.id}>
-                        {w.name} ({w.id})
-                      </option>
-                    ))}
-                  </select>
-                ) : (
-                  <input
-                    value={form.workflow_preset_id}
-                    onChange={(e) => patch('workflow_preset_id', e.target.value)}
-                    placeholder="留空跟随全局默认，或手填 workflow_preset_id"
-                    className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
-                  />
-                )}
+                <Select
+                  value={form.naming_preset_id}
+                  onChange={(e) => patch('naming_preset_id', e.target.value)}
+                  className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
+                >
+                  <option value="">跟随动画/全局默认重命名预设</option>
+                  {namingPresets.map((np) => (
+                    <option key={np.id} value={np.id}>
+                      {np.name} ({np.id})
+                    </option>
+                  ))}
+                </Select>
               </label>
 
               <label className="block">

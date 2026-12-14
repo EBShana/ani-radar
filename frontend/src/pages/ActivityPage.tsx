@@ -1,6 +1,19 @@
 import { useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Disc3, ExternalLink, RefreshCw, RotateCcw, RotateCw, Search, Trash2 } from 'lucide-react'
+import {
+  Activity,
+  Disc3,
+  ExternalLink,
+  Eye,
+  History,
+  RefreshCw,
+  RotateCcw,
+  RotateCw,
+  Search,
+  Sparkles,
+  Trash2,
+  X,
+} from 'lucide-react'
 import { api } from '../api'
 import { useFeedback } from '../components/FeedbackProvider'
 
@@ -22,7 +35,7 @@ const STATUS_META: Record<string, { label: string; cls: string }> = {
   downloading: { label: '下载中', cls: 'bg-indigo-500/20 text-indigo-300' },
   cloud_completed: { label: '云端完成', cls: 'bg-cyan-500/20 text-cyan-300' },
   waiting_mount: { label: '等待挂载同步', cls: 'bg-amber-500/20 text-amber-300' },
-  ingesting: { label: '整理刮削中', cls: 'bg-purple-500/20 text-purple-300' },
+  ingesting: { label: '内置整理刮削中', cls: 'bg-purple-500/20 text-purple-300' },
   done: { label: '已完成', cls: 'bg-emerald-500/20 text-emerald-300' },
   conflict: { label: '目标冲突', cls: 'bg-orange-500/20 text-orange-300' },
   partial: { label: '部分失败', cls: 'bg-amber-500/20 text-amber-300' },
@@ -30,6 +43,7 @@ const STATUS_META: Record<string, { label: string; cls: string }> = {
   undone: { label: '已撤销', cls: 'bg-slate-700 text-slate-400' },
 }
 
+type ViewTab = 'tasks' | 'operations'
 type FilterTab = 'all' | 'active' | 'failed' | 'done'
 
 export function ActivityPage({
@@ -39,13 +53,27 @@ export function ActivityPage({
 }) {
   const qc = useQueryClient()
   const { toast, confirmDialog } = useFeedback()
+  const [viewTab, setViewTab] = useState<ViewTab>('tasks')
   const [filterTab, setFilterTab] = useState<FilterTab>('all')
   const [q, setQ] = useState('')
+  const [detailOpId, setDetailOpId] = useState<string | null>(null)
 
   const tasksQuery = useQuery({
     queryKey: ['tasks'],
     queryFn: api.listTasks,
     refetchInterval: 5000,
+  })
+
+  const opsQuery = useQuery({
+    queryKey: ['renamer-operations'],
+    queryFn: () => api.listOperations(),
+    refetchInterval: viewTab === 'operations' ? 8000 : false,
+  })
+
+  const opDetailQuery = useQuery({
+    queryKey: ['renamer-operation-detail', detailOpId],
+    queryFn: () => api.getOperation(detailOpId!),
+    enabled: detailOpId !== null,
   })
 
   const pollMut = useMutation({
@@ -55,6 +83,7 @@ export function ActivityPage({
       toast.info(`已刷新任务 ${t.id} → ${stLabel}`)
       qc.invalidateQueries({ queryKey: ['tasks'] })
       qc.invalidateQueries({ queryKey: ['series'] })
+      qc.invalidateQueries({ queryKey: ['renamer-operations'] })
     },
     onError: (e) => toast.error(`检测失败: ${e instanceof Error ? e.message : String(e)}`),
   })
@@ -69,6 +98,7 @@ export function ActivityPage({
       }
       qc.invalidateQueries({ queryKey: ['tasks'] })
       qc.invalidateQueries({ queryKey: ['series'] })
+      qc.invalidateQueries({ queryKey: ['renamer-operations'] })
     },
     onError: (e) => toast.error(`重试失败: ${e instanceof Error ? e.message : String(e)}`),
   })
@@ -83,18 +113,52 @@ export function ActivityPage({
       else toast.success(msg)
       qc.invalidateQueries({ queryKey: ['tasks'] })
       qc.invalidateQueries({ queryKey: ['series'] })
+      qc.invalidateQueries({ queryKey: ['renamer-operations'] })
     },
     onError: (e) => toast.error(`批量重试失败: ${e instanceof Error ? e.message : String(e)}`),
   })
 
-  const undoMut = useMutation({
+  const undoTaskMut = useMutation({
     mutationFn: api.undoTask,
     onSuccess: () => {
-      toast.success('已通过 Anime Renamer 撤销入库并回退分集状态')
+      toast.success('已撤销整理入库并回退分集状态')
+      qc.invalidateQueries({ queryKey: ['tasks'] })
+      qc.invalidateQueries({ queryKey: ['series'] })
+      qc.invalidateQueries({ queryKey: ['renamer-operations'] })
+    },
+    onError: (e) => toast.error(`撤销失败: ${e instanceof Error ? e.message : String(e)}`),
+  })
+
+  const undoOpMut = useMutation({
+    mutationFn: api.undoOperation,
+    onSuccess: (res) => {
+      toast.success(res.message || '已撤销整理记录')
+      qc.invalidateQueries({ queryKey: ['renamer-operations'] })
+      qc.invalidateQueries({ queryKey: ['renamer-operation-detail', detailOpId] })
       qc.invalidateQueries({ queryKey: ['tasks'] })
       qc.invalidateQueries({ queryKey: ['series'] })
     },
     onError: (e) => toast.error(`撤销失败: ${e instanceof Error ? e.message : String(e)}`),
+  })
+
+  const rescrapeOpMut = useMutation({
+    mutationFn: (id: string) => api.rescrapeOperation(id, true),
+    onSuccess: (res) => {
+      toast.success(res.message || '重新刮削完成')
+      qc.invalidateQueries({ queryKey: ['renamer-operations'] })
+      qc.invalidateQueries({ queryKey: ['renamer-operation-detail', detailOpId] })
+    },
+    onError: (e) => toast.error(`重新刮削失败: ${e instanceof Error ? e.message : String(e)}`),
+  })
+
+  const deleteOpMut = useMutation({
+    mutationFn: api.deleteOperation,
+    onSuccess: () => {
+      toast.success('已删除整理历史记录')
+      qc.invalidateQueries({ queryKey: ['renamer-operations'] })
+      if (detailOpId) setDetailOpId(null)
+    },
+    onError: (e) => toast.error(`删除失败: ${e instanceof Error ? e.message : String(e)}`),
   })
 
   const cleanupMut = useMutation({
@@ -107,6 +171,7 @@ export function ActivityPage({
   })
 
   const tasks = tasksQuery.data || []
+  const operations = opsQuery.data?.operations || []
   const activeCount = tasks.filter((t) => ACTIVE_STATUSES.has(t.status)).length
   const failedCount = tasks.filter((t) => FAILED_STATUSES.has(t.status)).length
   const doneCount = tasks.filter((t) => DONE_STATUSES.has(t.status)).length
@@ -143,229 +208,456 @@ export function ActivityPage({
         <div>
           <h1 className="text-2xl font-bold text-white">活动队列 · 全链路追踪</h1>
           <p className="text-sm text-slate-400">
-            115 / qBittorrent 进度 → 挂载探活 → Anime Renamer 重命名刮削（每 5 秒自动刷新）
+            115 / qBittorrent 进度 → 挂载探活 → 内置引擎重命名与 NFO/图片刮削（每 5 秒自动刷新）
           </p>
         </div>
-        <div className="flex flex-wrap items-center gap-2">
-          {strictFailedCount > 0 && (
-            <button
-              onClick={() => retryAllMut.mutate()}
-              disabled={retryAllMut.isPending}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-amber-500/40 bg-amber-500/15 px-3.5 py-2 text-xs font-medium text-amber-200 hover:bg-amber-500/25 disabled:opacity-50"
-            >
-              <RotateCw className={`h-3.5 w-3.5 ${retryAllMut.isPending ? 'animate-spin' : ''}`} />
-              {retryAllMut.isPending ? '批量重试中...' : `重试全部失败 (${strictFailedCount})`}
-            </button>
-          )}
-          {doneCount > 0 && (
-            <button
-              onClick={() => handleCleanup('done')}
-              disabled={cleanupMut.isPending}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-slate-300 hover:bg-slate-800 hover:text-white disabled:opacity-50"
-            >
-              <Trash2 className="h-3.5 w-3.5" /> 清理已完成 ({doneCount})
-            </button>
-          )}
-          {failedCount > 0 && (
-            <button
-              onClick={() => handleCleanup('failed')}
-              disabled={cleanupMut.isPending}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-300 hover:bg-rose-500/20 disabled:opacity-50"
-            >
-              <Trash2 className="h-3.5 w-3.5" /> 清理失败记录 ({failedCount})
-            </button>
-          )}
+
+        <div className="inline-flex rounded-xl border border-slate-800 bg-slate-900/80 p-1 text-xs">
+          <button
+            onClick={() => setViewTab('tasks')}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 font-medium transition ${
+              viewTab === 'tasks'
+                ? 'bg-indigo-600 text-white shadow'
+                : 'text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            <Activity className="h-3.5 w-3.5" /> 下载与入库任务 ({tasks.length})
+          </button>
+          <button
+            onClick={() => setViewTab('operations')}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 font-medium transition ${
+              viewTab === 'operations'
+                ? 'bg-cyan-600 text-white shadow'
+                : 'text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            <History className="h-3.5 w-3.5" /> 整理历史与撤销 ({operations.length})
+          </button>
         </div>
       </div>
 
-      {/* Filter Tabs + Quick Search */}
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-800 bg-slate-900/60 p-3">
-        <div className="flex flex-wrap gap-1.5 text-xs">
-          {(
-            [
-              { id: 'all', label: `全部 (${tasks.length})` },
-              { id: 'active', label: `进行中 (${activeCount})` },
-              { id: 'failed', label: `失败/异常 (${failedCount})` },
-              { id: 'done', label: `已完成 (${doneCount})` },
-            ] as const
-          ).map((t) => (
-            <button
-              key={t.id}
-              onClick={() => setFilterTab(t.id)}
-              className={`rounded-lg px-3 py-1.5 font-medium transition ${
-                filterTab === t.id
-                  ? t.id === 'failed'
-                    ? 'bg-rose-600 text-white'
-                    : t.id === 'done'
-                      ? 'bg-emerald-600 text-white'
-                      : 'bg-indigo-600 text-white'
-                  : 'bg-slate-800/80 text-slate-300 hover:bg-slate-700'
-              }`}
-            >
-              {t.label}
-            </button>
-          ))}
-        </div>
+      {viewTab === 'tasks' && (
+        <>
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-800 bg-slate-900/60 p-3">
+            <div className="flex flex-wrap gap-1.5 text-xs">
+              {(
+                [
+                  { id: 'all', label: `全部 (${tasks.length})` },
+                  { id: 'active', label: `进行中 (${activeCount})` },
+                  { id: 'failed', label: `失败/异常 (${failedCount})` },
+                  { id: 'done', label: `已完成 (${doneCount})` },
+                ] as const
+              ).map((t) => (
+                <button
+                  key={t.id}
+                  onClick={() => setFilterTab(t.id)}
+                  className={`rounded-lg px-3 py-1.5 font-medium transition ${
+                    filterTab === t.id
+                      ? t.id === 'failed'
+                        ? 'bg-rose-600 text-white'
+                        : t.id === 'done'
+                          ? 'bg-emerald-600 text-white'
+                          : 'bg-indigo-600 text-white'
+                      : 'bg-slate-800/80 text-slate-300 hover:bg-slate-700'
+                  }`}
+                >
+                  {t.label}
+                </button>
+              ))}
+            </div>
 
-        <div className="relative w-full sm:w-64">
-          <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-500" />
-          <input
-            value={q}
-            onChange={(e) => setQ(e.target.value)}
-            placeholder="过滤标题 / 字幕组 / 任务 ID..."
-            className="w-full rounded-lg border border-slate-700 bg-slate-950 py-1.5 pl-8 pr-3 text-xs text-white placeholder-slate-500 focus:border-indigo-500 focus:outline-none"
-          />
-        </div>
-      </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {strictFailedCount > 0 && (
+                <button
+                  onClick={() => retryAllMut.mutate()}
+                  disabled={retryAllMut.isPending}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/15 px-3 py-1.5 text-xs font-medium text-amber-200 hover:bg-amber-500/25 disabled:opacity-50"
+                >
+                  <RotateCw className={`h-3.5 w-3.5 ${retryAllMut.isPending ? 'animate-spin' : ''}`} />
+                  {retryAllMut.isPending ? '批量重试中...' : `重试全部失败 (${strictFailedCount})`}
+                </button>
+              )}
+              {doneCount > 0 && (
+                <button
+                  onClick={() => handleCleanup('done')}
+                  disabled={cleanupMut.isPending}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-300 hover:bg-slate-800 hover:text-white disabled:opacity-50"
+                >
+                  <Trash2 className="h-3.5 w-3.5" /> 清理已完成 ({doneCount})
+                </button>
+              )}
+              {failedCount > 0 && (
+                <button
+                  onClick={() => handleCleanup('failed')}
+                  disabled={cleanupMut.isPending}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-xs text-rose-300 hover:bg-rose-500/20 disabled:opacity-50"
+                >
+                  <Trash2 className="h-3.5 w-3.5" /> 清理失败 ({failedCount})
+                </button>
+              )}
+              <div className="relative w-full sm:w-56">
+                <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-500" />
+                <input
+                  value={q}
+                  onChange={(e) => setQ(e.target.value)}
+                  placeholder="过滤标题 / 字幕组 / 任务 ID..."
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 py-1.5 pl-8 pr-3 text-xs text-white placeholder-slate-500 focus:border-indigo-500 focus:outline-none"
+                />
+              </div>
+            </div>
+          </div>
 
-      <div className="space-y-3">
-        {filteredTasks.map((task) => {
-          const st = STATUS_META[task.status] || {
-            label: task.status,
-            cls: 'bg-slate-800 text-slate-300',
-          }
-          const isActive = ACTIVE_STATUSES.has(task.status)
-          const isBdUpgrade = task.upgrade_kind === 'bd'
-          return (
-            <div
-              key={task.id}
-              className="rounded-2xl border border-slate-800 bg-slate-900/60 p-4 space-y-2.5"
-            >
-              <div className="flex flex-wrap items-start justify-between gap-2">
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="font-mono text-xs text-slate-400">{task.id}</span>
-                    <span className={`rounded-full px-2.5 py-0.5 text-xs font-medium ${st.cls}`}>
-                      {st.label}
-                    </span>
-                    <span
-                      className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
-                        task.downloader_type === 'qbittorrent'
-                          ? 'bg-sky-500/20 text-sky-300'
-                          : 'bg-emerald-500/15 text-emerald-300'
-                      }`}
-                    >
-                      {task.downloader_type === 'qbittorrent' ? 'qBittorrent' : '115 云端'}
-                    </span>
-                    {task.series_id && onOpenSeries ? (
+          <div className="space-y-3">
+            {filteredTasks.map((task) => {
+              const st = STATUS_META[task.status] || {
+                label: task.status,
+                cls: 'bg-slate-800 text-slate-300',
+              }
+              const isActive = ACTIVE_STATUSES.has(task.status)
+              const isBdUpgrade = task.upgrade_kind === 'bd'
+              return (
+                <div
+                  key={task.id}
+                  className="rounded-2xl border border-slate-800 bg-slate-900/60 p-4 space-y-2.5"
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-mono text-xs text-slate-400">{task.id}</span>
+                        <span className={`rounded-full px-2.5 py-0.5 text-xs font-medium ${st.cls}`}>
+                          {st.label}
+                        </span>
+                        <span
+                          className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
+                            task.downloader_type === 'qbittorrent'
+                              ? 'bg-sky-500/20 text-sky-300'
+                              : 'bg-emerald-500/15 text-emerald-300'
+                          }`}
+                        >
+                          {task.downloader_type === 'qbittorrent' ? 'qBittorrent' : '115 云端'}
+                        </span>
+                        {task.series_id && onOpenSeries ? (
+                          <button
+                            onClick={() => onOpenSeries(task.series_id!)}
+                            className="inline-flex items-center gap-0.5 rounded-full bg-indigo-500/15 px-2 py-0.5 text-[11px] text-indigo-300 hover:bg-indigo-500/30"
+                            title="跳转到动画库该动画详情"
+                          >
+                            BGM #{task.bangumi_id || task.series_id}
+                            <ExternalLink className="h-2.5 w-2.5" />
+                          </button>
+                        ) : (
+                          task.bangumi_id && (
+                            <span className="text-xs text-indigo-400">BGM #{task.bangumi_id}</span>
+                          )
+                        )}
+                        {task.season !== null && (
+                          <span className="text-xs text-slate-400">
+                            S{String(task.season).padStart(2, '0')}
+                          </span>
+                        )}
+                        {task.is_upgrade && (
+                          <span
+                            className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium ${
+                              isBdUpgrade
+                                ? 'bg-fuchsia-500/25 text-fuchsia-200'
+                                : 'bg-violet-500/20 text-violet-300'
+                            }`}
+                          >
+                            {isBdUpgrade && <Disc3 className="h-3 w-3" />}
+                            {isBdUpgrade ? 'BD 全集洗版' : '字幕组洗版'}
+                          </span>
+                        )}
+                        {task.subgroup && (
+                          <span
+                            className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
+                              task.subgroup_tier === 'preferred'
+                                ? 'bg-emerald-500/20 text-emerald-300'
+                                : 'bg-amber-500/20 text-amber-300'
+                            }`}
+                          >
+                            {isBdUpgrade ? 'BD' : task.subgroup_tier === 'preferred' ? '首选' : '备选'} ·{' '}
+                            {task.subgroup}
+                          </span>
+                        )}
+                      </div>
+                      <p className="mt-1 truncate text-sm font-medium text-white" title={task.source_title}>
+                        {task.source_title || task.source_url}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      {RETRYABLE_STATUSES.has(task.status) && (
+                        <button
+                          onClick={() => retryMut.mutate(task.id)}
+                          disabled={retryMut.isPending}
+                          className="inline-flex items-center gap-1 rounded-lg bg-amber-600/90 px-2.5 py-1 text-xs font-medium text-white hover:bg-amber-500 disabled:opacity-50"
+                        >
+                          <RotateCw className="h-3.5 w-3.5" /> 重试
+                        </button>
+                      )}
                       <button
-                        onClick={() => onOpenSeries(task.series_id!)}
-                        className="inline-flex items-center gap-0.5 rounded-full bg-indigo-500/15 px-2 py-0.5 text-[11px] text-indigo-300 hover:bg-indigo-500/30"
-                        title="跳转到动画库该番剧详情"
+                        onClick={() => pollMut.mutate(task.id)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-slate-700 px-2.5 py-1 text-xs text-slate-200 hover:bg-slate-800"
                       >
-                        BGM #{task.bangumi_id || task.series_id}
-                        <ExternalLink className="h-2.5 w-2.5" />
+                        <RefreshCw className="h-3.5 w-3.5" /> 检测状态
                       </button>
-                    ) : (
-                      task.bangumi_id && (
-                        <span className="text-xs text-indigo-400">BGM #{task.bangumi_id}</span>
-                      )
-                    )}
-                    {task.season !== null && (
-                      <span className="text-xs text-slate-400">
-                        S{String(task.season).padStart(2, '0')}
-                      </span>
-                    )}
-                    {task.is_upgrade && (
-                      <span
-                        className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium ${
-                          isBdUpgrade
-                            ? 'bg-fuchsia-500/25 text-fuchsia-200'
-                            : 'bg-violet-500/20 text-violet-300'
-                        }`}
+                      {task.renamer_operation_id && task.status !== 'undone' && (
+                        <button
+                          onClick={async () => {
+                            const ok = await confirmDialog({
+                              title: `撤销任务 ${task.id} 的入库操作？`,
+                              description:
+                                '内置整理引擎将回滚重命名/硬链接及刮削文件，并把对应分集状态回退为缺失。',
+                              confirmText: '确认撤销',
+                              danger: true,
+                            })
+                            if (ok) undoTaskMut.mutate(task.id)
+                          }}
+                          className="inline-flex items-center gap-1 rounded-lg bg-rose-500/15 px-2.5 py-1 text-xs text-rose-300 hover:bg-rose-500/25"
+                        >
+                          <RotateCcw className="h-3.5 w-3.5" /> 撤销入库
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {isActive && (
+                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
+                      <div
+                        className="h-full rounded-full bg-indigo-500 transition-all duration-500"
+                        style={{ width: `${Math.max(4, Math.min(100, task.download_progress))}%` }}
+                      />
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-slate-400">
+                    <span>进度: {task.download_progress.toFixed(1)}%</span>
+                    <span>路径: {task.ingest_relative_path || '-'}</span>
+                    {task.naming_preset_id && <span>重命名预设: {task.naming_preset_id}</span>}
+                    {task.renamer_operation_id && (
+                      <button
+                        onClick={() => setDetailOpId(task.renamer_operation_id)}
+                        className="text-cyan-400 hover:underline"
                       >
-                        {isBdUpgrade && <Disc3 className="h-3 w-3" />}
-                        {isBdUpgrade ? 'BD 全集洗版' : '字幕组洗版'}
-                      </span>
+                        整理记录: {task.renamer_operation_id}
+                      </button>
                     )}
-                    {task.subgroup && (
-                      <span
-                        className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
-                          task.subgroup_tier === 'preferred'
-                            ? 'bg-emerald-500/20 text-emerald-300'
-                            : 'bg-amber-500/20 text-amber-300'
-                        }`}
-                      >
-                        {isBdUpgrade ? 'BD' : task.subgroup_tier === 'preferred' ? '首选' : '备选'} ·{' '}
-                        {task.subgroup}
+                    {task.ingested_episodes && task.ingested_episodes.length > 0 && (
+                      <span className="text-emerald-400">
+                        已入库集数: {task.ingested_episodes.join(', ')}
                       </span>
                     )}
                   </div>
-                  <p className="mt-1 truncate text-sm font-medium text-white" title={task.source_title}>
-                    {task.source_title || task.source_url}
-                  </p>
-                </div>
-                <div className="flex items-center gap-2">
-                  {RETRYABLE_STATUSES.has(task.status) && (
-                    <button
-                      onClick={() => retryMut.mutate(task.id)}
-                      disabled={retryMut.isPending}
-                      className="inline-flex items-center gap-1 rounded-lg bg-amber-600/90 px-2.5 py-1 text-xs font-medium text-white hover:bg-amber-500 disabled:opacity-50"
-                    >
-                      <RotateCw className="h-3.5 w-3.5" /> 重试
-                    </button>
+
+                  {task.error_message && (
+                    <p className="rounded-lg bg-rose-500/10 px-3 py-1.5 text-xs text-rose-300">
+                      {task.error_message}
+                    </p>
                   )}
-                  <button
-                    onClick={() => pollMut.mutate(task.id)}
-                    className="inline-flex items-center gap-1 rounded-lg border border-slate-700 px-2.5 py-1 text-xs text-slate-200 hover:bg-slate-800"
-                  >
-                    <RefreshCw className="h-3.5 w-3.5" /> 检测状态
-                  </button>
-                  {task.renamer_operation_id && task.status !== 'undone' && (
+                </div>
+              )
+            })}
+            {filteredTasks.length === 0 && (
+              <div className="rounded-2xl border border-dashed border-slate-800 py-16 text-center text-sm text-slate-500">
+                {tasks.length === 0 ? '暂无下载或入库任务' : '当前筛选条件下没有匹配的任务'}
+              </div>
+            )}
+          </div>
+        </>
+      )}
+
+      {viewTab === 'operations' && (
+        <div className="space-y-3">
+          {operations.map((op) => {
+            const st = STATUS_META[op.status] || {
+              label: op.status,
+              cls: 'bg-slate-800 text-slate-300',
+            }
+            return (
+              <div
+                key={op.id}
+                className="rounded-2xl border border-slate-800 bg-slate-900/60 p-4 space-y-2"
+              >
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-mono text-xs text-slate-400">{op.id}</span>
+                      <span className={`rounded-full px-2.5 py-0.5 text-xs font-medium ${st.cls}`}>
+                        {st.label}
+                      </span>
+                      <span className="rounded-full bg-slate-800 px-2 py-0.5 text-[11px] text-slate-300">
+                        {op.transfer_mode === 'hardlink' ? '硬链接' : '移动'}
+                      </span>
+                      {op.preset_name && (
+                        <span className="rounded-full bg-cyan-500/15 px-2 py-0.5 text-[11px] text-cyan-300">
+                          {op.preset_name}
+                        </span>
+                      )}
+                      {op.bangumi_id && (
+                        <span className="text-xs text-indigo-400">BGM #{op.bangumi_id}</span>
+                      )}
+                      {op.tmdb_id && (
+                        <span className="text-xs text-sky-400">TMDB #{op.tmdb_id}</span>
+                      )}
+                    </div>
+                    <p className="mt-1 text-sm font-semibold text-white">
+                      {op.work_title || op.source_path}
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      onClick={() => setDetailOpId(op.id)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-slate-700 px-2.5 py-1 text-xs text-slate-200 hover:bg-slate-800"
+                    >
+                      <Eye className="h-3.5 w-3.5" /> 明细
+                    </button>
+                    {op.status !== 'undone' && (
+                      <>
+                        <button
+                          onClick={() => rescrapeOpMut.mutate(op.id)}
+                          disabled={rescrapeOpMut.isPending}
+                          className="inline-flex items-center gap-1 rounded-lg bg-emerald-600/80 px-2.5 py-1 text-xs text-white hover:bg-emerald-500 disabled:opacity-50"
+                        >
+                          <Sparkles className="h-3.5 w-3.5" /> 重新刮削
+                        </button>
+                        <button
+                          onClick={async () => {
+                            const ok = await confirmDialog({
+                              title: `撤销整理记录「${op.work_title || op.id}」？`,
+                              description:
+                                op.transfer_mode === 'hardlink'
+                                  ? '将安全删除目标硬链接与本次写入的 NFO/图片（保留原做种文件）。'
+                                  : '将把已移动的文件还原回原路径，并清理本次写入的 NFO/图片。',
+                              confirmText: '确认撤销',
+                              danger: true,
+                            })
+                            if (ok) undoOpMut.mutate(op.id)
+                          }}
+                          disabled={undoOpMut.isPending}
+                          className="inline-flex items-center gap-1 rounded-lg bg-rose-500/15 px-2.5 py-1 text-xs text-rose-300 hover:bg-rose-500/25"
+                        >
+                          <RotateCcw className="h-3.5 w-3.5" /> 撤销
+                        </button>
+                      </>
+                    )}
                     <button
                       onClick={async () => {
                         const ok = await confirmDialog({
-                          title: `撤销任务 ${task.id} 的入库操作？`,
-                          description:
-                            '将调用 Anime Renamer 回滚重命名与刮削结果，并把对应分集状态回退为缺失。',
-                          confirmText: '确认撤销',
+                          title: `删除整理历史记录 ${op.id}？`,
+                          description: '仅删除历史日志记录，不会改动磁盘文件。',
+                          confirmText: '删除日志',
                           danger: true,
                         })
-                        if (ok) undoMut.mutate(task.id)
+                        if (ok) deleteOpMut.mutate(op.id)
                       }}
-                      className="inline-flex items-center gap-1 rounded-lg bg-rose-500/15 px-2.5 py-1 text-xs text-rose-300 hover:bg-rose-500/25"
+                      className="rounded-lg bg-slate-800 p-1.5 text-slate-400 hover:text-rose-300"
+                      title="删除日志"
                     >
-                      <RotateCcw className="h-3.5 w-3.5" /> 撤销入库
+                      <Trash2 className="h-3.5 w-3.5" />
                     </button>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-slate-400">
+                  <span>
+                    成功 {op.counts?.done ?? 0} / 跳过 {op.counts?.skipped ?? 0} / 冲突{' '}
+                    {op.counts?.conflict ?? 0} / 失败 {op.counts?.failed ?? 0}
+                  </span>
+                  {op.scrape_summary && (
+                    <span className="text-emerald-400">
+                      刮削：NFO {op.scrape_summary.nfo_written ?? 0} 个 · 图片{' '}
+                      {op.scrape_summary.images_downloaded ?? 0} 张
+                    </span>
+                  )}
+                  {op.message && <span className="text-slate-300">{op.message}</span>}
+                </div>
+              </div>
+            )
+          })}
+          {operations.length === 0 && (
+            <div className="rounded-2xl border border-dashed border-slate-800 py-16 text-center text-sm text-slate-500">
+              暂无内置整理历史记录
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Operation Detail Modal */}
+      {detailOpId !== null && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
+          <div className="max-h-[88vh] w-full max-w-4xl overflow-y-auto rounded-2xl border border-slate-700 bg-slate-900 p-6 space-y-4">
+            <div className="flex items-center justify-between">
+              <div>
+                <h2 className="text-lg font-bold text-white">
+                  整理明细 · {opDetailQuery.data?.operation.work_title || detailOpId}
+                </h2>
+                <p className="font-mono text-xs text-slate-400">{detailOpId}</p>
+              </div>
+              <button
+                onClick={() => setDetailOpId(null)}
+                className="text-slate-400 hover:text-white"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            {opDetailQuery.isLoading && (
+              <div className="py-10 text-center text-xs text-slate-400">正在加载明细...</div>
+            )}
+
+            {opDetailQuery.data?.operation && (
+              <div className="space-y-3">
+                <div className="flex flex-wrap gap-3 rounded-xl bg-slate-950/70 p-3 text-xs text-slate-300">
+                  <span>模式：{opDetailQuery.data.operation.transfer_mode}</span>
+                  <span>预设：{opDetailQuery.data.operation.preset_name}</span>
+                  <span>目标库：{opDetailQuery.data.operation.target_dir}</span>
+                  {opDetailQuery.data.operation.show_root && (
+                    <span>作品目录：{opDetailQuery.data.operation.show_root}</span>
                   )}
                 </div>
-              </div>
 
-              {isActive && (
-                <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
-                  <div
-                    className="h-full rounded-full bg-indigo-500 transition-all duration-500"
-                    style={{ width: `${Math.max(4, Math.min(100, task.download_progress))}%` }}
-                  />
+                <div className="space-y-2">
+                  {(opDetailQuery.data.operation.items || []).map((item) => (
+                    <div
+                      key={item.id}
+                      className="rounded-xl border border-slate-800 bg-slate-950/60 p-3 text-xs space-y-1"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5">
+                          <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-300">
+                            {item.category}
+                          </span>
+                          {item.season !== null && item.episode !== null && (
+                            <span className="rounded bg-indigo-500/20 px-1.5 py-0.5 font-mono text-[10px] text-indigo-300">
+                              S{String(item.season).padStart(2, '0')}E
+                              {String(item.episode).padStart(2, '0')}
+                            </span>
+                          )}
+                          <span className="text-slate-400">{item.ep_title}</span>
+                        </div>
+                        <span
+                          className={`rounded px-2 py-0.5 text-[10px] font-medium ${
+                            STATUS_META[item.status]?.cls || 'bg-slate-800 text-slate-300'
+                          }`}
+                        >
+                          {STATUS_META[item.status]?.label || item.status}
+                        </span>
+                      </div>
+                      <div className="break-all font-mono text-[11px] text-slate-400">
+                        源：{item.original_path}
+                      </div>
+                      <div className="break-all font-mono text-[11px] text-emerald-300">
+                        终：{item.target_path}
+                      </div>
+                      {item.message && <div className="text-amber-300">{item.message}</div>}
+                    </div>
+                  ))}
                 </div>
-              )}
-
-              <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-slate-400">
-                <span>进度: {task.download_progress.toFixed(1)}%</span>
-                <span>隔离目录: {task.ingest_relative_path || '-'}</span>
-                {task.workflow_preset_id && <span>工作流: {task.workflow_preset_id}</span>}
-                {task.renamer_operation_id && <span>op_id: {task.renamer_operation_id}</span>}
-                {task.ingested_episodes && task.ingested_episodes.length > 0 && (
-                  <span className="text-emerald-400">
-                    已入库集数: {task.ingested_episodes.join(', ')}
-                  </span>
-                )}
               </div>
-
-              {task.error_message && (
-                <p className="rounded-lg bg-rose-500/10 px-3 py-1.5 text-xs text-rose-300">
-                  {task.error_message}
-                </p>
-              )}
-            </div>
-          )
-        })}
-        {filteredTasks.length === 0 && (
-          <div className="rounded-2xl border border-dashed border-slate-800 py-16 text-center text-sm text-slate-500">
-            {tasks.length === 0 ? '暂无下载或入库任务' : '当前筛选条件下没有匹配的任务'}
+            )}
           </div>
-        )}
-      </div>
+        </div>
+      )}
     </div>
   )
 }

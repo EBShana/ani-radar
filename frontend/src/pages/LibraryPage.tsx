@@ -27,6 +27,8 @@ import {
 } from 'lucide-react'
 import { api, formatBytes, type ReleaseItem, type SeriesItem } from '../api'
 import { useFeedback } from '../components/FeedbackProvider'
+import { SearchableSelect } from '../components/SearchableSelect'
+import { Select } from '../components/Select'
 import { TagListInput } from '../components/TagListInput'
 import {
   COMMON_EXCLUDE_SUGGESTIONS,
@@ -1163,14 +1165,14 @@ export function LibraryPage({
             <div className="grid grid-cols-1 gap-3 text-sm sm:grid-cols-2 lg:grid-cols-3">
               <label className="block">
                 <span className="text-xs text-slate-400">下载途径</span>
-                <select
+                <Select
                   value={editDownloader}
                   onChange={(e) => setEditDownloader(e.target.value as 'p115' | 'qbittorrent')}
                   className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-white"
                 >
                   <option value="p115">115 网盘云端离线</option>
                   <option value="qbittorrent">qBittorrent (BT)</option>
-                </select>
+                </Select>
               </label>
               <label className="block">
                 <span className="text-xs text-slate-400">TMDB ID</span>
@@ -1281,7 +1283,7 @@ export function LibraryPage({
 
               <label className="block">
                 <span className="text-xs text-slate-400">追更与 BD 洗版模式</span>
-                <select
+                <Select
                   value={editSubscribeMode}
                   onChange={(e) => {
                     const m = e.target.value as 'web_only' | 'web_and_bd' | 'bd_only'
@@ -1297,12 +1299,12 @@ export function LibraryPage({
                   <option value="web_only">仅追更 WEB（不洗 BD）</option>
                   <option value="web_and_bd">追更 WEB + 完结后自动洗 BD 全集</option>
                   <option value="bd_only">老番收藏：跳过 WEB，仅等 BD 全集</option>
-                </select>
+                </Select>
               </label>
 
               <label className="block">
                 <span className="text-xs text-slate-400">绑定 BD 洗版规则</span>
-                <select
+                <Select
                   value={editBdRuleId}
                   disabled={editSubscribeMode === 'web_only'}
                   onChange={(e) => setEditBdRuleId(e.target.value)}
@@ -1314,7 +1316,7 @@ export function LibraryPage({
                       {r.name}
                     </option>
                   ))}
-                </select>
+                </Select>
               </label>
 
               <label className="flex items-center gap-2 rounded-lg border border-slate-700 bg-slate-950/70 px-3 py-2 text-xs text-slate-300 cursor-pointer self-end">
@@ -1562,12 +1564,6 @@ export function LibraryPage({
               </div>
             )
           )}
-          <button
-            onClick={onOpenDiscover}
-            className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-500"
-          >
-            + 添加番剧
-          </button>
         </div>
       </div>
 
@@ -1632,7 +1628,7 @@ export function LibraryPage({
               </div>
 
               <div className="flex items-center gap-2">
-                <select
+                <Select
                   value={libSort}
                   onChange={(e) => setLibSort(e.target.value)}
                   className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-200"
@@ -1642,7 +1638,7 @@ export function LibraryPage({
                   <option value="score_desc">排序：评分最高</option>
                   <option value="progress_desc">排序：入库进度</option>
                   <option value="title_asc">排序：标题 A-Z</option>
-                </select>
+                </Select>
 
                 <button
                   onClick={() => setShowFilters((v) => !v)}
@@ -1666,8 +1662,8 @@ export function LibraryPage({
               <div className="space-y-3 border-t border-slate-800/80 pt-3 text-xs">
                 {/* Row 1: Library Status & Downloader & Preset */}
                 <div className="flex flex-wrap items-center gap-2">
-                  <span className="inline-flex w-16 shrink-0 items-center gap-1 text-slate-400">
-                    <SlidersHorizontal className="h-3.5 w-3.5" /> 追更状态
+                  <span className="inline-flex w-[5.25rem] shrink-0 items-center gap-1.5 whitespace-nowrap text-slate-400">
+                    <SlidersHorizontal className="h-3.5 w-3.5 shrink-0" /> 追更状态
                   </span>
                   <div className="flex flex-wrap gap-1">
                     {(
@@ -1741,7 +1737,7 @@ export function LibraryPage({
                   </div>
 
                   {(presetsQuery.data || []).length > 0 && (
-                    <select
+                    <Select
                       value={filterPresetId}
                       onChange={(e) => setFilterPresetId(e.target.value)}
                       className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-slate-200"
@@ -1752,14 +1748,14 @@ export function LibraryPage({
                           {p.name}
                         </option>
                       ))}
-                    </select>
+                    </Select>
                   )}
                 </div>
 
                 {/* BD / Quality Filter Row */}
                 <div className="flex flex-wrap items-center gap-2">
-                  <span className="inline-flex w-16 shrink-0 items-center gap-1 text-slate-400">
-                    <Disc3 className="h-3.5 w-3.5" /> 画质/BD
+                  <span className="inline-flex w-[5.25rem] shrink-0 items-center gap-1.5 whitespace-nowrap text-slate-400">
+                    <Disc3 className="h-3.5 w-3.5 shrink-0" /> 画质/BD
                   </span>
                   <div className="flex flex-wrap gap-1">
                     {(
@@ -1789,10 +1785,10 @@ export function LibraryPage({
 
                 {/* Row 2: Broadcast Time */}
                 <div className="flex flex-wrap items-center gap-2">
-                  <span className="inline-flex w-16 shrink-0 items-center gap-1 text-slate-400">
-                    <Calendar className="h-3.5 w-3.5" /> 放送时间
+                  <span className="inline-flex w-[5.25rem] shrink-0 items-center gap-1.5 whitespace-nowrap text-slate-400">
+                    <Calendar className="h-3.5 w-3.5 shrink-0" /> 放送时间
                   </span>
-                  <select
+                  <Select
                     value={filterYear}
                     onChange={(e) => setFilterYear(e.target.value)}
                     className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-slate-200"
@@ -1807,7 +1803,7 @@ export function LibraryPage({
                         {y.name} 年 ({y.count})
                       </option>
                     ))}
-                  </select>
+                  </Select>
 
                   <div className="flex flex-wrap gap-1">
                     {SEASONS.map((s) => (
@@ -1825,7 +1821,7 @@ export function LibraryPage({
                     ))}
                   </div>
 
-                  <select
+                  <Select
                     value={filterWeekday}
                     onChange={(e) => setFilterWeekday(Number(e.target.value))}
                     className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-slate-200"
@@ -1835,13 +1831,13 @@ export function LibraryPage({
                         {w.label}
                       </option>
                     ))}
-                  </select>
+                  </Select>
                 </div>
 
                 {/* Row 3: Region, Platform & Score */}
                 <div className="flex flex-wrap items-center gap-2">
-                  <span className="inline-flex w-16 shrink-0 items-center gap-1 text-slate-400">
-                    <Globe className="h-3.5 w-3.5" /> 地区类型
+                  <span className="inline-flex w-[5.25rem] shrink-0 items-center gap-1.5 whitespace-nowrap text-slate-400">
+                    <Globe className="h-3.5 w-3.5 shrink-0" /> 地区类型
                   </span>
                   <div className="flex flex-wrap gap-1">
                     {REGIONS.map((r) => (
@@ -1879,7 +1875,7 @@ export function LibraryPage({
 
                   <span className="text-slate-700">|</span>
 
-                  <select
+                  <Select
                     value={filterMinScore}
                     onChange={(e) => setFilterMinScore(Number(e.target.value))}
                     className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-slate-200"
@@ -1889,43 +1885,36 @@ export function LibraryPage({
                     <option value={7.5}>评分 ≥ 7.5</option>
                     <option value={8.0}>评分 ≥ 8.0</option>
                     <option value={8.5}>评分 ≥ 8.5</option>
-                  </select>
+                  </Select>
                 </div>
 
                 {/* Row 4: Studio */}
                 <div className="flex flex-wrap items-center gap-2">
-                  <span className="inline-flex w-16 shrink-0 items-center gap-1 text-slate-400">
-                    <Building2 className="h-3.5 w-3.5" /> 制作公司
+                  <span className="inline-flex w-[5.25rem] shrink-0 items-center gap-1.5 whitespace-nowrap text-slate-400">
+                    <Building2 className="h-3.5 w-3.5 shrink-0" /> 制作公司
                   </span>
-                  <select
-                    value={
-                      libraryFacets.studios.some((st) => st.name === filterStudio)
-                        ? filterStudio
-                        : ''
-                    }
-                    onChange={(e) => setFilterStudio(e.target.value)}
-                    className="max-w-xs rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-slate-200"
-                  >
-                    <option value="">全部制作公司 ({libraryFacets.studios.length})</option>
-                    {libraryFacets.studios.map((st) => (
-                      <option key={st.name} value={st.name}>
-                        {st.name} ({st.count})
-                      </option>
-                    ))}
-                  </select>
-                  <input
+                  <SearchableSelect
                     value={filterStudio}
-                    onChange={(e) => setFilterStudio(e.target.value)}
-                    placeholder="或输入制作公司筛选..."
-                    className="w-52 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-white placeholder-slate-500"
+                    onChange={setFilterStudio}
+                    options={libraryFacets.studios.map((st) => ({
+                      value: st.name,
+                      label: st.name,
+                      badge: `${st.count}`,
+                    }))}
+                    allowCustom
+                    emptyOptionLabel={`全部制作公司 (${libraryFacets.studios.length})`}
+                    placeholder="选择或输入制作公司筛选..."
+                    customActionPrefix="按制作公司筛选"
+                    emptyResultText="无匹配制作公司，回车直接按输入筛选"
+                    className="w-72 max-w-full"
                   />
                 </div>
 
                 {/* Row 5: Tags */}
                 {libraryFacets.tags.length > 0 && (
                   <div className="flex flex-wrap items-start gap-2">
-                    <span className="mt-1 inline-flex w-16 shrink-0 items-center gap-1 text-slate-400">
-                      <Tag className="h-3.5 w-3.5" /> 库内标签
+                    <span className="mt-1 inline-flex w-[5.25rem] shrink-0 items-center gap-1.5 whitespace-nowrap text-slate-400">
+                      <Tag className="h-3.5 w-3.5 shrink-0" /> 库内标签
                     </span>
                     <div className="flex flex-1 flex-wrap items-center gap-1.5">
                       <button
@@ -2144,7 +2133,7 @@ export function LibraryPage({
             <div className="space-y-3 text-sm">
               <label className="block">
                 <span className="text-xs text-slate-400">一键套用订阅预设（覆盖下载器 / 字幕组 / BD 设置）</span>
-                <select
+                <Select
                   value={batchEditPresetId}
                   onChange={(e) => setBatchEditPresetId(e.target.value)}
                   className="mt-1 w-full rounded-lg border border-indigo-500/40 bg-slate-950 px-3 py-2 text-white"
@@ -2155,13 +2144,13 @@ export function LibraryPage({
                       {p.name}
                     </option>
                   ))}
-                </select>
+                </Select>
               </label>
 
               <div className="grid grid-cols-2 gap-3">
                 <label className="block">
                   <span className="text-xs text-slate-400">追更开关</span>
-                  <select
+                  <Select
                     value={batchEditMonitored}
                     onChange={(e) => setBatchEditMonitored(e.target.value as '' | 'true' | 'false')}
                     className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 text-xs text-white"
@@ -2169,12 +2158,12 @@ export function LibraryPage({
                     <option value="">保持不变</option>
                     <option value="true">开启追更</option>
                     <option value="false">暂停追更</option>
-                  </select>
+                  </Select>
                 </label>
 
                 <label className="block">
                   <span className="text-xs text-slate-400">下载途径</span>
-                  <select
+                  <Select
                     value={batchEditDownloader}
                     onChange={(e) => setBatchEditDownloader(e.target.value as '' | 'p115' | 'qbittorrent')}
                     className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 text-xs text-white"
@@ -2182,13 +2171,13 @@ export function LibraryPage({
                     <option value="">保持不变</option>
                     <option value="p115">115 云端离线</option>
                     <option value="qbittorrent">qBittorrent (BT)</option>
-                  </select>
+                  </Select>
                 </label>
               </div>
 
               <label className="block">
                 <span className="text-xs text-slate-400">追更与 BD 洗版模式</span>
-                <select
+                <Select
                   value={batchEditMode}
                   onChange={(e) => {
                     const m = e.target.value as '' | 'web_only' | 'web_and_bd' | 'bd_only'
@@ -2209,12 +2198,12 @@ export function LibraryPage({
                   <option value="web_only">仅追更 WEB（关闭 BD 洗版）</option>
                   <option value="web_and_bd">追更 WEB + 完结后自动洗 BD 全集</option>
                   <option value="bd_only">老番收藏：跳过 WEB，仅等 BD 全集</option>
-                </select>
+                </Select>
               </label>
 
               <label className="block">
                 <span className="text-xs text-slate-400">绑定 BD 洗版规则</span>
-                <select
+                <Select
                   value={batchEditBdRuleId}
                   onChange={(e) => setBatchEditBdRuleId(e.target.value)}
                   className="mt-1 w-full rounded-lg border border-fuchsia-500/40 bg-slate-950 px-3 py-2 text-white"
@@ -2226,7 +2215,7 @@ export function LibraryPage({
                       {r.name}
                     </option>
                   ))}
-                </select>
+                </Select>
               </label>
             </div>
 

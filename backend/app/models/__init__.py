@@ -1,10 +1,12 @@
 from app.models.catalog import (
     AppSetting,
     AutoSubscribeRule,
+    BdUpgradeRule,
     BgmEpisode,
     BgmRelation,
     BgmSubject,
     BgmSyncState,
+    DiscoveredSubgroup,
     EpisodeStatus,
     IndexerConfig,
     SeenRelease,
@@ -12,18 +14,24 @@ from app.models.catalog import (
     SeriesEpisode,
     SubscriptionPreset,
 )
+from app.models.renamer import NamingPreset, RenamerOperation, RenamerOperationItem
 from app.models.task import DownloadTask, TaskStatus
 
 __all__ = [
     "AppSetting",
     "AutoSubscribeRule",
+    "BdUpgradeRule",
     "BgmEpisode",
     "BgmRelation",
     "BgmSubject",
     "BgmSyncState",
+    "DiscoveredSubgroup",
     "DownloadTask",
     "EpisodeStatus",
     "IndexerConfig",
+    "NamingPreset",
+    "RenamerOperation",
+    "RenamerOperationItem",
     "SeenRelease",
     "Series",
     "SeriesEpisode",

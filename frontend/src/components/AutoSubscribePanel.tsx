@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Edit3, Eye, Play, Plus, Sparkles, Star, Trash2, X } from 'lucide-react'
 import { api, type AutoSubscribeRule, type AutoSubscribeRulePayload } from '../api'
 import { useFeedback } from './FeedbackProvider'
+import { Select } from './Select'
 import { TagListInput } from './TagListInput'
 import { useSubgroupSuggestions } from '../hooks/useSubgroupSuggestions'
 
@@ -210,11 +211,13 @@ export function AutoSubscribePanel() {
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-800 bg-slate-900/50 p-4">
-        <div className="flex items-center gap-2.5 text-sm text-slate-300">
-          <Sparkles className="h-5 w-5 text-indigo-400" />
-          <span>
+        <div>
+          <h2 className="flex items-center gap-2 text-base font-bold text-white">
+            <Sparkles className="h-4 w-4 text-emerald-400" /> Bangumi 自动订阅规则
+          </h2>
+          <p className="mt-0.5 text-xs text-slate-400">
             每次同步 Bangumi 每日放送 / Archive 归档后自动检测命中条目，按所选「订阅预设」自动加入动画库追更
-          </span>
+          </p>
         </div>
         <div className="flex flex-wrap gap-2">
           <button
@@ -227,9 +230,9 @@ export function AutoSubscribePanel() {
           </button>
           <button
             onClick={openNew}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-xs font-medium text-white hover:bg-indigo-500"
+            className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-emerald-500"
           >
-            <Plus className="h-4 w-4" /> 新建自动订阅规则
+            <Plus className="h-3.5 w-3.5" /> 新建自动订阅规则
           </button>
         </div>
       </div>
@@ -258,13 +261,13 @@ export function AutoSubscribePanel() {
           </button>
         </div>
       ) : (
-        <div className="grid grid-cols-1 gap-4 lg:grid-cols-2 xl:grid-cols-3">
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
           {rules.map((r) => {
             const preset = r.preset_id ? presetMap.get(r.preset_id) : null
             return (
               <div
                 key={r.id}
-                className="flex flex-col justify-between rounded-2xl border border-slate-800 bg-slate-900/60 p-4"
+                className="flex h-full min-h-[250px] flex-col justify-between rounded-2xl border border-slate-800 bg-slate-900/60 p-5"
               >
                 <div className="space-y-3">
                   <div className="flex items-start justify-between gap-2">
@@ -500,7 +503,7 @@ export function AutoSubscribePanel() {
 
               <label className="block">
                 <span className="text-xs text-slate-400">命中后套用的「订阅预设」</span>
-                <select
+                <Select
                   value={form.preset_id ?? ''}
                   onChange={(e) =>
                     handleSelectPreset(e.target.value ? Number(e.target.value) : null)
@@ -513,7 +516,7 @@ export function AutoSubscribePanel() {
                       {p.name} [{p.downloader_type === 'qbittorrent' ? 'qB' : '115'} / {p.transfer_mode || '跟随工作流'}]
                     </option>
                   ))}
-                </select>
+                </Select>
               </label>
 
               <label className="block">
@@ -577,7 +580,7 @@ export function AutoSubscribePanel() {
 
               <label className="block">
                 <span className="text-xs text-slate-400">放送年份</span>
-                <select
+                <Select
                   value={form.year}
                   onChange={(e) => patch('year', e.target.value)}
                   className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
@@ -588,12 +591,12 @@ export function AutoSubscribePanel() {
                   <option value="2025">2025 年</option>
                   <option value="2024">2024 年</option>
                   <option value="2020s">2020 年代</option>
-                </select>
+                </Select>
               </label>
 
               <label className="block">
                 <span className="text-xs text-slate-400">放送季度</span>
-                <select
+                <Select
                   value={form.season}
                   onChange={(e) =>
                     patch('season', e.target.value as '' | 'winter' | 'spring' | 'summer' | 'fall')
@@ -605,7 +608,7 @@ export function AutoSubscribePanel() {
                   <option value="spring">4月春</option>
                   <option value="summer">7月夏</option>
                   <option value="fall">10月秋</option>
-                </select>
+                </Select>
               </label>
 
               <label className="block">
@@ -700,14 +703,14 @@ export function AutoSubscribePanel() {
               <div className="block sm:col-span-2">
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-xs text-slate-400">包含标签</span>
-                  <select
+                  <Select
                     value={form.tag_match_mode}
                     onChange={(e) => patch('tag_match_mode', e.target.value as 'any' | 'all')}
                     className="rounded-md border border-slate-700 bg-slate-950 px-2 py-0.5 text-[11px] text-slate-200"
                   >
                     <option value="any">命中任一标签即可</option>
                     <option value="all">需同时命中全部标签</option>
-                  </select>
+                  </Select>
                 </div>
                 <TagListInput
                   value={form.include_tags}

@@ -19,7 +19,7 @@ interface AppRoute {
 }
 
 const VALID_TABS = new Set<Tab>(['library', 'discover', 'rules', 'search', 'activity', 'settings'])
-const VALID_RULES_TABS = new Set<RulesTab>(['presets', 'bd-rules', 'auto-subscribe'])
+const VALID_RULES_TABS = new Set<RulesTab>(['presets', 'naming', 'bd-rules', 'auto-subscribe'])
 const ACTIVE_TASK_STATUSES = new Set([
   'pending',
   'submitted',

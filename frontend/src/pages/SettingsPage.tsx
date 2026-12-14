@@ -17,41 +17,68 @@ import {
   Sliders,
   Trash2,
 } from 'lucide-react'
-import { api, type AppSettingsData, type RenamerWorkflowPreset } from '../api'
+import { api, type AppSettingsData } from '../api'
 import { useFeedback } from '../components/FeedbackProvider'
+import { Select } from '../components/Select'
+import { TagListInput, type TagSuggestion } from '../components/TagListInput'
 
 type SettingsTab = 'p115' | 'qb' | 'renamer' | 'bangumi' | 'indexers'
 
-function normalizeOptions(raw: unknown): Array<{ id: string; name: string }> {
-  const arr = Array.isArray(raw)
-    ? raw
-    : raw && typeof raw === 'object'
-      ? ((raw as Record<string, unknown>).items ||
-          (raw as Record<string, unknown>).groups ||
-          (raw as Record<string, unknown>).presets ||
-          [])
-      : []
-  if (!Array.isArray(arr)) return []
-  return arr
-    .map((x) => {
-      if (!x || typeof x !== 'object') return null
-      const obj = x as Record<string, unknown>
-      const id = String(obj.id || obj.group_id || obj.preset_id || '')
-      const name = String(obj.name || obj.title || id)
-      return id ? { id, name } : null
-    })
-    .filter((x): x is { id: string; name: string } => x !== null)
+const SPECIAL_DIR_SUGGESTIONS: TagSuggestion[] = [
+  'SPs',
+  'Specials',
+  '特典',
+  '映像特典',
+  'CDs',
+  'Scans',
+  'Bonus',
+  'Extras',
+  'Menu',
+  'PV',
+  'CM',
+  'Preview',
+  'Trailer',
+  'EXTRA',
+  'BDMV',
+  'OST',
+  'Soundtrack',
+  'Music',
+  'Drama',
+  'Booklet',
+  'Artbook',
+  'Fonts',
+  'Font',
+].map((value) => ({ value }))
+
+const IGNORE_MARKER_SUGGESTIONS: TagSuggestion[] = [
+  { value: '.ignore', aliases: ['emby', 'jellyfin'] },
+  { value: '.nomedia', aliases: ['android', 'kodi', 'plex'] },
+  { value: '.plexignore', aliases: ['plex'] },
+  { value: '.embyignore', aliases: ['emby'] },
+]
+
+function csvToTags(raw: string): string[] {
+  return (raw || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
 }
 
-function formatWorkflowPresetLabel(p: RenamerWorkflowPreset): string {
-  const meta: string[] = [p.id]
-  if (p.transfer_mode) meta.push(p.transfer_mode)
-  if (typeof p.scraper_enabled === 'boolean') {
-    meta.push(p.scraper_enabled ? '刮削' : '不刮削')
-  }
-  if (p.is_default) meta.push('Renamer默认')
-  return `${p.name} (${meta.join(' · ')})`
+function tagsToCsv(tags: string[]): string {
+  return tags.map((s) => s.trim()).filter(Boolean).join(',')
 }
+
+const SOURCE_OPTIONS_4 = [
+  { value: 'tmdb_first', label: 'TMDB 优先（缺时用 Bangumi 补）' },
+  { value: 'bangumi_first', label: 'Bangumi 优先（缺时用 TMDB 补）' },
+  { value: 'tmdb', label: '仅 TMDB' },
+  { value: 'bangumi', label: '仅 Bangumi' },
+] as const
+
+const SOURCE_OPTIONS_5 = [
+  { value: 'merge', label: '合并 TMDB 与 Bangumi（推荐）' },
+  ...SOURCE_OPTIONS_4,
+] as const
 
 export function SettingsPage({ onOpenPresets }: { onOpenPresets?: () => void }) {
   const qc = useQueryClient()
@@ -75,14 +102,10 @@ export function SettingsPage({ onOpenPresets }: { onOpenPresets?: () => void }) 
     { cid: 0, name: '根目录' },
   ])
 
-  // Anime Renamer test & synced dropdown options
-  const [showApiKey, setShowApiKey] = useState(false)
+  // Built-in Renamer / TMDB test state
+  const [showTmdbKey, setShowTmdbKey] = useState(false)
   const [showBgmToken, setShowBgmToken] = useState(false)
-  const [renamerStatus, setRenamerStatus] = useState('')
-  const [renamerGroups, setRenamerGroups] = useState<Array<{ id: string; name: string }>>([])
-  const [renamerPresets, setRenamerPresets] = useState<Array<{ id: string; name: string }>>([])
-  const [workflowPresets, setWorkflowPresets] = useState<RenamerWorkflowPreset[]>([])
-  const [renamerDefaultWfLabel, setRenamerDefaultWfLabel] = useState('')
+  const [tmdbStatus, setTmdbStatus] = useState('')
 
   // Custom indexer form
   const [newIdxName, setNewIdxName] = useState('')
@@ -105,27 +128,18 @@ export function SettingsPage({ onOpenPresets }: { onOpenPresets?: () => void }) 
     queryFn: api.listIndexerConfigs,
   })
 
-  // Auto-load Anime Renamer workflow presets when Renamer is already configured
-  const renamerIntegrationQuery = useQuery({
-    queryKey: ['renamer-integration-config'],
-    queryFn: api.getRenamerIntegrationConfig,
-    retry: false,
-    staleTime: 60_000,
+  const namingPresetsQuery = useQuery({
+    queryKey: ['naming-presets'],
+    queryFn: api.listNamingPresets,
   })
+  const namingPresets = namingPresetsQuery.data?.presets || []
 
-  useEffect(() => {
-    const cfg = renamerIntegrationQuery.data
-    if (cfg?.workflow_presets && cfg.workflow_presets.length > 0 && workflowPresets.length === 0) {
-      setWorkflowPresets(cfg.workflow_presets)
-    }
-    if (cfg && (cfg.default_workflow_preset_name || cfg.default_workflow_preset_id)) {
-      setRenamerDefaultWfLabel(
-        cfg.default_workflow_preset_name
-          ? `${cfg.default_workflow_preset_name} (${cfg.default_workflow_preset_id})`
-          : String(cfg.default_workflow_preset_id || ''),
-      )
-    }
-  }, [renamerIntegrationQuery.data, workflowPresets.length])
+  const p115QuotaQuery = useQuery({
+    queryKey: ['p115-quota'],
+    queryFn: api.getP115Quota,
+    refetchInterval: 30000,
+  })
+  const p115Quota = p115QuotaQuery.data
 
   useEffect(() => {
     if (settingsQuery.data?.settings && !form) {
@@ -146,6 +160,7 @@ export function SettingsPage({ onOpenPresets }: { onOpenPresets?: () => void }) 
       setSaveMsg(msg)
       toast.success(msg)
       qc.invalidateQueries({ queryKey: ['app-settings'] })
+      qc.invalidateQueries({ queryKey: ['p115-quota'] })
     },
     onError: (e) => {
       setSaveMsg('')
@@ -259,36 +274,40 @@ export function SettingsPage({ onOpenPresets }: { onOpenPresets?: () => void }) 
     }
   }
 
-  async function handleTestRenamer() {
+  async function handleTestTmdb() {
     if (!form) return
-    setRenamerStatus('保存并检测 Anime Renamer 连接中...')
+    setTmdbStatus('正在保存并检测 TMDB 连接...')
     try {
       await api.updateSettings({
-        anime_renamer_base_url: form.anime_renamer_base_url,
-        anime_renamer_api_key: form.anime_renamer_api_key,
+        tmdb_api_key: form.tmdb_api_key,
+        tmdb_lang: form.tmdb_lang,
+        indexer_proxy: form.indexer_proxy,
       })
-      const res = await api.testRenamer()
-      const groups = normalizeOptions(res.groups)
-      const presets = normalizeOptions(res.naming_presets)
-      const wfPresets = Array.isArray(res.workflow_presets)
-        ? res.workflow_presets
-        : Array.isArray(res.integration_config?.workflow_presets)
-          ? res.integration_config.workflow_presets
-          : []
-      setRenamerGroups(groups)
-      setRenamerPresets(presets)
-      setWorkflowPresets(wfPresets)
-      const extDefId = res.integration_config?.default_workflow_preset_id || ''
-      const extDefName = res.integration_config?.default_workflow_preset_name || ''
-      setRenamerDefaultWfLabel(
-        extDefName ? `${extDefName} (${extDefId})` : extDefId,
-      )
-      setRenamerStatus(
-        `连通正常！已同步 ${groups.length} 个目录组、${wfPresets.length} 个工作流预设、${presets.length} 个命名预设`,
-      )
+      const res = await api.testTmdb(form.tmdb_api_key)
+      setTmdbStatus(res.message || 'TMDB 连接正常！')
     } catch (e) {
-      setRenamerStatus(`连接失败: ${e instanceof Error ? e.message : String(e)}`)
+      setTmdbStatus(`TMDB 连接失败: ${e instanceof Error ? e.message : String(e)}`)
     }
+  }
+
+  function applyNetworkDriveDefaults(enabled: boolean) {
+    if (!form) return
+    if (!enabled) {
+      patch('renamer_network_drive_mode', false)
+      return
+    }
+    setForm((prev) =>
+      prev
+        ? {
+            ...prev,
+            renamer_network_drive_mode: true,
+            renamer_item_delay_ms: prev.renamer_item_delay_ms || 400,
+            renamer_scan_dir_delay_ms: prev.renamer_scan_dir_delay_ms || 120,
+            renamer_scraper_write_delay_ms: prev.renamer_scraper_write_delay_ms || 200,
+            renamer_scraper_write_concurrency: 1,
+          }
+        : prev,
+    )
   }
 
   if (!form) {
@@ -298,8 +317,8 @@ export function SettingsPage({ onOpenPresets }: { onOpenPresets?: () => void }) 
   const tabs: Array<{ id: SettingsTab; label: string; icon: typeof HardDrive }> = [
     { id: 'p115', label: '115 网盘', icon: HardDrive },
     { id: 'qb', label: 'BT 下载器 (qBittorrent)', icon: Download },
-    { id: 'renamer', label: 'Anime Renamer 联动', icon: ShieldCheck },
-    { id: 'bangumi', label: 'Bangumi 元数据', icon: Database },
+    { id: 'renamer', label: '内置整理与刮削', icon: ShieldCheck },
+    { id: 'bangumi', label: '元数据', icon: Database },
     { id: 'indexers', label: '资源渠道与自动追番', icon: Rss },
   ]
 
@@ -388,7 +407,7 @@ export function SettingsPage({ onOpenPresets }: { onOpenPresets?: () => void }) 
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
-              <select
+              <Select
                 value={appType}
                 onChange={(e) => setAppType(e.target.value)}
                 className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
@@ -399,7 +418,7 @@ export function SettingsPage({ onOpenPresets }: { onOpenPresets?: () => void }) 
                 <option value="tv">tv (安卓 TV)</option>
                 <option value="os_linux">os_linux (Linux 端)</option>
                 <option value="qandroid">qandroid (115管理安卓)</option>
-              </select>
+              </Select>
               <button
                 onClick={handleStartQr}
                 className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-500"
@@ -499,7 +518,7 @@ export function SettingsPage({ onOpenPresets }: { onOpenPresets?: () => void }) 
 
             <div className="grid grid-cols-1 gap-3 text-sm sm:grid-cols-2">
               <label className="block">
-                <span className="text-xs text-slate-400">115 暂存父目录 CID</span>
+                <span className="text-xs text-slate-400">115 离线下载目录 CID（直接下载到此目录，不建 task-xxx 子目录）</span>
                 <input
                   type="number"
                   value={form.p115_staging_cid}
@@ -525,56 +544,81 @@ export function SettingsPage({ onOpenPresets }: { onOpenPresets?: () => void }) 
               </label>
               <label className="block">
                 <span className="text-xs text-slate-400">默认整理模式</span>
-                <select
+                <Select
                   value={form.p115_default_transfer_mode}
                   onChange={(e) =>
-                    patch('p115_default_transfer_mode', e.target.value as '' | 'move' | 'hardlink')
+                    patch('p115_default_transfer_mode', e.target.value as 'move' | 'hardlink')
                   }
                   className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-white"
                 >
-                  <option value="">（留空，跟随工作流预设）</option>
                   <option value="move">move（云端直接移动，推荐 115）</option>
                   <option value="hardlink">hardlink（本地同卷硬链接保种）</option>
-                </select>
-              </label>
-              <label className="block sm:col-span-2">
-                <span className="text-xs text-slate-400">
-                  115 专用工作流预设（可选，留空沿用 Anime Renamer 全局默认）
-                </span>
-                {workflowPresets.length > 0 ? (
-                  <select
-                    value={form.p115_workflow_preset_id}
-                    onChange={(e) => patch('p115_workflow_preset_id', e.target.value)}
-                    className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-white"
-                  >
-                    <option value="">（留空，沿用全局默认工作流预设）</option>
-                    {form.p115_workflow_preset_id &&
-                      !workflowPresets.some((p) => p.id === form.p115_workflow_preset_id) && (
-                        <option value={form.p115_workflow_preset_id}>
-                          {form.p115_workflow_preset_id}（当前值）
-                        </option>
-                      )}
-                    {workflowPresets.map((p) => (
-                      <option key={p.id} value={p.id}>
-                        {formatWorkflowPresetLabel(p)}
-                      </option>
-                    ))}
-                  </select>
-                ) : (
-                  <input
-                    value={form.p115_workflow_preset_id}
-                    onChange={(e) => patch('p115_workflow_preset_id', e.target.value)}
-                    placeholder="留空沿用全局设置，或填工作流预设 ID（如 wf-115-move）"
-                    className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-white"
-                  />
-                )}
+                </Select>
               </label>
             </div>
           </div>
 
           <div className="space-y-4 rounded-2xl border border-slate-800 bg-slate-900/60 p-5 lg:col-span-2">
-            <h2 className="text-base font-semibold text-white">完成检测、挂载探活与清理参数</h2>
-            <div className="grid grid-cols-1 gap-4 text-sm sm:grid-cols-2 lg:grid-cols-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-base font-semibold text-white">完成检测、月下载限额与防风控参数</h2>
+                <p className="text-xs text-slate-400">
+                  115 全流程（离线提交 / 列表轮询 / 目录列举 / 清理 + 挂载盘扫描 / 重命名 / 移动 / 刮削 / 删旧）均内置串行节流与随机抖动；超月限额将自动拦截新提交。
+                </p>
+              </div>
+              {p115Quota && (
+                <div
+                  className={`rounded-xl border px-3.5 py-2 text-xs ${
+                    p115Quota.exceeded
+                      ? 'border-rose-500/40 bg-rose-500/15 text-rose-200'
+                      : p115Quota.limit > 0 && p115Quota.used / p115Quota.limit >= 0.8
+                        ? 'border-amber-500/40 bg-amber-500/15 text-amber-200'
+                        : 'border-emerald-500/30 bg-emerald-500/10 text-emerald-200'
+                  }`}
+                >
+                  <span>
+                    本月（{p115Quota.month}）已提交{' '}
+                    <strong className="text-white">{p115Quota.used}</strong>
+                    {p115Quota.limit > 0 ? (
+                      <>
+                        {' / '}
+                        <strong className="text-white">{p115Quota.limit}</strong>
+                        {' · 剩余 '}
+                        <strong>{p115Quota.remaining}</strong>
+                      </>
+                    ) : (
+                      ' · 不限制'
+                    )}
+                  </span>
+                </div>
+              )}
+            </div>
+            <div className="grid grid-cols-1 gap-4 text-sm sm:grid-cols-2 lg:grid-cols-3">
+              <label className="block">
+                <span className="text-xs text-slate-400">每月离线下载限额（条/月，0 为不限制，默认 1500）</span>
+                <input
+                  type="number"
+                  min={0}
+                  value={form.p115_monthly_quota}
+                  onChange={(e) =>
+                    patch('p115_monthly_quota', Math.max(0, Number(e.target.value) || 0))
+                  }
+                  className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-white"
+                />
+              </label>
+              <label className="block">
+                <span className="text-xs text-slate-400">115 云端 API 最小请求间隔（ms，默认 800）</span>
+                <input
+                  type="number"
+                  min={0}
+                  max={10000}
+                  value={form.p115_api_min_interval_ms}
+                  onChange={(e) =>
+                    patch('p115_api_min_interval_ms', Math.max(0, Number(e.target.value) || 0))
+                  }
+                  className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-white"
+                />
+              </label>
               <label className="block">
                 <span className="text-xs text-slate-400">115 轮询间隔（秒，≥5）</span>
                 <input
@@ -628,7 +672,7 @@ export function SettingsPage({ onOpenPresets }: { onOpenPresets?: () => void }) 
                   onChange={(e) => patch('p115_check_mount_readiness', e.target.checked)}
                   className="h-4 w-4 rounded border-slate-600 bg-slate-950 text-indigo-600"
                 />
-                触发 Anime Renamer 前校验本地挂载盘可见与稳定
+                触发内置整理引擎前校验本地挂载盘可见与稳定
               </label>
               <label className="inline-flex items-center gap-2">
                 <input
@@ -660,7 +704,7 @@ export function SettingsPage({ onOpenPresets }: { onOpenPresets?: () => void }) 
             <div>
               <h2 className="text-base font-semibold text-white">qBittorrent Web API (BT 下载通道)</h2>
               <p className="text-xs text-slate-400">
-                每个任务通过独立子目录 + Tag 隔离推送到 qBittorrent，下载完成后以硬链接保种模式触发 Anime Renamer 入库
+                种子直接下载到指定保存目录（不再新建 task-xxx 子目录），完成后自动读取 qBittorrent 精确路径并以硬链接保种模式整理入库
               </p>
             </div>
             <button
@@ -680,7 +724,7 @@ export function SettingsPage({ onOpenPresets }: { onOpenPresets?: () => void }) 
           <div className="grid grid-cols-1 gap-4 text-sm md:grid-cols-2">
             <label className="block">
               <span className="text-xs text-slate-400">全局默认下载器（未选预设时使用）</span>
-              <select
+              <Select
                 value={form.default_downloader_type}
                 onChange={(e) =>
                   patch('default_downloader_type', e.target.value as 'p115' | 'qbittorrent')
@@ -689,7 +733,7 @@ export function SettingsPage({ onOpenPresets }: { onOpenPresets?: () => void }) 
               >
                 <option value="p115">115 网盘云端离线</option>
                 <option value="qbittorrent">qBittorrent (BT 下载)</option>
-              </select>
+              </Select>
             </label>
             <label className="block">
               <span className="text-xs text-slate-400">qBittorrent Web UI 地址</span>
@@ -736,7 +780,7 @@ export function SettingsPage({ onOpenPresets }: { onOpenPresets?: () => void }) 
               />
             </label>
             <label className="block">
-              <span className="text-xs text-slate-400">qB 内部下载根目录（每个任务会自动追加 /task-xxx）</span>
+              <span className="text-xs text-slate-400">qB 下载保存目录（种子直接保存在此目录，不建 task-xxx）</span>
               <input
                 value={form.qb_save_path}
                 onChange={(e) => patch('qb_save_path', e.target.value)}
@@ -745,7 +789,7 @@ export function SettingsPage({ onOpenPresets }: { onOpenPresets?: () => void }) 
               />
             </label>
             <label className="block">
-              <span className="text-xs text-slate-400">对应相对 MEDIA_ROOT 的路径（传给 Anime Renamer）</span>
+              <span className="text-xs text-slate-400">对应相对 MEDIA_ROOT 的路径（供内置整理引擎访问）</span>
               <input
                 value={form.qb_relative_path}
                 onChange={(e) => patch('qb_relative_path', e.target.value)}
@@ -764,351 +808,578 @@ export function SettingsPage({ onOpenPresets }: { onOpenPresets?: () => void }) 
             </label>
             <label className="block">
               <span className="text-xs text-slate-400">BT 默认整理模式</span>
-              <select
+              <Select
                 value={form.qb_default_transfer_mode}
                 onChange={(e) =>
-                  patch('qb_default_transfer_mode', e.target.value as '' | 'hardlink' | 'move')
+                  patch('qb_default_transfer_mode', e.target.value as 'hardlink' | 'move')
                 }
                 className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
               >
-                <option value="">（留空，跟随工作流预设）</option>
                 <option value="hardlink">hardlink（硬链接保种，推荐）</option>
                 <option value="move">move（移动，不保种）</option>
-              </select>
-            </label>
-            <label className="block">
-              <span className="text-xs text-slate-400">
-                qBittorrent 专用工作流预设（可选，留空沿用全局默认）
-              </span>
-              {workflowPresets.length > 0 ? (
-                <select
-                  value={form.qb_workflow_preset_id}
-                  onChange={(e) => patch('qb_workflow_preset_id', e.target.value)}
-                  className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
-                >
-                  <option value="">（留空，沿用全局默认工作流预设）</option>
-                  {form.qb_workflow_preset_id &&
-                    !workflowPresets.some((p) => p.id === form.qb_workflow_preset_id) && (
-                      <option value={form.qb_workflow_preset_id}>
-                        {form.qb_workflow_preset_id}（当前值）
-                      </option>
-                    )}
-                  {workflowPresets.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {formatWorkflowPresetLabel(p)}
-                    </option>
-                  ))}
-                </select>
-              ) : (
-                <input
-                  value={form.qb_workflow_preset_id}
-                  onChange={(e) => patch('qb_workflow_preset_id', e.target.value)}
-                  placeholder="留空沿用全局设置，或填工作流预设 ID"
-                  className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
-                />
-              )}
+              </Select>
             </label>
           </div>
         </div>
       )}
 
-      {/* TAB 3: Anime Renamer Integration */}
+      {/* TAB 3: Built-in Renamer & Scraper Engine */}
       {activeTab === 'renamer' && (
-        <div className="space-y-5 rounded-2xl border border-slate-800 bg-slate-900/60 p-6">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <h2 className="text-base font-semibold text-white">Anime Renamer 外部联动配置</h2>
-              <p className="text-xs text-slate-400">
-                对接 EBShana/ani-renamer 的 `/api/integration/ingest` + Webhook 完整 `targets` 回调
-              </p>
-            </div>
-            <button
-              onClick={handleTestRenamer}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-4 py-2 text-xs font-medium text-white hover:bg-sky-500"
-            >
-              <ShieldCheck className="h-4 w-4" /> 测试连接并同步目录组 / 工作流预设
-            </button>
-          </div>
-
-          {renamerStatus && (
-            <div className="rounded-xl border border-sky-500/30 bg-sky-500/10 px-4 py-2 text-xs text-sky-300">
-              {renamerStatus}
-            </div>
-          )}
-
-          <div className="grid grid-cols-1 gap-4 text-sm md:grid-cols-2">
-            <label className="block">
-              <span className="text-xs text-slate-400">Anime Renamer API 地址</span>
-              <input
-                value={form.anime_renamer_base_url}
-                onChange={(e) => patch('anime_renamer_base_url', e.target.value)}
-                placeholder="http://anime-renamer:8080/api"
-                className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
-              />
-            </label>
-            <label className="block">
-              <span className="text-xs text-slate-400">Anime Renamer API Key (`X-API-Key`)</span>
-              <div className="mt-1 flex gap-1.5">
-                <input
-                  type={showApiKey ? 'text' : 'password'}
-                  value={form.anime_renamer_api_key}
-                  onChange={(e) => patch('anime_renamer_api_key', e.target.value)}
-                  placeholder="在 Anime Renamer 设置页生成"
-                  className="flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
-                />
-                <button
-                  type="button"
-                  onClick={() => setShowApiKey((v) => !v)}
-                  className="rounded-lg border border-slate-700 px-2.5 text-slate-400 hover:text-white"
-                >
-                  {showApiKey ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-                </button>
+        <div className="space-y-6">
+          {/* Card 1: Core Paths & Rename Execution */}
+          <div className="space-y-4 rounded-2xl border border-slate-800 bg-slate-900/60 p-6">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-base font-semibold text-white">内置重命名与整理策略</h2>
+                <p className="text-xs text-slate-400">
+                  已整合 Anime Renamer 后半段引擎：直接基于已知 Bangumi ID / TMDB ID 整理入库，无需配置外部服务或 Webhook。命名模板请在「规则中心 → 重命名模板预设」编辑。
+                </p>
               </div>
-            </label>
-            <label className="block">
-              <span className="text-xs text-slate-400">Ani-Radar Webhook 回调基地址（供 Renamer 访问）</span>
-              <input
-                value={form.webhook_base_url}
-                onChange={(e) => patch('webhook_base_url', e.target.value)}
-                placeholder="http://ani-radar:8000"
-                className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
-              />
-            </label>
-            <label className="block">
-              <span className="text-xs text-slate-400">共享媒体根目录 (`MEDIA_ROOT`)</span>
-              <input
-                value={form.media_root}
-                onChange={(e) => patch('media_root', e.target.value)}
-                placeholder="/media"
-                className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
-              />
-            </label>
-
-            <label className="block">
-              <span className="text-xs text-slate-400">默认目录组 ID（可选，优先于自动匹配）</span>
-              {renamerGroups.length > 0 ? (
-                <select
-                  value={form.anime_renamer_default_group_id}
-                  onChange={(e) => patch('anime_renamer_default_group_id', e.target.value)}
-                  className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
+              {onOpenPresets && (
+                <button
+                  onClick={onOpenPresets}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/10 px-3 py-1.5 text-xs font-medium text-cyan-300 hover:bg-cyan-500/20"
                 >
-                  <option value="">（留空，按 target_dir 自动匹配）</option>
-                  {renamerGroups.map((g) => (
-                    <option key={g.id} value={g.id}>
-                      {g.name} ({g.id})
-                    </option>
-                  ))}
-                </select>
-              ) : (
+                  <Sliders className="h-3.5 w-3.5" /> 管理重命名模板预设
+                </button>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 gap-4 text-sm md:grid-cols-2">
+              <label className="block">
+                <span className="text-xs text-slate-400">媒体根目录 (`MEDIA_ROOT`)</span>
                 <input
-                  value={form.anime_renamer_default_group_id}
-                  onChange={(e) => patch('anime_renamer_default_group_id', e.target.value)}
-                  placeholder="留空或点击上方测试连接自动拉取"
+                  value={form.media_root}
+                  onChange={(e) => patch('media_root', e.target.value)}
+                  placeholder="/media"
                   className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
                 />
-              )}
-            </label>
+              </label>
 
-            <label className="block md:col-span-2">
-              <span className="text-xs text-slate-400">
-                默认工作流预设 (`workflow_preset_id`)
-                {renamerDefaultWfLabel
-                  ? ` · Renamer 外部默认: ${renamerDefaultWfLabel}`
-                  : ' · 留空跟随 Anime Renamer 外部任务默认工作流预设'}
-              </span>
-              {workflowPresets.length > 0 ? (
-                <select
-                  value={form.anime_renamer_default_workflow_preset_id}
+              <label className="block">
+                <span className="text-xs text-slate-400">默认重命名模板预设</span>
+                <Select
+                  value={form.renamer_default_naming_preset_id}
+                  onChange={(e) => patch('renamer_default_naming_preset_id', e.target.value)}
+                  className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
+                >
+                  {namingPresets.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name} ({p.id}){p.is_default ? ' · 默认' : ''}
+                    </option>
+                  ))}
+                  {namingPresets.length === 0 && (
+                    <option value="preset-simple">简洁命名 (preset-simple)</option>
+                  )}
+                </Select>
+              </label>
+
+              <label className="block">
+                <span className="text-xs text-slate-400">默认目标文件冲突策略</span>
+                <Select
+                  value={form.renamer_default_conflict_policy}
                   onChange={(e) =>
-                    patch('anime_renamer_default_workflow_preset_id', e.target.value)
+                    patch(
+                      'renamer_default_conflict_policy',
+                      e.target.value as 'skip' | 'overwrite' | 'suffix',
+                    )
                   }
                   className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
                 >
-                  <option value="">
-                    （留空，跟随 Anime Renamer「设置 → 外部联动 → 外部任务默认工作流预设」）
-                  </option>
-                  {form.anime_renamer_default_workflow_preset_id &&
-                    !workflowPresets.some(
-                      (p) => p.id === form.anime_renamer_default_workflow_preset_id,
-                    ) && (
-                      <option value={form.anime_renamer_default_workflow_preset_id}>
-                        {form.anime_renamer_default_workflow_preset_id}（当前值）
-                      </option>
-                    )}
-                  {workflowPresets.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {formatWorkflowPresetLabel(p)}
-                    </option>
-                  ))}
-                </select>
-              ) : (
-                <input
-                  value={form.anime_renamer_default_workflow_preset_id}
+                  <option value="skip">skip（跳过已有文件，保护现存内容）</option>
+                  <option value="overwrite">overwrite（覆盖已有文件）</option>
+                  <option value="suffix">suffix（追加 (1) 后缀保留两份）</option>
+                </Select>
+              </label>
+
+              <label className="block">
+                <span className="text-xs text-slate-400">特典目录等其余素材处理</span>
+                <Select
+                  value={form.renamer_asset_policy}
                   onChange={(e) =>
-                    patch('anime_renamer_default_workflow_preset_id', e.target.value)
+                    patch('renamer_asset_policy', e.target.value as 'move' | 'keep')
                   }
-                  placeholder="留空跟随 Renamer 外部默认，或点击上方按钮拉取工作流预设"
-                  className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
-                />
-              )}
-            </label>
-
-            <label className="block">
-              <span className="text-xs text-slate-400">115 云盘专用工作流预设（可选覆盖）</span>
-              {workflowPresets.length > 0 ? (
-                <select
-                  value={form.p115_workflow_preset_id}
-                  onChange={(e) => patch('p115_workflow_preset_id', e.target.value)}
                   className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
                 >
-                  <option value="">（留空，沿用上方默认工作流预设）</option>
-                  {form.p115_workflow_preset_id &&
-                    !workflowPresets.some((p) => p.id === form.p115_workflow_preset_id) && (
-                      <option value={form.p115_workflow_preset_id}>
-                        {form.p115_workflow_preset_id}（当前值）
-                      </option>
-                    )}
-                  {workflowPresets.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {formatWorkflowPresetLabel(p)}
-                    </option>
-                  ))}
-                </select>
-              ) : (
-                <input
-                  value={form.p115_workflow_preset_id}
-                  onChange={(e) => patch('p115_workflow_preset_id', e.target.value)}
-                  placeholder="留空沿用默认工作流预设"
-                  className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
+                  <option value="move">随作品一并移动到目标作品目录</option>
+                  <option value="keep">保留在原下载位置不动</option>
+                </Select>
+              </label>
+
+              <div className="block md:col-span-2">
+                <span className="text-xs text-slate-400">特典类目录名（不区分大小写，点击 + 点选或输入自定义目录名）</span>
+                <TagListInput
+                  value={csvToTags(form.renamer_special_dir_names)}
+                  onChange={(tags) => patch('renamer_special_dir_names', tagsToCsv(tags))}
+                  tone="amber"
+                  suggestions={SPECIAL_DIR_SUGGESTIONS}
+                  placeholder="点选或输入特典目录名（如 CDs / SPs / Scans）"
+                  emptyText="点击 + 添加特典类目录名"
                 />
-              )}
-            </label>
+              </div>
 
-            <label className="block">
-              <span className="text-xs text-slate-400">qBittorrent 专用工作流预设（可选覆盖）</span>
-              {workflowPresets.length > 0 ? (
-                <select
-                  value={form.qb_workflow_preset_id}
-                  onChange={(e) => patch('qb_workflow_preset_id', e.target.value)}
-                  className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
-                >
-                  <option value="">（留空，沿用上方默认工作流预设）</option>
-                  {form.qb_workflow_preset_id &&
-                    !workflowPresets.some((p) => p.id === form.qb_workflow_preset_id) && (
-                      <option value={form.qb_workflow_preset_id}>
-                        {form.qb_workflow_preset_id}（当前值）
-                      </option>
-                    )}
-                  {workflowPresets.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {formatWorkflowPresetLabel(p)}
-                    </option>
-                  ))}
-                </select>
-              ) : (
-                <input
-                  value={form.qb_workflow_preset_id}
-                  onChange={(e) => patch('qb_workflow_preset_id', e.target.value)}
-                  placeholder="留空沿用默认工作流预设"
-                  className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
+              <div className="block md:col-span-2">
+                <span className="text-xs text-slate-400">
+                  忽略标记文件名（勾选下方「特典目录写忽略标记」时，会把这里的每个文件名都生成为空文件，用于阻止 Emby/Jellyfin 误刮削特典目录，扫描时也会据此跳过）
+                </span>
+                <TagListInput
+                  value={csvToTags(form.renamer_ignore_marker_files)}
+                  onChange={(tags) => patch('renamer_ignore_marker_files', tagsToCsv(tags))}
+                  tone="sky"
+                  suggestions={IGNORE_MARKER_SUGGESTIONS}
+                  placeholder="点选或输入忽略标记文件名（如 .ignore / .nomedia）"
+                  emptyText="点击 + 添加忽略标记文件名"
                 />
-              )}
-            </label>
+              </div>
 
-            <label className="block">
-              <span className="text-xs text-slate-400">默认命名预设 ID（留空跟随工作流预设）</span>
-              {renamerPresets.length > 0 ? (
-                <select
-                  value={form.anime_renamer_default_naming_preset_id}
-                  onChange={(e) => patch('anime_renamer_default_naming_preset_id', e.target.value)}
-                  className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
-                >
-                  <option value="">（沿用 Anime Renamer 默认命名预设）</option>
-                  {renamerPresets.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.name} ({p.id})
-                    </option>
-                  ))}
-                </select>
-              ) : (
-                <input
-                  value={form.anime_renamer_default_naming_preset_id}
-                  onChange={(e) => patch('anime_renamer_default_naming_preset_id', e.target.value)}
-                  placeholder="留空或点击上方测试连接自动拉取"
-                  className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
-                />
-              )}
-            </label>
-
-            <label className="block">
-              <span className="text-xs text-slate-400">目标文件冲突策略</span>
-              <select
-                value={form.anime_renamer_default_conflict_policy}
-                onChange={(e) =>
-                  patch(
-                    'anime_renamer_default_conflict_policy',
-                    e.target.value as '' | 'skip' | 'overwrite' | 'suffix',
-                  )
-                }
-                className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
-              >
-                <option value="">沿用 Anime Renamer 设置</option>
-                <option value="skip">skip（跳过冲突，人工处理）</option>
-                <option value="overwrite">overwrite（覆盖旧文件）</option>
-                <option value="suffix">suffix（追加后缀保留两份）</option>
-              </select>
-            </label>
-
-            <label className="block">
-              <span className="text-xs text-slate-400">漏回调兜底对账间隔（秒）</span>
-              <input
-                type="number"
-                min={10}
-                value={form.anime_renamer_reconcile_interval_seconds}
-                onChange={(e) =>
-                  patch('anime_renamer_reconcile_interval_seconds', Number(e.target.value) || 30)
-                }
-                className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
-              />
-            </label>
-            <label className="block">
-              <span className="text-xs text-slate-400">本地刮削覆盖（NFO + 海报/剧照）</span>
-              <select
-                value={
-                  form.anime_renamer_default_scrape === null ||
-                  form.anime_renamer_default_scrape === undefined
-                    ? ''
-                    : form.anime_renamer_default_scrape
-                      ? 'true'
-                      : 'false'
-                }
-                onChange={(e) =>
-                  patch(
-                    'anime_renamer_default_scrape',
-                    e.target.value === '' ? null : e.target.value === 'true',
-                  )
-                }
-                className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
-              >
-                <option value="">跟随工作流预设 / Anime Renamer 设置（推荐）</option>
-                <option value="true">强制开启刮削（覆盖工作流预设）</option>
-                <option value="false">强制关闭刮削（覆盖工作流预设）</option>
-              </select>
-            </label>
+              <div className="flex flex-wrap items-center gap-4 pt-1 text-xs text-slate-300 md:col-span-2">
+                <label className="inline-flex items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={form.renamer_scan_all_files}
+                    onChange={(e) => patch('renamer_scan_all_files', e.target.checked)}
+                  />
+                  扫描字幕/附件等全部文件
+                </label>
+                <label className="inline-flex items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={form.renamer_ignore_special_dirs}
+                    onChange={(e) => patch('renamer_ignore_special_dirs', e.target.checked)}
+                  />
+                  识别特典目录（CDs/SPs）
+                </label>
+                <label className="inline-flex items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={form.renamer_write_ignore_markers}
+                    onChange={(e) => patch('renamer_write_ignore_markers', e.target.checked)}
+                  />
+                  特典目录写 .ignore/.nomedia
+                </label>
+                <label className="inline-flex items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={form.renamer_keep_empty_dirs}
+                    onChange={(e) => patch('renamer_keep_empty_dirs', e.target.checked)}
+                  />
+                  移动后保留空目录
+                </label>
+              </div>
+            </div>
           </div>
 
-          <p className="rounded-xl border border-slate-800 bg-slate-950/60 px-3.5 py-2.5 text-xs text-slate-400">
-            参数生效优先级：单任务显式覆盖（整理模式 / 刮削 / 冲突策略 / 命名预设） &gt;{' '}
-            <code className="text-indigo-300">workflow_preset_id</code>（下载器专用 &gt; 全局默认） &gt; Anime
-            Renamer 外部任务默认工作流预设 &gt; 全局设置。留空 / 选「跟随工作流预设」时，Ani-Radar
-            不会在请求体中强行传死对应字段。
-          </p>
+          {/* Card 2: Local NFO/Artwork Scraper */}
+          <div className="space-y-4 rounded-2xl border border-slate-800 bg-slate-900/60 p-6">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-base font-semibold text-white">入库自动本地刮削（NFO / 海报 / 剧照）</h2>
+                <p className="text-xs text-slate-400">
+                  入库完成后按作品已知的 Bangumi ID / TMDB ID 在目标作品目录下自动生成 Kodi/Emby/Jellyfin 兼容的 NFO 与海报剧照；TMDB API Key、语言优先级与 Bangumi Token 请在「元数据」标签页设置。
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setActiveTab('bangumi')}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800"
+              >
+                <Database className="h-3.5 w-3.5 text-sky-400" /> 配置 TMDB / Bangumi 元数据
+              </button>
+            </div>
+
+            <div className="flex flex-wrap gap-5 rounded-xl border border-slate-800 bg-slate-950/60 p-3.5 text-xs text-slate-200">
+              <label className="inline-flex items-center gap-2 font-medium text-emerald-300">
+                <input
+                  type="checkbox"
+                  checked={form.renamer_scraper_enabled}
+                  onChange={(e) => patch('renamer_scraper_enabled', e.target.checked)}
+                />
+                入库后自动本地刮削（生成 NFO 与图片）
+              </label>
+              <label className="inline-flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  checked={form.renamer_scraper_write_nfo}
+                  onChange={(e) => patch('renamer_scraper_write_nfo', e.target.checked)}
+                />
+                写入 NFO（tvshow/movie/单集）
+              </label>
+              <label className="inline-flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  checked={form.renamer_scraper_download_poster}
+                  onChange={(e) => patch('renamer_scraper_download_poster', e.target.checked)}
+                />
+                主海报 (poster.jpg)
+              </label>
+              <label className="inline-flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  checked={form.renamer_scraper_download_season_poster}
+                  onChange={(e) =>
+                    patch('renamer_scraper_download_season_poster', e.target.checked)
+                  }
+                />
+                季海报 (seasonXX-poster.jpg)
+              </label>
+              <label className="inline-flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  checked={form.renamer_scraper_download_fanart}
+                  onChange={(e) => patch('renamer_scraper_download_fanart', e.target.checked)}
+                />
+                背景图 (fanart.jpg)
+              </label>
+              <label className="inline-flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  checked={form.renamer_scraper_download_episode_thumb}
+                  onChange={(e) =>
+                    patch('renamer_scraper_download_episode_thumb', e.target.checked)
+                  }
+                />
+                单集剧照 (-thumb.jpg)
+              </label>
+              <label className="inline-flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  checked={form.renamer_scraper_overwrite_existing}
+                  onChange={(e) => patch('renamer_scraper_overwrite_existing', e.target.checked)}
+                />
+                覆盖已有 NFO / 图片
+              </label>
+            </div>
+
+            <div className="grid grid-cols-1 gap-3.5 text-sm sm:grid-cols-2 lg:grid-cols-4">
+              <label className="block">
+                <span className="text-xs text-slate-400">作品标题来源</span>
+                <Select
+                  value={form.renamer_scraper_source_title}
+                  onChange={(e) =>
+                    patch(
+                      'renamer_scraper_source_title',
+                      e.target.value as AppSettingsData['renamer_scraper_source_title'],
+                    )
+                  }
+                  className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white"
+                >
+                  {SOURCE_OPTIONS_4.map((o) => (
+                    <option key={o.value} value={o.value}>
+                      {o.label}
+                    </option>
+                  ))}
+                </Select>
+              </label>
+
+              <label className="block">
+                <span className="text-xs text-slate-400">作品简介来源</span>
+                <Select
+                  value={form.renamer_scraper_source_overview}
+                  onChange={(e) =>
+                    patch(
+                      'renamer_scraper_source_overview',
+                      e.target.value as AppSettingsData['renamer_scraper_source_overview'],
+                    )
+                  }
+                  className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white"
+                >
+                  {SOURCE_OPTIONS_4.map((o) => (
+                    <option key={o.value} value={o.value}>
+                      {o.label}
+                    </option>
+                  ))}
+                </Select>
+              </label>
+
+              <label className="block">
+                <span className="text-xs text-slate-400">单集标题与简介来源</span>
+                <Select
+                  value={form.renamer_scraper_source_episodes}
+                  onChange={(e) =>
+                    patch(
+                      'renamer_scraper_source_episodes',
+                      e.target.value as AppSettingsData['renamer_scraper_source_episodes'],
+                    )
+                  }
+                  className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white"
+                >
+                  {SOURCE_OPTIONS_4.map((o) => (
+                    <option key={o.value} value={o.value}>
+                      {o.label}
+                    </option>
+                  ))}
+                </Select>
+              </label>
+
+              <label className="block">
+                <span className="text-xs text-slate-400">评分与投票来源</span>
+                <Select
+                  value={form.renamer_scraper_source_rating}
+                  onChange={(e) =>
+                    patch(
+                      'renamer_scraper_source_rating',
+                      e.target.value as AppSettingsData['renamer_scraper_source_rating'],
+                    )
+                  }
+                  className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white"
+                >
+                  {SOURCE_OPTIONS_4.map((o) => (
+                    <option key={o.value} value={o.value}>
+                      {o.label}
+                    </option>
+                  ))}
+                </Select>
+              </label>
+
+              <label className="block">
+                <span className="text-xs text-slate-400">类型与标签来源</span>
+                <Select
+                  value={form.renamer_scraper_source_tags}
+                  onChange={(e) =>
+                    patch(
+                      'renamer_scraper_source_tags',
+                      e.target.value as AppSettingsData['renamer_scraper_source_tags'],
+                    )
+                  }
+                  className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white"
+                >
+                  {SOURCE_OPTIONS_5.map((o) => (
+                    <option key={o.value} value={o.value}>
+                      {o.label}
+                    </option>
+                  ))}
+                </Select>
+              </label>
+
+              <label className="block">
+                <span className="text-xs text-slate-400">声优 / 制作人员来源</span>
+                <Select
+                  value={form.renamer_scraper_source_credits}
+                  onChange={(e) =>
+                    patch(
+                      'renamer_scraper_source_credits',
+                      e.target.value as AppSettingsData['renamer_scraper_source_credits'],
+                    )
+                  }
+                  className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white"
+                >
+                  {SOURCE_OPTIONS_4.map((o) => (
+                    <option key={o.value} value={o.value}>
+                      {o.label}
+                    </option>
+                  ))}
+                </Select>
+              </label>
+
+              <label className="block">
+                <span className="text-xs text-slate-400">主海报图片来源</span>
+                <Select
+                  value={form.renamer_scraper_source_poster}
+                  onChange={(e) =>
+                    patch(
+                      'renamer_scraper_source_poster',
+                      e.target.value as AppSettingsData['renamer_scraper_source_poster'],
+                    )
+                  }
+                  className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white"
+                >
+                  {SOURCE_OPTIONS_4.map((o) => (
+                    <option key={o.value} value={o.value}>
+                      {o.label}
+                    </option>
+                  ))}
+                </Select>
+              </label>
+
+              <label className="block">
+                <span className="text-xs text-slate-400">季海报图片来源</span>
+                <Select
+                  value={form.renamer_scraper_source_season_poster}
+                  onChange={(e) =>
+                    patch(
+                      'renamer_scraper_source_season_poster',
+                      e.target.value as AppSettingsData['renamer_scraper_source_season_poster'],
+                    )
+                  }
+                  className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white"
+                >
+                  {SOURCE_OPTIONS_4.map((o) => (
+                    <option key={o.value} value={o.value}>
+                      {o.label}
+                    </option>
+                  ))}
+                </Select>
+              </label>
+            </div>
+          </div>
+
+          {/* Card 3: Network Drive / FUSE Throttle */}
+          <div className="space-y-4 rounded-2xl border border-slate-800 bg-slate-900/60 p-6">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-base font-semibold text-white">网盘挂载防风控限速（115 / CloudDrive2 / OpenList）</h2>
+                <p className="text-xs text-slate-400">
+                  对网盘挂载目录启用低 IO 目录缓存、全局串行锁与随机抖动延时，覆盖扫描、重命名、移动、写忽略标记、清理空目录、刮削写盘与洗版/删除旧文件。115 下载任务即使未开启此开关也会自动启用温和兜底限速（300/150/400ms），开启后可按下方自定义参数全局覆盖。
+                </p>
+              </div>
+              <label className="inline-flex items-center gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-xs font-medium text-amber-200">
+                <input
+                  type="checkbox"
+                  checked={form.renamer_network_drive_mode}
+                  onChange={(e) => applyNetworkDriveDefaults(e.target.checked)}
+                />
+                启用网盘模式（自动填推荐限速值）
+              </label>
+            </div>
+
+            <div className="grid grid-cols-1 gap-4 text-sm sm:grid-cols-2 lg:grid-cols-4">
+              <label className="block">
+                <span className="text-xs text-slate-400">单文件操作间隔（ms）</span>
+                <input
+                  type="number"
+                  min={0}
+                  max={10000}
+                  value={form.renamer_item_delay_ms}
+                  onChange={(e) => patch('renamer_item_delay_ms', Number(e.target.value) || 0)}
+                  className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-white"
+                />
+              </label>
+              <label className="block">
+                <span className="text-xs text-slate-400">扫描目录间隔（ms）</span>
+                <input
+                  type="number"
+                  min={0}
+                  max={5000}
+                  value={form.renamer_scan_dir_delay_ms}
+                  onChange={(e) => patch('renamer_scan_dir_delay_ms', Number(e.target.value) || 0)}
+                  className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-white"
+                />
+              </label>
+              <label className="block">
+                <span className="text-xs text-slate-400">刮削写盘间隔（ms）</span>
+                <input
+                  type="number"
+                  min={0}
+                  max={10000}
+                  value={form.renamer_scraper_write_delay_ms}
+                  onChange={(e) =>
+                    patch('renamer_scraper_write_delay_ms', Number(e.target.value) || 0)
+                  }
+                  className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-white"
+                />
+              </label>
+              <label className="block">
+                <span className="text-xs text-slate-400">刮削写盘并发上限（1~8）</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={8}
+                  value={form.renamer_scraper_write_concurrency}
+                  onChange={(e) =>
+                    patch(
+                      'renamer_scraper_write_concurrency',
+                      Math.max(1, Math.min(8, Number(e.target.value) || 1)),
+                    )
+                  }
+                  className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-white"
+                />
+              </label>
+              <label className="block sm:col-span-2 lg:col-span-4">
+                <span className="text-xs text-slate-400">
+                  网盘限速路径（每行一个绝对路径，如 /media/115；留空表示网盘模式开启时对全部目录生效）
+                </span>
+                <textarea
+                  rows={2}
+                  value={form.renamer_network_drive_paths}
+                  onChange={(e) => patch('renamer_network_drive_paths', e.target.value)}
+                  placeholder="/media/115"
+                  className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-white"
+                />
+              </label>
+            </div>
+          </div>
         </div>
       )}
 
-      {/* TAB 3: Bangumi Archive & API */}
+      {/* TAB 4: Metadata (Bangumi + TMDB) */}
       {activeTab === 'bangumi' && (
-        <div className="space-y-5 rounded-2xl border border-slate-800 bg-slate-900/60 p-6">
+        <div className="space-y-6">
+          {/* Card 1: TMDB Metadata & Language */}
+          <div className="space-y-4 rounded-2xl border border-slate-800 bg-slate-900/60 p-6">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-base font-semibold text-white">TMDB 元数据与作品命名语言</h2>
+                <p className="text-xs text-slate-400">
+                  用于重命名命名查询、本地刮削补全单集剧照/背景图/季海报，外部代理自动复用「资源渠道」设置。
+                </p>
+              </div>
+              <button
+                onClick={handleTestTmdb}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-4 py-2 text-xs font-medium text-white hover:bg-sky-500"
+              >
+                <ShieldCheck className="h-4 w-4" /> 测试 TMDB 连接
+              </button>
+            </div>
+
+            {tmdbStatus && (
+              <div className="rounded-xl border border-sky-500/30 bg-sky-500/10 px-4 py-2 text-xs text-sky-300">
+                {tmdbStatus}
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 gap-4 text-sm md:grid-cols-3">
+              <label className="block">
+                <span className="text-xs text-slate-400">TMDB API Key（可选，用于反查 TMDB 与下载剧照/背景图）</span>
+                <div className="mt-1 flex gap-1.5">
+                  <input
+                    type={showTmdbKey ? 'text' : 'password'}
+                    value={form.tmdb_api_key}
+                    onChange={(e) => patch('tmdb_api_key', e.target.value)}
+                    placeholder="填写 TMDB v3 API Key 或 v4 Bearer Token"
+                    className="flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowTmdbKey((v) => !v)}
+                    className="rounded-lg border border-slate-700 px-2.5 text-slate-400 hover:text-white"
+                  >
+                    {showTmdbKey ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                  </button>
+                </div>
+              </label>
+
+              <label className="block">
+                <span className="text-xs text-slate-400">TMDB 语言</span>
+                <input
+                  value={form.tmdb_lang}
+                  onChange={(e) => patch('tmdb_lang', e.target.value)}
+                  placeholder="zh-CN"
+                  className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
+                />
+              </label>
+
+              <label className="block">
+                <span className="text-xs text-slate-400">作品名语言优先级</span>
+                <Select
+                  value={form.name_language_order}
+                  onChange={(e) =>
+                    patch(
+                      'name_language_order',
+                      e.target.value as 'cn_tw_jp_en' | 'cn_jp_tw_en' | 'cn_tw_en_jp',
+                    )
+                  }
+                  className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
+                >
+                  <option value="cn_tw_jp_en">简体 → 繁体 → 日文原名 → 英文（推荐）</option>
+                  <option value="cn_jp_tw_en">简体 → 日文原名 → 繁体 → 英文</option>
+                  <option value="cn_tw_en_jp">简体 → 繁体 → 英文 → 日文原名</option>
+                </Select>
+              </label>
+            </div>
+          </div>
+
+          {/* Card 2: Bangumi Archive & API */}
+          <div className="space-y-5 rounded-2xl border border-slate-800 bg-slate-900/60 p-6">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
               <h2 className="text-base font-semibold text-white">Bangumi 归档底座与 API 补充</h2>
@@ -1252,6 +1523,7 @@ export function SettingsPage({ onOpenPresets }: { onOpenPresets?: () => void }) 
             </label>
           </div>
         </div>
+        </div>
       )}
 
       {/* TAB 4: Indexers & Auto-RSS */}
@@ -1369,7 +1641,7 @@ export function SettingsPage({ onOpenPresets }: { onOpenPresets?: () => void }) 
                 placeholder="渠道名称（如 Prowlarr-U2）"
                 className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white sm:w-48"
               />
-              <select
+              <Select
                 value={newIdxType}
                 onChange={(e) => setNewIdxType(e.target.value as 'rss' | 'mikan' | 'dmhy' | 'nyaa')}
                 className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
@@ -1378,7 +1650,7 @@ export function SettingsPage({ onOpenPresets }: { onOpenPresets?: () => void }) 
                 <option value="mikan">Mikan 镜像</option>
                 <option value="dmhy">DMHY 镜像</option>
                 <option value="nyaa">Nyaa 镜像</option>
-              </select>
+              </Select>
               <input
                 value={newIdxUrl}
                 onChange={(e) => setNewIdxUrl(e.target.value)}

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import math
 import re
@@ -29,6 +30,12 @@ from app.models.task import DownloadTask
 from app.services.catalog.archive_importer import _clean_studio, infer_region, upsert_fts_rows
 from app.services.catalog.bgm_api import BangumiApiClient
 from app.services.parser.anime_parser import parse_anime_title
+from app.services.renamer_engine.runtime_context import build_engine_settings, is_under
+from app.services.renamer_engine.throttle import (
+    item_delay_ms as configured_item_delay_ms,
+    should_throttle_paths,
+    sleep_jitter_ms,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -673,14 +680,14 @@ class CatalogService:
         ).all()
         platforms = [{"name": str(r[0]), "count": int(r[1])} for r in plat_rows]
 
-        # Top Studios
+        # Top Studios (expanded to 300 for searchable autocomplete dropdown)
         studio_rows = (
             await session.execute(
                 select(BgmSubject.studio, func.count(BgmSubject.id))
                 .where(BgmSubject.studio != "")
                 .group_by(BgmSubject.studio)
                 .order_by(func.count(BgmSubject.id).desc())
-                .limit(35)
+                .limit(300)
             )
         ).all()
         studios = [{"name": str(r[0]), "count": int(r[1])} for r in studio_rows]
@@ -809,7 +816,6 @@ class CatalogService:
         preset_id: int | None = None,
         downloader_type: str = "",
         target_dir: str = "",
-        group_id: str = "",
         naming_preset_id: str = "",
         transfer_mode: str = "",
         mikan_bangumi_id: str = "",
@@ -913,7 +919,6 @@ class CatalogService:
             or sum(1 for e in bgm_episodes if e.ep_type == 0),
             preset_id=preset.id if preset else None,
             downloader_type=resolved_downloader,
-            group_id=group_id or (preset.group_id if preset else ""),
             target_dir=target_dir or (preset.target_dir if preset else "") or default_target,
             naming_preset_id=naming_preset_id or (preset.naming_preset_id if preset else ""),
             transfer_mode=transfer_mode
@@ -1119,7 +1124,9 @@ class CatalogService:
 
         # Clean up superseded video files and stale external subtitles on upgrade
         if task.is_upgrade and old_paths_to_cleanup:
-            removed = self._cleanup_replaced_episode_files(old_paths_to_cleanup, new_target_paths)
+            removed = await asyncio.to_thread(
+                self._cleanup_replaced_episode_files, old_paths_to_cleanup, new_target_paths
+            )
             if removed > 0:
                 logger.info(
                     "Upgrade cleanup for task=%s removed %d stale file(s)/subtitle(s)",
@@ -1165,6 +1172,34 @@ class CatalogService:
         await session.commit()
         return updated
 
+    def _delete_throttle_delay_ms(self, *paths: Path) -> int:
+        """Return safe jitter delay (ms) when deleting files on 115 / network-drive mounts."""
+        engine_settings = build_engine_settings(self.settings)
+        configured = configured_item_delay_ms(engine_settings)
+        if should_throttle_paths(engine_settings, *paths):
+            return configured if configured > 0 else 300
+        # Also auto-protect configured 115 staging/library target directories
+        p115_roots: list[Path] = []
+        for raw in (self.settings.p115_staging_relative_path, self.settings.p115_default_target_dir):
+            text_val = (raw or "").strip()
+            if not text_val:
+                continue
+            cand = Path(text_val)
+            if not cand.is_absolute():
+                cand = self.settings.media_root / text_val.lstrip("/")
+            try:
+                p115_roots.append(cand.expanduser().resolve())
+            except OSError:
+                continue
+        for p in paths:
+            try:
+                resolved = p.expanduser().resolve()
+            except OSError:
+                resolved = p
+            if any(is_under(resolved, root) for root in p115_roots):
+                return configured if configured > 0 else 300
+        return 0
+
     def _cleanup_replaced_episode_files(
         self, old_paths: list[str], new_target_paths: set[Path]
     ) -> int:
@@ -1179,12 +1214,15 @@ class CatalogService:
             seen_old.add(old_vp)
             parent_dir = old_vp.parent
             stem = old_vp.stem
+            delay_ms = self._delete_throttle_delay_ms(old_vp)
 
             # 1. Remove old video file if new preferred video has a different filename/extension
             if old_vp not in new_target_paths and old_vp.exists() and old_vp.is_file():
                 try:
                     old_vp.unlink()
                     removed += 1
+                    if delay_ms > 0:
+                        sleep_jitter_ms(delay_ms)
                 except OSError as exc:
                     logger.warning("Failed to remove old fallback video %s: %s", old_vp, exc)
 
@@ -1215,6 +1253,8 @@ class CatalogService:
                         try:
                             sibling.unlink()
                             removed += 1
+                            if delay_ms > 0:
+                                sleep_jitter_ms(delay_ms)
                         except OSError as exc:
                             logger.warning(
                                 "Failed to remove stale fallback sidecar %s: %s", sibling, exc
@@ -1308,15 +1348,19 @@ class CatalogService:
                 candidate_dirs.add(parent_dir.parent)
 
             if vp.exists() and vp.is_file():
+                delay_ms = self._delete_throttle_delay_ms(vp)
                 try:
                     vp.unlink()
                     deleted_files += 1
+                    if delay_ms > 0:
+                        sleep_jitter_ms(delay_ms)
                 except OSError as exc:
                     errors.append(f"{vp}: {exc}")
                     continue
 
             # Delete companion sidecar files matching this episode's exact stem (.nfo, -thumb.jpg, subtitles)
             if parent_dir.exists() and parent_dir.is_dir():
+                delay_ms = self._delete_throttle_delay_ms(parent_dir)
                 stem = vp.stem
                 try:
                     for sibling in list(parent_dir.iterdir()):
@@ -1332,6 +1376,8 @@ class CatalogService:
                             try:
                                 sibling.unlink()
                                 deleted_files += 1
+                                if delay_ms > 0:
+                                    sleep_jitter_ms(delay_ms)
                             except OSError as exc:
                                 errors.append(f"{sibling}: {exc}")
                 except OSError:
@@ -1345,20 +1391,27 @@ class CatalogService:
                 continue
             if self._dir_has_videos(d):
                 continue
+            delay_ms = self._delete_throttle_delay_ms(d)
             try:
                 for leftover in sorted(d.rglob("*"), key=lambda p: len(p.parts), reverse=True):
                     if leftover.is_file():
                         if leftover.suffix.lower() in _SIDECAR_EXTS:
                             leftover.unlink()
                             deleted_files += 1
+                            if delay_ms > 0:
+                                sleep_jitter_ms(delay_ms)
                     elif leftover.is_dir():
                         try:
                             leftover.rmdir()
                             deleted_dirs += 1
+                            if delay_ms > 0:
+                                sleep_jitter_ms(delay_ms)
                         except OSError:
                             pass
                 d.rmdir()
                 deleted_dirs += 1
+                if delay_ms > 0:
+                    sleep_jitter_ms(delay_ms)
             except OSError:
                 pass
 
@@ -1398,8 +1451,10 @@ class CatalogService:
                     .all()
                 )
                 if ep_paths:
-                    df, dd, errs = self._delete_ingested_files_for_series(
-                        ep_paths, target_dir=series.target_dir
+                    df, dd, errs = await asyncio.to_thread(
+                        self._delete_ingested_files_for_series,
+                        ep_paths,
+                        series.target_dir,
                     )
                     total_deleted_files += df
                     total_deleted_dirs += dd

@@ -32,7 +32,7 @@ async def ensure_default_bd_rules(session: AsyncSession) -> None:
             downloader_type="",
             transfer_mode="",
             target_dir="",
-            workflow_preset_id="",
+            naming_preset_id="",
             delete_old_qb_torrents=True,
             max_backoff_days=90,
             dormant_after_empty_checks=0,

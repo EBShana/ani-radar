@@ -18,7 +18,7 @@ from app.services.indexers.auto_grabber import AutoRssPoller
 from app.services.indexers.bd_scanner import BdUpgradeScanner
 from app.services.indexers.manager import IndexerManager
 from app.services.ingest.orchestrator import TaskOrchestrator
-from app.services.renamer.client import AnimeRenamerClient
+from app.services.renamer_engine import BuiltinRenamerEngine
 
 
 async def get_db_session(request: Request) -> AsyncIterator[AsyncSession]:
@@ -43,8 +43,8 @@ def get_qb_downloader(request: Request) -> QBittorrentDownloader:
     return cast(QBittorrentDownloader, request.app.state.qb_downloader)
 
 
-def get_renamer_client(request: Request) -> AnimeRenamerClient:
-    return cast(AnimeRenamerClient, request.app.state.renamer_client)
+def get_renamer_engine(request: Request) -> BuiltinRenamerEngine:
+    return cast(BuiltinRenamerEngine, request.app.state.renamer_engine)
 
 
 def get_orchestrator(request: Request) -> TaskOrchestrator:

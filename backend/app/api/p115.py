@@ -9,6 +9,7 @@ from app.api.deps import get_db_session, get_p115_downloader, get_settings
 from app.core.config import Settings
 from app.schemas.task import P115AuthConfigRequest
 from app.services.downloaders.p115 import P115Downloader, P115Error
+from app.services.ingest.orchestrator import query_p115_monthly_quota
 from app.services.settings_store import save_persisted_settings
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -46,6 +47,14 @@ async def update_p115_config(
         "staging_cid": settings.p115_staging_cid,
         "staging_relative_path": settings.p115_staging_relative_path,
     }
+
+
+@router.get("/quota")
+async def get_p115_monthly_quota(
+    session: AsyncSession = Depends(get_db_session),
+    settings: Settings = Depends(get_settings),
+) -> dict[str, Any]:
+    return await query_p115_monthly_quota(session, settings)
 
 
 @router.post("/test")

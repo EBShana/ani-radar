@@ -19,17 +19,13 @@ class CreateOfflineTaskRequest(BaseModel):
     tmdb_id: int | None = Field(default=None, description="TMDB 作品 ID")
     media_type: Literal["", "tv", "movie"] = Field(default="", description="作品类型，留空自动推断")
     season: int | None = Field(default=None, ge=0, description="季号")
-    group_id: str = Field(default="", description="Anime Renamer 目录组 ID")
     target_dir: str = Field(default="", description="目标媒体库路径（相对 MEDIA_ROOT），留空用默认配置")
-    workflow_preset_id: str = Field(
-        default="", description="Anime Renamer 工作流预设 ID，留空跟随下载器/全局配置或 Renamer 默认"
-    )
-    naming_preset_id: str = Field(default="", description="Anime Renamer 命名预设 ID（留空跟随工作流预设）")
+    naming_preset_id: str = Field(default="", description="重命名模板预设 ID（留空使用全局默认）")
     transfer_mode: Literal["", "move", "hardlink"] | None = Field(
-        default=None, description="整理模式；留空/None 跟随配置或工作流预设"
+        default=None, description="整理模式；留空/None 跟随下载器默认配置"
     )
     scrape: bool | None = Field(
-        default=None, description="是否触发本地刮削；None 跟随工作流预设或默认配置"
+        default=None, description="是否触发本地刮削；None 跟随全局配置"
     )
     conflict_policy: Literal["", "skip", "overwrite", "suffix"] = Field(default="")
     subgroup: str = Field(default="", description="发布字幕组名称")
@@ -77,9 +73,7 @@ class DownloadTaskResponse(BaseModel):
     tmdb_id: int | None
     media_type: str
     season: int | None
-    group_id: str
     target_dir: str
-    workflow_preset_id: str = ""
     naming_preset_id: str
     transfer_mode: str
     scrape: bool | None
@@ -127,21 +121,15 @@ class IngestTargetItem(BaseModel):
         return "" if v is None else str(v)
 
 
-class AnimeRenamerWebhookPayload(BaseModel):
-    """Webhook payload sent by Anime Renamer upon ingest completion.
+class IngestResultPayload(BaseModel):
+    """Normalized completion payload returned by the built-in renamer engine."""
 
-    Supports both the current documented payload and an optional `targets` list
-    (recommended enhancement to Anime Renamer so Ani-Radar receives exact renamed files directly).
-    """
-
-    event: str = "integration.ingest.completed"
     job_id: str = ""
     external_ref: str = ""
     status: str = ""
     work: dict[str, Any] | None = None
     operation_id: str = ""
     scan_id: str = ""
-    workflow_preset_id: str = ""
     naming_preset_id: str = ""
     transfer_mode: str = ""
     counts: dict[str, Any] | None = None
@@ -152,18 +140,14 @@ class AnimeRenamerWebhookPayload(BaseModel):
     @field_validator("scrape", mode="before")
     @classmethod
     def _coerce_scrape_summary(cls, v: Any) -> dict[str, Any] | None:
-        # Anime Renamer job status / skipped-ingest webhooks may pass `scrape: true/false` (bool)
-        # instead of a scrape stats dictionary.
         return v if isinstance(v, dict) else None
 
     @field_validator(
-        "event",
         "job_id",
         "external_ref",
         "status",
         "operation_id",
         "scan_id",
-        "workflow_preset_id",
         "naming_preset_id",
         "transfer_mode",
         "message",

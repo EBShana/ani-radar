@@ -32,6 +32,8 @@ class DownloadPollResult:
     task_name: str = ""
     error_message: str = ""
     raw_task: dict[str, Any] = field(default_factory=dict)
+    resolved_ingest_path: str = ""
+    resolved_files: list[str] | None = None
 
 
 class BaseDownloader(ABC):

@@ -100,6 +100,12 @@ class DatabaseManager:
                             "ALTER TABLE download_tasks ADD COLUMN delete_old_qb_torrents BOOLEAN DEFAULT 0"
                         )
                     )
+                if "ingest_explicit_files" not in col_names:
+                    await conn.execute(
+                        text(
+                            "ALTER TABLE download_tasks ADD COLUMN ingest_explicit_files JSON DEFAULT '[]'"
+                        )
+                    )
 
                 bgm_cols = (await conn.execute(text("PRAGMA table_info(bgm_subjects)"))).fetchall()
                 bgm_col_names = {row[1] for row in bgm_cols}
@@ -237,6 +243,17 @@ class DatabaseManager:
                     await conn.execute(
                         text(
                             "ALTER TABLE auto_subscribe_rules ADD COLUMN allow_any_fallback BOOLEAN DEFAULT 0"
+                        )
+                    )
+
+                bd_cols = (
+                    await conn.execute(text("PRAGMA table_info(bd_upgrade_rules)"))
+                ).fetchall()
+                bd_col_names = {row[1] for row in bd_cols}
+                if bd_col_names and "naming_preset_id" not in bd_col_names:
+                    await conn.execute(
+                        text(
+                            "ALTER TABLE bd_upgrade_rules ADD COLUMN naming_preset_id VARCHAR(64) DEFAULT ''"
                         )
                     )
                 # Clean up any orphaned series_episodes left over from before foreign_keys=ON

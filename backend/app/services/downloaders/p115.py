@@ -3,8 +3,10 @@ from __future__ import annotations
 import asyncio
 import base64
 import logging
+import random
 import re
 import time
+from collections.abc import Awaitable, Callable
 from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import parse_qs, urlparse
@@ -136,6 +138,21 @@ def _extract_task_list(resp: dict[str, Any]) -> list[dict[str, Any]]:
     return []
 
 
+_P115_RATE_LIMIT_CODES = {"10021", "429", "990001"}
+_P115_RATE_LIMIT_HINTS = ("10021", "429", "too many requests", "rate limit", "过于频繁", "操作频繁", "限流")
+
+
+def _is_115_rate_limit_resp(resp: Any) -> bool:
+    if not isinstance(resp, dict):
+        return False
+    for key in ("errcode", "errno", "errNo", "code"):
+        val = resp.get(key)
+        if val is not None and str(val).strip() in _P115_RATE_LIMIT_CODES:
+            return True
+    msg = " ".join(str(resp.get(k) or "") for k in ("error_msg", "error", "message", "msg")).lower()
+    return any(hint in msg for hint in _P115_RATE_LIMIT_HINTS)
+
+
 class P115Error(RuntimeError):
     """Raised when a 115 API call fails."""
 
@@ -157,6 +174,8 @@ class P115Downloader(BaseDownloader):
         settings: Settings,
         client: P115Client | P115OpenClient | None = None,
         task_list_cache_ttl: float = 10.0,
+        dir_cache_ttl: float = 5.0,
+        api_min_interval_ms: int | None = None,
     ) -> None:
         self.settings = settings
         self._client = client
@@ -166,6 +185,53 @@ class P115Downloader(BaseDownloader):
         self._task_list_cache_ttl: float = task_list_cache_ttl
         self._task_list_cache_at: float = 0.0
         self._task_list_cache: list[dict[str, Any]] = []
+        # Short TTL cache for staging directory listing to prevent redundant fs_files bursts
+        self._dir_cache_ttl: float = 0.0 if task_list_cache_ttl <= 0 else dir_cache_ttl
+        self._dir_cache: dict[int, tuple[float, list[dict[str, Any]]]] = {}
+        # Global serialized rate limiter for ALL 115 cloud API calls (with ±20% jitter + 10021 cooldown)
+        self._api_lock = asyncio.Lock()
+        self._last_api_at: float = 0.0
+        self._cooldown_until: float = 0.0
+        # Default 0ms when a mock client is injected in unit tests unless explicitly specified
+        self._api_interval_override_ms: int | None = (
+            api_min_interval_ms if api_min_interval_ms is not None else (0 if client is not None else None)
+        )
+
+    def _effective_api_interval_ms(self) -> int:
+        if self._api_interval_override_ms is not None:
+            return max(0, self._api_interval_override_ms)
+        return max(0, int(getattr(self.settings, "p115_api_min_interval_ms", 800) or 0))
+
+    async def _call_115(self, coro_factory: Callable[[], Awaitable[Any]]) -> Any:
+        """Execute any 115 cloud API request under a global serial rate-limiter with ±20% jitter
+        and automatic 15s backoff cooldown upon 115 rate-limit error codes (e.g. 10021 / 429)."""
+        async with self._api_lock:
+            now = time.monotonic()
+            if self._cooldown_until > now:
+                wait_cd = self._cooldown_until - now
+                logger.warning("115 API 处于防风控冷却期，等待 %.1fs 后继续请求", wait_cd)
+                await asyncio.sleep(wait_cd)
+                now = time.monotonic()
+
+            interval_ms = self._effective_api_interval_ms()
+            if interval_ms > 0 and self._last_api_at > 0:
+                jittered = (interval_ms / 1000.0) * random.uniform(0.8, 1.2)
+                elapsed = now - self._last_api_at
+                if elapsed < jittered:
+                    await asyncio.sleep(jittered - elapsed)
+
+            try:
+                resp = await coro_factory()
+            finally:
+                self._last_api_at = time.monotonic()
+
+            if _is_115_rate_limit_resp(resp):
+                self._cooldown_until = time.monotonic() + 15.0
+                logger.warning(
+                    "检测到 115 接口频率风控响应（将自动冷却 15s）: %s",
+                    _extract_115_error(resp),
+                )
+            return resp
 
     @property
     def is_open_mode(self) -> bool:
@@ -285,9 +351,9 @@ class P115Downloader(BaseDownloader):
     async def check_connection(self) -> dict[str, Any]:
         client = self.get_client()
         if self.is_open_mode:
-            resp = await client.user_info_open(async_=True)
+            resp = await self._call_115(lambda: client.user_info_open(async_=True))
         else:
-            resp = await client.user_info(async_=True)
+            resp = await self._call_115(lambda: client.user_info(async_=True))
         if not _is_115_ok(resp):
             raise P115Error(f"115 账号校验失败: {_extract_115_error(resp)}")
         return {
@@ -298,32 +364,52 @@ class P115Downloader(BaseDownloader):
             "user": resp.get("data", resp),
         }
 
-    async def _list_dir_entries(self, cid: int, limit: int = 100) -> list[dict[str, Any]]:
+    async def _list_dir_entries(
+        self, cid: int, limit: int = 100, *, force_refresh: bool = False
+    ) -> list[dict[str, Any]]:
+        now = time.monotonic()
+        if not force_refresh and self._dir_cache_ttl > 0:
+            cached = self._dir_cache.get(cid)
+            if cached is not None and (now - cached[0]) < self._dir_cache_ttl:
+                return cached[1]
+
         client = self.get_client()
         if self.is_open_mode:
-            resp = await client.fs_files_open(
-                {"cid": cid, "limit": limit, "show_dir": 1}, async_=True
+            resp = await self._call_115(
+                lambda: client.fs_files_open(
+                    {"cid": cid, "limit": limit, "show_dir": 1}, async_=True
+                )
             )
         else:
             # Prefer fs_files_app over webapi fs_files to reduce rate-limit risk
-            resp = await client.fs_files_app(
-                {"cid": cid, "limit": limit, "show_dir": 1}, async_=True
+            resp = await self._call_115(
+                lambda: client.fs_files_app(
+                    {"cid": cid, "limit": limit, "show_dir": 1}, async_=True
+                )
             )
         if not _is_115_ok(resp):
             raise P115Error(f"读取 115 目录 cid={cid} 失败: {_extract_115_error(resp)}")
-        return _extract_file_list(resp)
+        entries = _extract_file_list(resp)
+        if self._dir_cache_ttl > 0 and entries:
+            self._dir_cache[cid] = (time.monotonic(), entries)
+        return entries
 
     async def create_staging_folder(self, folder_name: str, parent_cid: int) -> int:
         """Create an isolated staging directory for a single download task."""
         client = self.get_client()
         if self.is_open_mode:
-            resp = await client.fs_mkdir_open(
-                {"file_name": folder_name, "pid": parent_cid}, async_=True
+            resp = await self._call_115(
+                lambda: client.fs_mkdir_open(
+                    {"file_name": folder_name, "pid": parent_cid}, async_=True
+                )
             )
         else:
-            resp = await client.fs_mkdir(
-                {"cname": folder_name, "pid": parent_cid}, async_=True
+            resp = await self._call_115(
+                lambda: client.fs_mkdir(
+                    {"cname": folder_name, "pid": parent_cid}, async_=True
+                )
             )
+        self._dir_cache.pop(parent_cid, None)
 
         if _is_115_ok(resp):
             cid = _extract_cid_from_mkdir(resp)
@@ -331,7 +417,7 @@ class P115Downloader(BaseDownloader):
                 return cid
 
         # If folder already exists (e.g. errno 20004), locate it in parent_cid
-        entries = await self._list_dir_entries(parent_cid, limit=200)
+        entries = await self._list_dir_entries(parent_cid, limit=200, force_refresh=True)
         for item in entries:
             name = item.get("n") or item.get("fn") or item.get("file_name") or ""
             is_dir = ("fid" not in item and "cid" in item) or str(item.get("fc", "")) == "0"
@@ -345,18 +431,23 @@ class P115Downloader(BaseDownloader):
         )
 
     async def submit(self, task_id: str, url: str) -> SubmittedDownload:
+        # Download directly into p115_staging_cid (no opaque task-xxx subfolder).
+        # Upon completion, `poll()` matches the task's cloud `file_id` / `name` to resolve
+        # the exact file or folder path inside `p115_staging_relative_path`.
         parent_cid = self.settings.p115_staging_cid
-        folder_name = task_id
-        task_cid = await self.create_staging_folder(folder_name, parent_cid)
 
         client = self.get_client()
         if self.is_open_mode:
-            resp = await client.clouddownload_task_add_urls_open(
-                {"urls": url, "wp_path_id": task_cid}, async_=True
+            resp = await self._call_115(
+                lambda: client.clouddownload_task_add_urls_open(
+                    {"urls": url, "wp_path_id": parent_cid}, async_=True
+                )
             )
         else:
-            resp = await client.clouddownload_task_add_url(
-                {"url": url, "wp_path_id": task_cid}, async_=True
+            resp = await self._call_115(
+                lambda: client.clouddownload_task_add_url(
+                    {"url": url, "wp_path_id": parent_cid}, async_=True
+                )
             )
 
         # Handle duplicate task gracefully (115 errcode/errno 10008 = task already exists)
@@ -365,31 +456,30 @@ class P115Downloader(BaseDownloader):
             raise P115Error(f"提交 115 离线下载失败: {_extract_115_error(resp)}")
 
         info_hash = _extract_info_hash_from_add_resp(resp) or extract_magnet_info_hash(url)
-        # Invalidate cached task list so next poll sees the newly submitted task
+        # Invalidate cached task list & staging dir listing so next poll sees the fresh state
         self._task_list_cache_at = 0.0
+        self._dir_cache.pop(parent_cid, None)
         raw_rel = self.settings.p115_staging_relative_path.strip()
         rel_base = raw_rel.rstrip("/") if raw_rel != "/" else "/"
-        ingest_rel_path = str(PurePosixPath(rel_base) / folder_name) if rel_base else folder_name
 
         logger.info(
-            "Submitted 115 offline task id=%s info_hash=%s task_cid=%s path=%s",
+            "Submitted 115 offline task id=%s info_hash=%s parent_cid=%s",
             task_id,
             info_hash,
-            task_cid,
-            ingest_rel_path,
+            parent_cid,
         )
         return SubmittedDownload(
             info_hash=info_hash,
             staging_parent_cid=parent_cid,
-            staging_folder_cid=task_cid,
-            staging_folder_name=folder_name,
-            ingest_relative_path=ingest_rel_path,
+            staging_folder_cid=0,
+            staging_folder_name="",
+            ingest_relative_path=rel_base,
             raw_response=resp if isinstance(resp, dict) else {},
         )
 
     async def list_directories(self, parent_cid: int = 0, limit: int = 100) -> list[dict[str, Any]]:
         """List child folders under `parent_cid` so users can pick `staging_cid`."""
-        entries = await self._list_dir_entries(parent_cid, limit=limit)
+        entries = await self._list_dir_entries(parent_cid, limit=limit, force_refresh=True)
         dirs: list[dict[str, Any]] = []
         for item in entries:
             is_dir = str(item.get("fc", "")) == "0" or ("fid" not in item and "cid" in item)
@@ -423,10 +513,14 @@ class P115Downloader(BaseDownloader):
         collected: list[dict[str, Any]] = []
         for page in range(1, 6):
             if self.is_open_mode:
-                resp = await client.clouddownload_task_list_open({"page": page}, async_=True)
+                resp = await self._call_115(
+                    lambda p=page: client.clouddownload_task_list_open({"page": p}, async_=True)
+                )
             else:
-                resp = await client.clouddownload_task_list(
-                    {"page": page, "page_size": 30}, async_=True
+                resp = await self._call_115(
+                    lambda p=page: client.clouddownload_task_list(
+                        {"page": p, "page_size": 30}, async_=True
+                    )
                 )
             if not _is_115_ok(resp):
                 raise P115Error(f"查询 115 离线列表失败: {_extract_115_error(resp)}")
@@ -443,7 +537,7 @@ class P115Downloader(BaseDownloader):
                 break
 
         self._task_list_cache = collected
-        self._task_list_cache_at = now
+        self._task_list_cache_at = time.monotonic()
         return collected
 
     async def _find_offline_task(self, info_hash: str, source_url: str) -> dict[str, Any] | None:
@@ -540,13 +634,13 @@ class P115Downloader(BaseDownloader):
             or status_text in ("下载成功", "已完成")
         )
         if is_completed:
-            # Confirm files are materialized in the isolated staging folder
-            file_count = 0
+            raw_rel = self.settings.p115_staging_relative_path.strip()
+            rel_base = raw_rel.rstrip("/") if raw_rel != "/" else ""
+            # Legacy per-task folder compatibility (when staging_folder_cid > 0)
             if staging_folder_cid > 0:
                 entries = await self._list_dir_entries(staging_folder_cid, limit=50)
                 file_count = len(entries)
                 if file_count == 0:
-                    # Cloud status just flipped to finished, directory listing hasn't settled yet
                     return DownloadPollResult(
                         state=CloudDownloadState.DOWNLOADING,
                         progress=99.9,
@@ -554,12 +648,69 @@ class P115Downloader(BaseDownloader):
                         task_name=task_name,
                         raw_task=task_item,
                     )
+                return DownloadPollResult(
+                    state=CloudDownloadState.COMPLETED,
+                    progress=100.0,
+                    file_count=file_count,
+                    task_name=task_name,
+                    raw_task=task_item,
+                )
+
+            # Direct download into p115_staging_cid: resolve exact file/folder name via file_id or task_name
+            target_fid = str(
+                task_item.get("file_id") or task_item.get("delete_file_id") or ""
+            ).strip()
+            matched_name = ""
+
+            def _match_in_entries(items: list[dict[str, Any]]) -> str:
+                if target_fid and target_fid != "0":
+                    for item in items:
+                        item_fid = str(
+                            item.get("cid") or item.get("fid") or item.get("file_id") or ""
+                        ).strip()
+                        if item_fid == target_fid:
+                            return str(
+                                item.get("fn") or item.get("n") or item.get("file_name") or ""
+                            ).strip()
+                if task_name:
+                    for item in items:
+                        nm = str(
+                            item.get("fn") or item.get("n") or item.get("file_name") or ""
+                        ).strip()
+                        if nm == task_name:
+                            return nm
+                return ""
+
+            entries = await self._list_dir_entries(self.settings.p115_staging_cid, limit=200)
+            matched_name = _match_in_entries(entries)
+            if not matched_name and self._dir_cache_ttl > 0:
+                entries = await self._list_dir_entries(
+                    self.settings.p115_staging_cid, limit=200, force_refresh=True
+                )
+                matched_name = _match_in_entries(entries)
+            if not matched_name:
+                if entries and task_name:
+                    matched_name = task_name
+                else:
+                    # Cloud listing hasn't settled yet
+                    return DownloadPollResult(
+                        state=CloudDownloadState.DOWNLOADING,
+                        progress=99.9,
+                        file_count=0,
+                        task_name=task_name,
+                        raw_task=task_item,
+                    )
+
+            resolved_path = (
+                str(PurePosixPath(rel_base) / matched_name) if rel_base else matched_name
+            )
             return DownloadPollResult(
                 state=CloudDownloadState.COMPLETED,
                 progress=100.0,
-                file_count=file_count,
-                task_name=task_name,
+                file_count=1,
+                task_name=matched_name or task_name,
                 raw_task=task_item,
+                resolved_ingest_path=resolved_path,
             )
 
         state = CloudDownloadState.DOWNLOADING if raw_status == 1 else CloudDownloadState.QUEUED
@@ -583,24 +734,43 @@ class P115Downloader(BaseDownloader):
         if delete_task_record and info_hash:
             try:
                 if self.is_open_mode:
-                    await client.clouddownload_task_del_open(
-                        {"info_hash": info_hash, "del_source_file": 0}, async_=True
+                    await self._call_115(
+                        lambda: client.clouddownload_task_del_open(
+                            {"info_hash": info_hash, "del_source_file": 0}, async_=True
+                        )
                     )
                 else:
-                    await client.clouddownload_task_del(
-                        {"hash[0]": info_hash, "flag": 0}, async_=True
+                    await self._call_115(
+                        lambda: client.clouddownload_task_del(
+                            {"hash[0]": info_hash, "flag": 0}, async_=True
+                        )
                     )
+                self._task_list_cache_at = 0.0
             except Exception as exc:
                 logger.warning("Failed to clean 115 offline record %s: %s", info_hash, exc)
 
-        if delete_empty_folder and staging_folder_cid > 0:
+        # Only remove legacy per-task folders; never delete the shared p115_staging_cid root
+        if (
+            delete_empty_folder
+            and staging_folder_cid > 0
+            and staging_folder_cid != self.settings.p115_staging_cid
+        ):
             try:
-                entries = await self._list_dir_entries(staging_folder_cid, limit=5)
+                entries = await self._list_dir_entries(
+                    staging_folder_cid, limit=5, force_refresh=True
+                )
                 if not entries:
                     if self.is_open_mode:
-                        await client.fs_delete_open({"file_ids": staging_folder_cid}, async_=True)
+                        await self._call_115(
+                            lambda: client.fs_delete_open(
+                                {"file_ids": staging_folder_cid}, async_=True
+                            )
+                        )
                     else:
-                        await client.fs_delete(staging_folder_cid, async_=True)
+                        await self._call_115(
+                            lambda: client.fs_delete(staging_folder_cid, async_=True)
+                        )
+                    self._dir_cache.pop(staging_folder_cid, None)
                     logger.info("Cleaned empty 115 staging folder cid=%s", staging_folder_cid)
             except Exception as exc:
                 logger.warning(

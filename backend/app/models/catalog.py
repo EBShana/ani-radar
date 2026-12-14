@@ -359,7 +359,7 @@ class BdUpgradeRule(Base):
     downloader_type: Mapped[str] = mapped_column(String(32), default="")  # "" | p115 | qbittorrent
     transfer_mode: Mapped[str] = mapped_column(String(16), default="")  # "" | move | hardlink
     target_dir: Mapped[str] = mapped_column(String(1024), default="")
-    workflow_preset_id: Mapped[str] = mapped_column(String(64), default="")
+    naming_preset_id: Mapped[str] = mapped_column(String(64), default="")
 
     # Cleanup & stepped backoff settings
     delete_old_qb_torrents: Mapped[bool] = mapped_column(Boolean, default=True)

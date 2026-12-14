@@ -5,6 +5,8 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
+from app.services.renamer_engine.throttle import sleep_jitter_ms
+
 _IGNORED_NAMES = {".DS_Store", "Thumbs.db", "desktop.ini"}
 _IGNORED_SUFFIXES = (".part", ".!qB", ".tmp", ".downloading", ".aria2")
 
@@ -37,7 +39,7 @@ class MountReadinessChecker:
             raise ValueError(f"Path '{relative_path}' escapes MEDIA_ROOT '{self.media_root}'")
         return resolved
 
-    def inspect(self, relative_path: str) -> MountSnapshot:
+    def inspect(self, relative_path: str, *, scan_dir_delay_ms: int = 0) -> MountSnapshot:
         target = self.resolve_path(relative_path)
         if not target.exists():
             return MountSnapshot(exists=False, file_count=0, total_size=0, signature="")
@@ -47,7 +49,11 @@ class MountReadinessChecker:
             size = target.stat().st_size
             entries.append((target.name, size))
         else:
+            dirs_visited = 0
             for dirpath, _dirnames, filenames in os.walk(target):
+                if scan_dir_delay_ms > 0 and dirs_visited > 0:
+                    sleep_jitter_ms(scan_dir_delay_ms)
+                dirs_visited += 1
                 for fname in filenames:
                     if fname in _IGNORED_NAMES or fname.startswith("."):
                         continue

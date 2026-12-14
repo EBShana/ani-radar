@@ -50,7 +50,6 @@ async def subscribe_series(
             preset_id=body.preset_id,
             downloader_type=body.downloader_type,
             target_dir=body.target_dir,
-            group_id=body.group_id,
             naming_preset_id=body.naming_preset_id,
             transfer_mode=body.transfer_mode,
             mikan_bangumi_id=body.mikan_bangumi_id,

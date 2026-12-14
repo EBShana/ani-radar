@@ -226,7 +226,6 @@ async def grab_release_to_115(
         tmdb_id=tmdb_id,
         media_type=body.media_type or (series.media_type if series else ""),  # type: ignore[arg-type]
         season=body.season if body.season is not None else (series.season if series else None),
-        group_id=series.group_id if series else "",
         target_dir=series.target_dir if series else "",
         naming_preset_id=series.naming_preset_id if series else "",
         transfer_mode=series.transfer_mode if series else None,  # type: ignore[arg-type]

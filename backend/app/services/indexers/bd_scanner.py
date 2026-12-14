@@ -399,7 +399,7 @@ class BdUpgradeScanner:
             "hardlink" if dl_type == "qbittorrent" else "move"
         )
         target_dir = rule.target_dir or series.target_dir
-        workflow_preset_id = rule.workflow_preset_id or ""
+        naming_preset_id = rule.naming_preset_id or series.naming_preset_id
 
         req = CreateOfflineTaskRequest(
             url=resolved_url,
@@ -410,10 +410,8 @@ class BdUpgradeScanner:
             tmdb_id=series.tmdb_id,
             media_type=series.media_type,  # type: ignore[arg-type]
             season=series.season,
-            group_id=series.group_id,
             target_dir=target_dir,
-            workflow_preset_id=workflow_preset_id,
-            naming_preset_id="" if workflow_preset_id else series.naming_preset_id,
+            naming_preset_id=naming_preset_id,
             transfer_mode=transfer_mode,  # type: ignore[arg-type]
             conflict_policy="overwrite",
             subgroup=matched_grp,

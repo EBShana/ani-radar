@@ -15,10 +15,10 @@ from fastapi.staticfiles import StaticFiles
 from app.api.auto_subscribe import router as auto_subscribe_router
 from app.api.bd_rules import ensure_default_bd_rules, router as bd_rules_router
 from app.api.catalog import router as catalog_router
-from app.api.hooks import router as hooks_router
 from app.api.indexers import router as indexers_router
 from app.api.p115 import router as p115_router
 from app.api.presets import ensure_default_presets, router as presets_router
+from app.api.renamer import router as renamer_router
 from app.api.series import router as series_router
 from app.api.settings import router as settings_router
 from app.api.tasks import router as tasks_router
@@ -36,7 +36,7 @@ from app.services.indexers.bd_scanner import BdUpgradeScanner
 from app.services.indexers.manager import IndexerManager
 from app.services.ingest.mount_checker import MountReadinessChecker
 from app.services.ingest.orchestrator import TaskOrchestrator
-from app.services.renamer.client import AnimeRenamerClient
+from app.services.renamer_engine import BuiltinRenamerEngine, ensure_default_naming_presets
 from app.services.settings_store import load_persisted_settings
 
 logger = logging.getLogger(__name__)
@@ -47,7 +47,7 @@ def create_app(
     *,
     p115_downloader: P115Downloader | None = None,
     qb_downloader: QBittorrentDownloader | None = None,
-    renamer_client: AnimeRenamerClient | None = None,
+    renamer_engine: BuiltinRenamerEngine | None = None,
     bgm_api_client: BangumiApiClient | None = None,
     archive_importer: BgmArchiveImporter | None = None,
     indexer_manager: IndexerManager | None = None,
@@ -56,7 +56,7 @@ def create_app(
     db = DatabaseManager(cfg.database_url)
     downloader = p115_downloader or P115Downloader(cfg)
     qb = qb_downloader or QBittorrentDownloader(cfg)
-    renamer = renamer_client or AnimeRenamerClient(cfg)
+    renamer = renamer_engine or BuiltinRenamerEngine(cfg)
     bgm_api = bgm_api_client or BangumiApiClient(cfg)
     importer = archive_importer or BgmArchiveImporter(cfg)
     catalog_service = CatalogService(cfg, bgm_api)
@@ -67,7 +67,7 @@ def create_app(
     orchestrator = TaskOrchestrator(
         settings=cfg,
         downloader=downloader,
-        renamer_client=renamer,
+        renamer_engine=renamer,
         mount_checker=mount_checker,
         catalog_service=catalog_service,
         downloaders={"p115": downloader, "qbittorrent": qb},
@@ -135,6 +135,7 @@ def create_app(
                 logger.info("Loaded %d persisted settings from SQLite", len(loaded))
             await ensure_default_presets(session, cfg)
             await ensure_default_bd_rules(session)
+            await ensure_default_naming_presets(session)
         scheduler: AsyncIOScheduler | None = None
         if cfg.enable_scheduler:
             scheduler = AsyncIOScheduler()
@@ -210,7 +211,7 @@ def create_app(
     app.state.db = db
     app.state.p115_downloader = downloader
     app.state.qb_downloader = qb
-    app.state.renamer_client = renamer
+    app.state.renamer_engine = renamer
     app.state.archive_importer = importer
     app.state.catalog_service = catalog_service
     app.state.auto_subscribe_service = auto_subscribe_service
@@ -233,7 +234,7 @@ def create_app(
     app.include_router(indexers_router)
     app.include_router(settings_router)
     app.include_router(tasks_router)
-    app.include_router(hooks_router)
+    app.include_router(renamer_router)
 
     # Serve compiled React SPA if present (Docker `/app/static` or local `../frontend/dist`)
     static_candidates = [
