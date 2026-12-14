@@ -166,13 +166,20 @@ def serialize_settings(cfg: Settings) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for key in EDITABLE_SETTING_KEYS:
         val = getattr(cfg, key)
-        out[key] = str(val) if isinstance(val, Path) else val
+        if key == "p115_staging_cid":
+            # Serialize 64-bit 115 CID as exact string to prevent JS 53-bit precision loss
+            out[key] = str(val)
+        else:
+            out[key] = str(val) if isinstance(val, Path) else val
     return out
 
 
 def _coerce_value(key: str, raw: Any) -> Any:
     if key == "media_root":
         return Path(str(raw).strip() or "/media")
+    if key == "p115_staging_cid":
+        text = "" if raw is None else str(raw).strip()
+        return int(text) if text else 0
     if key in _INT_KEYS:
         return int(raw)
     if key in _FLOAT_KEYS:
@@ -205,6 +212,8 @@ def apply_setting_value(cfg: Settings, key: str, raw: Any) -> Any:
         return None
     coerced = _coerce_value(key, raw)
     setattr(cfg, key, coerced)
+    if key == "p115_staging_cid":
+        return str(coerced)
     return str(coerced) if isinstance(coerced, Path) else coerced
 
 

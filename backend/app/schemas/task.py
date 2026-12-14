@@ -166,5 +166,5 @@ class P115AuthConfigRequest(BaseModel):
     access_token: str | None = None
     refresh_token: str | None = None
     app_id: int | None = None
-    staging_cid: int | None = None
+    staging_cid: int | str | None = None
     staging_relative_path: str | None = None

@@ -623,3 +623,79 @@ async def test_p115_monthly_quota_blocks_when_exceeded(tmp_path: Path) -> None:
             q3 = (await client.get("/api/p115/quota")).json()
             assert q3["used"] == 2
 
+
+@pytest.mark.asyncio
+async def test_p115_19_digit_cid_precision_and_app_api_dir_id(tmp_path: Path) -> None:
+    """Verify 19-digit 64-bit 115 CIDs are extracted accurately from `fs_files_app` (using `fid`,
+    NOT parent `cid`), serialized as exact strings over JSON (no JS 53-bit truncation), and passed
+    verbatim as `wp_path_id` when submitting offline tasks."""
+    exact_cid_str = "3104829574910284719"
+    exact_cid_int = int(exact_cid_str)
+    submitted_wp_path_ids: list[int] = []
+
+    class _AppDirClient:
+        async def fs_files_app(self, payload: dict, async_: bool = True) -> dict:
+            # App API returns `fc="0"`, `fn` (name), `fid` (folder's OWN 19-digit ID), `pid`/`cid` (parent!)
+            return {
+                "state": True,
+                "data": [
+                    {
+                        "fc": "0",
+                        "fn": "离线缓存",
+                        "fid": exact_cid_str,
+                        "pid": "0",
+                        "cid": "0",
+                    },
+                    {
+                        "fc": "1",
+                        "fn": "ignore-file.mkv",
+                        "fid": "9999999999999999991",
+                        "pid": "0",
+                    },
+                ],
+            }
+
+        async def clouddownload_task_add_url(self, payload: dict, async_: bool = True) -> dict:
+            submitted_wp_path_ids.append(int(payload["wp_path_id"]))
+            return {"state": True, "info_hash": "ab" * 20}
+
+    cfg = Settings(
+        database_url=f"sqlite+aiosqlite:///{tmp_path / 'cid19.db'}",
+        media_root=tmp_path / "media",
+        p115_cookies="UID=1",
+        p115_staging_cid=0,
+        p115_api_min_interval_ms=0,
+        enable_scheduler=False,
+    )
+    dl = P115Downloader(cfg, client=_AppDirClient())
+    app = create_app(cfg, p115_downloader=dl)
+
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            res = (await client.get("/api/p115/dirs", params={"cid": "0"})).json()
+            assert res["ok"] is True
+            assert res["parent_cid"] == "0"
+            assert res["dirs"] == [{"cid": exact_cid_str, "name": "离线缓存"}]
+
+            # Save the exact 19-digit string CID via PUT /api/settings
+            saved = (
+                await client.put(
+                    "/api/settings",
+                    json={"settings": {"p115_staging_cid": exact_cid_str}},
+                )
+            ).json()["settings"]
+            assert saved["p115_staging_cid"] == exact_cid_str
+            assert cfg.p115_staging_cid == exact_cid_int
+
+            # Submit offline task and confirm exact uncorrupted 19-digit wp_path_id reaches 115!
+            sub = (
+                await client.post(
+                    "/api/tasks/offline",
+                    json={"url": f"magnet:?xt=urn:btih:{'ab' * 20}", "bangumi_id": 400602},
+                )
+            ).json()
+            assert sub["status"] == TaskStatus.SUBMITTED.value
+            assert submitted_wp_path_ids == [exact_cid_int]
+
+

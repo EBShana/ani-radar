@@ -111,6 +111,40 @@ def _extract_info_hash_from_add_resp(resp: dict[str, Any]) -> str:
     return ""
 
 
+def _extract_entry_id(item: dict[str, Any]) -> str:
+    """Extract an entry's OWN id (file or folder) from 115 app API or web API.
+
+    - App API (`fn` or `fc` present): `fid` is always the entry's own ID (`cid`/`pid` is parent).
+    - Web API: files have `fid` as own ID (`cid` is parent); folders have `cid` as own ID (no `fid`).
+    """
+    if "fn" in item or "fc" in item:
+        candidates = (item.get("fid"), item.get("file_id"), item.get("cid"))
+    elif item.get("fid"):
+        candidates = (item.get("fid"), item.get("file_id"))
+    else:
+        candidates = (item.get("cid"), item.get("file_id"))
+    for raw in candidates:
+        if raw is not None and str(raw).strip():
+            return str(raw).strip()
+    return ""
+
+
+def _extract_dir_cid(item: dict[str, Any]) -> int | None:
+    """Extract a directory's OWN cid from either 115 app API (`fs_files_app`) or web API (`fs_files`).
+
+    - App API (`fn` or `fc` present): `fid` is the folder's own ID, whereas `pid`/`cid` is parent.
+    - Web API (no `fn`/`fc`): `cid` is the folder's own ID, `pid` is parent.
+    """
+    if "fn" in item or "fc" in item:
+        candidates = (item.get("fid"), item.get("file_id"), item.get("cid"))
+    else:
+        candidates = (item.get("cid"), item.get("fid"), item.get("file_id"))
+    for raw in candidates:
+        if raw is not None and str(raw).strip().isdigit():
+            return int(str(raw).strip())
+    return None
+
+
 def _extract_file_list(resp: dict[str, Any]) -> list[dict[str, Any]]:
     data = resp.get("data")
     if isinstance(data, list):
@@ -359,7 +393,7 @@ class P115Downloader(BaseDownloader):
         return {
             "ok": True,
             "auth_mode": self.settings.p115_auth_mode,
-            "staging_cid": self.settings.p115_staging_cid,
+            "staging_cid": str(self.settings.p115_staging_cid),
             "staging_relative_path": self.settings.p115_staging_relative_path,
             "user": resp.get("data", resp),
         }
@@ -377,14 +411,25 @@ class P115Downloader(BaseDownloader):
         if self.is_open_mode:
             resp = await self._call_115(
                 lambda: client.fs_files_open(
-                    {"cid": cid, "limit": limit, "show_dir": 1}, async_=True
+                    {"cid": cid, "limit": limit, "show_dir": 1, "o": "user_utime", "asc": 0},
+                    async_=True,
                 )
             )
         else:
-            # Prefer fs_files_app over webapi fs_files to reduce rate-limit risk
+            # Prefer fs_files_app over webapi fs_files to reduce rate-limit risk;
+            # sort newest-first (`user_utime` desc) so recently completed offline items appear first.
             resp = await self._call_115(
                 lambda: client.fs_files_app(
-                    {"cid": cid, "limit": limit, "show_dir": 1}, async_=True
+                    {
+                        "cid": cid,
+                        "limit": limit,
+                        "show_dir": 1,
+                        "cur": 1,
+                        "o": "user_utime",
+                        "asc": 0,
+                        "record_open_time": 0,
+                    },
+                    async_=True,
                 )
             )
         if not _is_115_ok(resp):
@@ -422,9 +467,9 @@ class P115Downloader(BaseDownloader):
             name = item.get("n") or item.get("fn") or item.get("file_name") or ""
             is_dir = ("fid" not in item and "cid" in item) or str(item.get("fc", "")) == "0"
             if name == folder_name and is_dir:
-                found_cid = item.get("cid") or item.get("fid") or item.get("file_id")
-                if found_cid is not None and str(found_cid).isdigit():
-                    return int(found_cid)
+                found_cid = _extract_dir_cid(item)
+                if found_cid is not None:
+                    return found_cid
 
         raise P115Error(
             f"在 115 父目录 cid={parent_cid} 下创建任务隔离目录 '{folder_name}' 失败: {_extract_115_error(resp)}"
@@ -478,17 +523,18 @@ class P115Downloader(BaseDownloader):
         )
 
     async def list_directories(self, parent_cid: int = 0, limit: int = 100) -> list[dict[str, Any]]:
-        """List child folders under `parent_cid` so users can pick `staging_cid`."""
+        """List child folders under `parent_cid` so users can pick `staging_cid`.
+        Returns `cid` as exact string to prevent JavaScript 53-bit integer precision loss on 19-digit 115 CIDs."""
         entries = await self._list_dir_entries(parent_cid, limit=limit, force_refresh=True)
         dirs: list[dict[str, Any]] = []
         for item in entries:
             is_dir = str(item.get("fc", "")) == "0" or ("fid" not in item and "cid" in item)
             if not is_dir:
                 continue
-            cid_val = item.get("cid") or item.get("fid") or item.get("file_id")
+            cid_int = _extract_dir_cid(item)
             name_val = item.get("fn") or item.get("n") or item.get("file_name") or ""
-            if cid_val is not None and str(cid_val).isdigit():
-                dirs.append({"cid": int(cid_val), "name": str(name_val)})
+            if cid_int is not None:
+                dirs.append({"cid": str(cid_int), "name": str(name_val)})
         return dirs
 
     async def _fetch_recent_offline_tasks(self, *, force_refresh: bool = False) -> list[dict[str, Any]]:
@@ -657,6 +703,18 @@ class P115Downloader(BaseDownloader):
                 )
 
             # Direct download into p115_staging_cid: resolve exact file/folder name via file_id or task_name
+            actual_wp_path_id = str(task_item.get("wp_path_id") or "").strip()
+            if (
+                actual_wp_path_id.isdigit()
+                and self.settings.p115_staging_cid > 0
+                and int(actual_wp_path_id) != self.settings.p115_staging_cid
+            ):
+                logger.warning(
+                    "115 offline task '%s' landed in wp_path_id=%s instead of configured p115_staging_cid=%s",
+                    task_name,
+                    actual_wp_path_id,
+                    self.settings.p115_staging_cid,
+                )
             target_fid = str(
                 task_item.get("file_id") or task_item.get("delete_file_id") or ""
             ).strip()
@@ -665,27 +723,37 @@ class P115Downloader(BaseDownloader):
             def _match_in_entries(items: list[dict[str, Any]]) -> str:
                 if target_fid and target_fid != "0":
                     for item in items:
-                        item_fid = str(
-                            item.get("cid") or item.get("fid") or item.get("file_id") or ""
-                        ).strip()
+                        item_fid = _extract_entry_id(item)
                         if item_fid == target_fid:
                             return str(
                                 item.get("fn") or item.get("n") or item.get("file_name") or ""
                             ).strip()
                 if task_name:
+                    task_stem = PurePosixPath(task_name).stem.lower()
                     for item in items:
                         nm = str(
                             item.get("fn") or item.get("n") or item.get("file_name") or ""
                         ).strip()
                         if nm == task_name:
                             return nm
+                    for item in items:
+                        nm = str(
+                            item.get("fn") or item.get("n") or item.get("file_name") or ""
+                        ).strip()
+                        if nm and PurePosixPath(nm).stem.lower() == task_stem:
+                            return nm
                 return ""
 
-            entries = await self._list_dir_entries(self.settings.p115_staging_cid, limit=200)
+            lookup_cid = (
+                self.settings.p115_staging_cid
+                if self.settings.p115_staging_cid > 0
+                else (int(actual_wp_path_id) if actual_wp_path_id.isdigit() else 0)
+            )
+            entries = await self._list_dir_entries(lookup_cid, limit=200)
             matched_name = _match_in_entries(entries)
             if not matched_name and self._dir_cache_ttl > 0:
                 entries = await self._list_dir_entries(
-                    self.settings.p115_staging_cid, limit=200, force_refresh=True
+                    lookup_cid, limit=200, force_refresh=True
                 )
                 matched_name = _match_in_entries(entries)
             if not matched_name:

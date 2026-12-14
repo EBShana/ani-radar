@@ -315,7 +315,7 @@ export interface DownloadTask {
 export interface AppSettingsData {
   media_root: string
   default_downloader_type: 'p115' | 'qbittorrent'
-  p115_staging_cid: number
+  p115_staging_cid: string
   p115_staging_relative_path: string
   p115_default_target_dir: string
   p115_default_transfer_mode: 'move' | 'hardlink'
@@ -870,18 +870,18 @@ export const api = {
     request<{
       ok: boolean
       auth_mode: string
-      staging_cid: number
+      staging_cid: string
       staging_relative_path: string
       user: Record<string, unknown>
     }>('/api/p115/test', { method: 'POST' }),
   updateP115Config: (body: Record<string, unknown>) =>
-    request<{ ok: boolean; staging_cid: number; staging_relative_path: string }>(
+    request<{ ok: boolean; staging_cid: string; staging_relative_path: string }>(
       '/api/p115/config',
       { method: 'POST', body: JSON.stringify(body) },
     ),
-  listP115Dirs: (cid = 0) =>
-    request<{ ok: boolean; parent_cid: number; dirs: Array<{ cid: number; name: string }> }>(
-      `/api/p115/dirs?cid=${cid}`,
+  listP115Dirs: (cid = '0') =>
+    request<{ ok: boolean; parent_cid: string; dirs: Array<{ cid: string; name: string }> }>(
+      `/api/p115/dirs?cid=${encodeURIComponent(String(cid || '0'))}`,
     ),
   createP115Qr: (app = 'alipaymini') =>
     request<{

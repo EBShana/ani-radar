@@ -97,9 +97,9 @@ export function SettingsPage({ onOpenPresets }: { onOpenPresets?: () => void }) 
   const [qrStatus, setQrStatus] = useState('')
   const [manualCookie, setManualCookie] = useState('')
   const [p115Status, setP115Status] = useState('')
-  const [dirs, setDirs] = useState<Array<{ cid: number; name: string }>>([])
-  const [dirTrail, setDirTrail] = useState<Array<{ cid: number; name: string }>>([
-    { cid: 0, name: '根目录' },
+  const [dirs, setDirs] = useState<Array<{ cid: string; name: string }>>([])
+  const [dirTrail, setDirTrail] = useState<Array<{ cid: string; name: string }>>([
+    { cid: '0', name: '根目录' },
   ])
 
   // Built-in Renamer / TMDB test state
@@ -238,12 +238,12 @@ export function SettingsPage({ onOpenPresets }: { onOpenPresets?: () => void }) 
     }
   }
 
-  async function handleBrowseDir(cid: number, name?: string) {
+  async function handleBrowseDir(cid: string, name?: string) {
     try {
       const res = await api.listP115Dirs(cid)
       setDirs(res.dirs)
-      if (cid === 0) {
-        setDirTrail([{ cid: 0, name: '根目录' }])
+      if (cid === '0' || !cid) {
+        setDirTrail([{ cid: '0', name: '根目录' }])
       } else if (name) {
         setDirTrail((prev) => {
           const idx = prev.findIndex((x) => x.cid === cid)
@@ -472,7 +472,7 @@ export function SettingsPage({ onOpenPresets }: { onOpenPresets?: () => void }) 
                 <FolderOpen className="h-5 w-5 text-emerald-400" /> 云端暂存目录与落盘策略
               </h2>
               <button
-                onClick={() => handleBrowseDir(0)}
+                onClick={() => handleBrowseDir('0')}
                 className="rounded-lg border border-slate-700 px-3 py-1 text-xs text-slate-200 hover:bg-slate-800"
               >
                 浏览 115 目录
@@ -525,10 +525,12 @@ export function SettingsPage({ onOpenPresets }: { onOpenPresets?: () => void }) 
               <label className="block">
                 <span className="text-xs text-slate-400">115 离线下载目录 CID（通过上方浏览选中，文件直接下载到此目录）</span>
                 <input
-                  type="number"
-                  value={form.p115_staging_cid}
-                  onChange={(e) => patch('p115_staging_cid', Number(e.target.value) || 0)}
-                  className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-white"
+                  type="text"
+                  inputMode="numeric"
+                  value={String(form.p115_staging_cid ?? '0')}
+                  onChange={(e) => patch('p115_staging_cid', e.target.value.replace(/\D+/g, ''))}
+                  placeholder="0（默认云下载）或 19 位目录 CID"
+                  className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 font-mono text-white"
                 />
               </label>
               <label className="block">

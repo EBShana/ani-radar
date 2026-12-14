@@ -199,7 +199,7 @@ def create_app(
                 scheduler.shutdown(wait=False)
             await db.dispose()
 
-    app = FastAPI(title=cfg.app_name, version="0.2.1", lifespan=lifespan)
+    app = FastAPI(title=cfg.app_name, version="0.2.2", lifespan=lifespan)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],

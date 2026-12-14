@@ -311,6 +311,12 @@ class TaskOrchestrator:
                     task.status = TaskStatus.WAITING_MOUNT
                     task.mount_stable_hits = 0
                     task.mount_last_signature = ""
+                    expected_abs = self.mount_checker.resolve_path(task.ingest_relative_path)
+                    task.renamer_message = (
+                        f"等待本地挂载盘可见：{expected_abs}"
+                        if not snap.exists
+                        else f"等待本地挂载盘文件就绪（当前 0 个文件）：{expected_abs}"
+                    )
                     await session.commit()
                     await session.refresh(task)
                     return task
@@ -323,6 +329,10 @@ class TaskOrchestrator:
 
                 if task.mount_stable_hits < self.settings.p115_mount_stable_checks:
                     task.status = TaskStatus.WAITING_MOUNT
+                    task.renamer_message = (
+                        f"挂载盘已检测到 {snap.file_count} 个文件，稳态校验 "
+                        f"{task.mount_stable_hits}/{self.settings.p115_mount_stable_checks}"
+                    )
                     await session.commit()
                     await session.refresh(task)
                     return task

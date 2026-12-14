@@ -569,7 +569,7 @@ async def test_settings_persistence_across_restart_and_custom_indexer_crud(tmp_p
                 json={
                     "settings": {
                         "media_root": str(tmp_path / "m2"),
-                        "p115_staging_cid": 1956504836899139039,
+                        "p115_staging_cid": "1956504836899139039",
                         "p115_poll_interval_seconds": 35,
                         "tmdb_api_key": "tmdb-k-123",
                         "renamer_default_conflict_policy": "skip",
@@ -583,7 +583,8 @@ async def test_settings_persistence_across_restart_and_custom_indexer_crud(tmp_p
             )
             assert put_resp.status_code == 200
             saved = put_resp.json()["settings"]
-            assert saved["p115_staging_cid"] == 1956504836899139039
+            assert saved["p115_staging_cid"] == "1956504836899139039"
+            assert cfg1.p115_staging_cid == 1956504836899139039
             assert saved["mikan_base_url"] == "https://mikanime.tv"
             assert saved["rss_auto_poll_enabled"] is False
 
@@ -605,7 +606,8 @@ async def test_settings_persistence_across_restart_and_custom_indexer_crud(tmp_p
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
             loaded = (await client.get("/api/settings")).json()["settings"]
             assert loaded["media_root"] == str(tmp_path / "m2")
-            assert loaded["p115_staging_cid"] == 1956504836899139039
+            assert loaded["p115_staging_cid"] == "1956504836899139039"
+            assert cfg2.p115_staging_cid == 1956504836899139039
             assert loaded["p115_poll_interval_seconds"] == 35
             assert loaded["tmdb_api_key"] == "tmdb-k-123"
             assert loaded["renamer_scraper_enabled"] is True
@@ -2213,7 +2215,7 @@ async def test_per_instance_bgm_user_agent_and_crawl_interval_floor(tmp_path: Pa
         async with db.session_factory() as session:
             await load_persisted_settings(session, cfg1)
         ua1 = cfg1.bgm_user_agent
-        assert ua1.startswith("Ani-Radar/0.2.1 (self-hosted; id-")
+        assert ua1.startswith("Ani-Radar/0.2.2 (self-hosted; id-")
         assert "EBShana" not in ua1
 
         # 2. Subsequent restart reloads the exact same persisted UA
@@ -2229,7 +2231,7 @@ async def test_per_instance_bgm_user_agent_and_crawl_interval_floor(tmp_path: Pa
                 cfg2,
                 {"bgm_user_agent": "   ", "bgm_cover_crawl_interval_seconds": 0.2},
             )
-        assert saved["bgm_user_agent"].startswith("Ani-Radar/0.2.1 (self-hosted; id-")
+        assert saved["bgm_user_agent"].startswith("Ani-Radar/0.2.2 (self-hosted; id-")
         assert saved["bgm_cover_crawl_interval_seconds"] == pytest.approx(0.8)
 
         # 4. Legacy EBShana default UA persisted in older DBs auto-migrates on load
@@ -2241,7 +2243,7 @@ async def test_per_instance_bgm_user_agent_and_crawl_interval_floor(tmp_path: Pa
         cfg3 = Settings(database_url=db_url, media_root=tmp_path, enable_scheduler=False)
         async with db.session_factory() as session:
             await load_persisted_settings(session, cfg3)
-        assert cfg3.bgm_user_agent.startswith("Ani-Radar/0.2.1 (self-hosted; id-")
+        assert cfg3.bgm_user_agent.startswith("Ani-Radar/0.2.2 (self-hosted; id-")
         assert "EBShana" not in cfg3.bgm_user_agent
     finally:
         await db.dispose()

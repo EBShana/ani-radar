@@ -44,7 +44,7 @@ async def update_p115_config(
     return {
         "ok": True,
         "auth_mode": settings.p115_auth_mode,
-        "staging_cid": settings.p115_staging_cid,
+        "staging_cid": str(settings.p115_staging_cid),
         "staging_relative_path": settings.p115_staging_relative_path,
     }
 
@@ -69,12 +69,16 @@ async def test_p115_connection(
 
 @router.get("/dirs")
 async def list_p115_dirs(
-    cid: int = Query(default=0, ge=0, description="父目录 CID，0 为网盘根目录"),
+    cid: str = Query(default="0", description="父目录 CID（字符串形式，0 为网盘根目录）"),
     downloader: P115Downloader = Depends(get_p115_downloader),
 ) -> dict[str, Any]:
+    raw_cid = (cid or "0").strip()
+    if not raw_cid.isdigit():
+        raise HTTPException(status_code=400, detail=f"无效的目录 CID: {cid}")
+    cid_int = int(raw_cid)
     try:
-        dirs = await downloader.list_directories(parent_cid=cid)
-        return {"ok": True, "parent_cid": cid, "dirs": dirs}
+        dirs = await downloader.list_directories(parent_cid=cid_int)
+        return {"ok": True, "parent_cid": str(cid_int), "dirs": dirs}
     except P115Error as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
