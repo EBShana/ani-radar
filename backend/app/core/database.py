@@ -52,12 +52,6 @@ class DatabaseManager:
                     await conn.execute(
                         text("ALTER TABLE download_tasks ADD COLUMN series_id INTEGER")
                     )
-                if "workflow_preset_id" not in col_names:
-                    await conn.execute(
-                        text(
-                            "ALTER TABLE download_tasks ADD COLUMN workflow_preset_id VARCHAR(64) DEFAULT ''"
-                        )
-                    )
                 if "subgroup" not in col_names:
                     await conn.execute(
                         text("ALTER TABLE download_tasks ADD COLUMN subgroup VARCHAR(128) DEFAULT ''")
@@ -104,6 +98,12 @@ class DatabaseManager:
                     await conn.execute(
                         text(
                             "ALTER TABLE download_tasks ADD COLUMN ingest_explicit_files JSON DEFAULT '[]'"
+                        )
+                    )
+                if "release_version" not in col_names:
+                    await conn.execute(
+                        text(
+                            "ALTER TABLE download_tasks ADD COLUMN release_version INTEGER DEFAULT 1"
                         )
                     )
 
@@ -193,6 +193,12 @@ class DatabaseManager:
                             "ALTER TABLE series_episodes ADD COLUMN qb_info_hash VARCHAR(128) DEFAULT ''"
                         )
                     )
+                if ep_col_names and "release_version" not in ep_col_names:
+                    await conn.execute(
+                        text(
+                            "ALTER TABLE series_episodes ADD COLUMN release_version INTEGER DEFAULT 1"
+                        )
+                    )
 
                 preset_cols = (
                     await conn.execute(text("PRAGMA table_info(subscription_presets)"))
@@ -256,6 +262,48 @@ class DatabaseManager:
                             "ALTER TABLE bd_upgrade_rules ADD COLUMN naming_preset_id VARCHAR(64) DEFAULT ''"
                         )
                     )
+                if bd_col_names and "workflow_preset_id" in bd_col_names:
+                    await conn.execute(
+                        text("ALTER TABLE bd_upgrade_rules DROP COLUMN workflow_preset_id")
+                    )
+
+                # Rebuild legacy `download_tasks` if obsolete NOT NULL columns (`group_id`,
+                # `workflow_preset_id`) or non-nullable `scrape` remain from pre-builtin-renamer DBs.
+                dt_info = (await conn.execute(text("PRAGMA table_info(download_tasks)"))).fetchall()
+                dt_by_name = {row[1]: row for row in dt_info}
+                needs_dt_rebuild = (
+                    "group_id" in dt_by_name
+                    or "workflow_preset_id" in dt_by_name
+                    or ("scrape" in dt_by_name and int(dt_by_name["scrape"][3]) == 1)
+                )
+                if needs_dt_rebuild:
+                    orm_dt_table = Base.metadata.tables["download_tasks"]
+                    common_cols = [c.name for c in orm_dt_table.columns if c.name in dt_by_name]
+                    old_indexes = (
+                        await conn.execute(
+                            text(
+                                "SELECT name FROM sqlite_master "
+                                "WHERE type='index' AND tbl_name='download_tasks' AND sql IS NOT NULL"
+                            )
+                        )
+                    ).fetchall()
+                    for (idx_name,) in old_indexes:
+                        await conn.execute(text(f'DROP INDEX IF EXISTS "{idx_name}"'))
+                    await conn.execute(
+                        text("ALTER TABLE download_tasks RENAME TO _download_tasks_legacy")
+                    )
+                    await conn.run_sync(
+                        lambda sync_conn: orm_dt_table.create(sync_conn, checkfirst=False)
+                    )
+                    if common_cols:
+                        col_csv = ", ".join(f'"{c}"' for c in common_cols)
+                        await conn.execute(
+                            text(
+                                f"INSERT INTO download_tasks ({col_csv}) "
+                                f"SELECT {col_csv} FROM _download_tasks_legacy"
+                            )
+                        )
+                    await conn.execute(text("DROP TABLE _download_tasks_legacy"))
                 # Clean up any orphaned series_episodes left over from before foreign_keys=ON
                 await conn.execute(
                     text("DELETE FROM series_episodes WHERE series_id NOT IN (SELECT id FROM series)")

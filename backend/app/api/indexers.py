@@ -231,6 +231,7 @@ async def grab_release_to_115(
         transfer_mode=series.transfer_mode if series else None,  # type: ignore[arg-type]
         subgroup=manual_subgroup,
         subgroup_tier=manual_tier,  # type: ignore[arg-type]
+        release_version=parsed_manual.version if parsed_manual else 1,
     )
     task = await orchestrator.create_and_submit(session, req)
 

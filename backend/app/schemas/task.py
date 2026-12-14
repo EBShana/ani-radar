@@ -32,9 +32,10 @@ class CreateOfflineTaskRequest(BaseModel):
     subgroup_tier: Literal["", "preferred", "fallback"] = Field(
         default="", description="字幕组层级：preferred(首选) / fallback(备选)"
     )
+    release_version: int = Field(default=1, ge=1, description="发布版本号：1=首版，2=v2 修正版")
     is_upgrade: bool = Field(default=False, description="是否为洗版替换任务")
-    upgrade_kind: Literal["", "subgroup", "bd"] = Field(
-        default="", description="洗版类型：subgroup(字幕组洗版) / bd(BD全集洗版)"
+    upgrade_kind: Literal["", "subgroup", "version", "bd"] = Field(
+        default="", description="洗版类型：subgroup(字幕组洗版) / version(v2修正版洗版) / bd(BD全集洗版)"
     )
     bd_subgroup_rank: int | None = Field(
         default=None, description="BD洗版目标发布组顺位（0为最高顺位，999为兜底）"
@@ -80,6 +81,7 @@ class DownloadTaskResponse(BaseModel):
     conflict_policy: str
     subgroup: str = ""
     subgroup_tier: str = ""
+    release_version: int = 1
     is_upgrade: bool = False
     upgrade_kind: str = ""
     bd_subgroup_rank: int | None = None

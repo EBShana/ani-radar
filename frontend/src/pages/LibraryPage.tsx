@@ -12,6 +12,8 @@ import {
   CloudDownload,
   Disc3,
   Edit3,
+  ExternalLink,
+  FileCheck2,
   Film,
   Filter,
   Globe,
@@ -195,7 +197,7 @@ export function LibraryPage({
   onOpenDiscover: () => void
 }) {
   const qc = useQueryClient()
-  const { toast } = useFeedback()
+  const { toast, confirmDialog } = useFeedback()
   const [localSelectedId, setLocalSelectedId] = useState<number | null>(selectedSeriesId ?? null)
   const selectedId = selectedSeriesId !== undefined ? selectedSeriesId : localSelectedId
   const setSelectedId = (id: number | null) => {
@@ -455,6 +457,66 @@ export function LibraryPage({
       qc.invalidateQueries({ queryKey: ['tasks'] })
     },
     onError: (e) => setGrabMsg(`补全失败: ${e instanceof Error ? e.message : String(e)}`),
+  })
+
+  const verifyAllFilesMut = useMutation({
+    mutationFn: (seriesIds?: number[]) => api.verifyAllSeriesFiles(seriesIds),
+    onSuccess: (res) => {
+      const skippedCount = Object.keys(res.skipped_roots || {}).length
+      setLibNotice(res.message)
+      if (skippedCount > 0) {
+        toast.info(res.message)
+      } else {
+        toast.success(res.message)
+      }
+      qc.invalidateQueries({ queryKey: ['series'] })
+      if (selectedId !== null) qc.invalidateQueries({ queryKey: ['series-detail', selectedId] })
+    },
+    onError: (e) => {
+      const msg = `校验库内文件失败: ${e instanceof Error ? e.message : String(e)}`
+      setLibNotice(msg)
+      toast.error(msg)
+    },
+  })
+
+  const verifyOneFilesMut = useMutation({
+    mutationFn: (seriesId: number) => api.verifySeriesFiles(seriesId),
+    onSuccess: (res) => {
+      setGrabMsg(res.message)
+      const skippedCount = Object.keys(res.skipped_roots || {}).length
+      if (skippedCount > 0) toast.info(res.message)
+      else toast.success(res.message)
+      qc.invalidateQueries({ queryKey: ['series-detail', selectedId] })
+      qc.invalidateQueries({ queryKey: ['series'] })
+    },
+    onError: (e) => {
+      const msg = `校验本地文件失败: ${e instanceof Error ? e.message : String(e)}`
+      setGrabMsg(msg)
+      toast.error(msg)
+    },
+  })
+
+  const resetEpisodeMut = useMutation({
+    mutationFn: ({
+      seriesId,
+      episodeId,
+      deleteFile,
+    }: {
+      seriesId: number
+      episodeId: number
+      deleteFile?: boolean
+    }) => api.resetSeriesEpisode(seriesId, episodeId, Boolean(deleteFile)),
+    onSuccess: (res) => {
+      setGrabMsg(res.message)
+      toast.success(res.message)
+      qc.invalidateQueries({ queryKey: ['series-detail', selectedId] })
+      qc.invalidateQueries({ queryKey: ['series'] })
+    },
+    onError: (e) => {
+      const msg = `重置剧集失败: ${e instanceof Error ? e.message : String(e)}`
+      setGrabMsg(msg)
+      toast.error(msg)
+    },
   })
 
   const toggleMonitorMut = useMutation({
@@ -1002,7 +1064,22 @@ export function LibraryPage({
           <div className="flex-1 space-y-3">
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div>
-                <h2 className="text-2xl font-bold text-white">{series.title}</h2>
+                <h2 className="text-2xl font-bold text-white">
+                  {series.bangumi_id ? (
+                    <a
+                      href={`https://bgm.tv/subject/${series.bangumi_id}`}
+                      target="_blank"
+                      rel="noreferrer"
+                      title="前往 Bangumi 查看条目"
+                      className="inline-flex items-center gap-2 transition hover:text-indigo-300"
+                    >
+                      <span>{series.title}</span>
+                      <ExternalLink className="h-4 w-4 shrink-0 text-slate-400" />
+                    </a>
+                  ) : (
+                    series.title
+                  )}
+                </h2>
                 {series.original_title && series.original_title !== series.title && (
                   <p className="text-sm text-slate-400">{series.original_title}</p>
                 )}
@@ -1088,6 +1165,12 @@ export function LibraryPage({
               })()}
             </div>
 
+            {series.summary && (
+              <p className="whitespace-pre-line rounded-xl bg-slate-950/70 p-3 text-xs leading-relaxed text-slate-300">
+                {series.summary}
+              </p>
+            )}
+
             {series.bd_upgrade_rule_id && (
               <div className="flex flex-wrap items-center gap-3 rounded-xl border border-fuchsia-500/20 bg-fuchsia-950/15 px-3 py-2 text-xs text-slate-300">
                 <span>
@@ -1142,6 +1225,15 @@ export function LibraryPage({
                   {searchMissingOneMut.isPending ? '正在补全缺失集...' : '搜索补全缺失剧集'}
                 </button>
               )}
+              <button
+                onClick={() => verifyOneFilesMut.mutate(series.id)}
+                disabled={verifyOneFilesMut.isPending}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/10 px-3.5 py-1.5 text-sm font-medium text-cyan-200 hover:bg-cyan-500/20 disabled:opacity-50"
+                title="按目录低 IO 校验已入库文件是否仍存在且非空，并清理孤立已推送状态与去重记录"
+              >
+                <FileCheck2 className="h-4 w-4" />
+                {verifyOneFilesMut.isPending ? '校验中...' : '校验本地文件'}
+              </button>
               {series.bd_upgrade_rule_id && (
                 <button
                   onClick={() => searchBdOneMut.mutate(series.id)}
@@ -1401,6 +1493,7 @@ export function LibraryPage({
                       {item.parsed.episode !== null && (
                         <span className="rounded bg-amber-500/20 px-2 py-0.5 text-amber-300">
                           EP {item.parsed.episode}
+                          {item.parsed.version && item.parsed.version > 1 ? ` v${item.parsed.version}` : ''}
                         </span>
                       )}
                       {item.parsed.is_batch && (
@@ -1466,24 +1559,56 @@ export function LibraryPage({
                         {ep.subgroup_tier === 'preferred' ? '首选' : '备选'} · {ep.subgroup}
                       </span>
                     )}
+                    {ep.release_version && ep.release_version > 1 && (
+                      <span className="rounded bg-cyan-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-cyan-300">
+                        v{ep.release_version}
+                      </span>
+                    )}
                   </div>
                   {ep.file_path && (
                     <p className="mt-0.5 truncate text-xs text-slate-500">{ep.file_path}</p>
                   )}
                 </div>
-                {ep.status === 'available' ? (
-                  <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-xs text-emerald-300">
-                    <CheckCircle2 className="h-3.5 w-3.5" /> 已入库
-                  </span>
-                ) : ep.status === 'grabbed' ? (
-                  <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-amber-500/15 px-2.5 py-0.5 text-xs text-amber-300">
-                    <Clock className="h-3.5 w-3.5" /> 已推送
-                  </span>
-                ) : (
-                  <span className="shrink-0 rounded-full bg-slate-800 px-2.5 py-0.5 text-xs text-slate-400">
-                    缺失
-                  </span>
-                )}
+                <div className="flex shrink-0 items-center gap-1.5">
+                  {ep.status === 'available' ? (
+                    <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-xs text-emerald-300">
+                      <CheckCircle2 className="h-3.5 w-3.5" /> 已入库
+                    </span>
+                  ) : ep.status === 'grabbed' ? (
+                    <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2.5 py-0.5 text-xs text-amber-300">
+                      <Clock className="h-3.5 w-3.5" /> 已推送
+                    </span>
+                  ) : (
+                    <span className="rounded-full bg-slate-800 px-2.5 py-0.5 text-xs text-slate-400">
+                      缺失
+                    </span>
+                  )}
+                  {(ep.status === 'available' || ep.status === 'grabbed') && (
+                    <button
+                      onClick={async () => {
+                        const code = `S${String(ep.season).padStart(2, '0')}E${String(ep.ep_number).padStart(2, '0')}`
+                        const ok = await confirmDialog({
+                          title: `重置 ${code} 为缺失状态？`,
+                          description:
+                            '将把该集恢复为缺失并清理对应的去重记录（不删除磁盘文件），以便重新搜索补全或换源。',
+                          confirmText: '确认重置',
+                        })
+                        if (ok) {
+                          resetEpisodeMut.mutate({
+                            seriesId: series.id,
+                            episodeId: ep.id,
+                            deleteFile: false,
+                          })
+                        }
+                      }}
+                      disabled={resetEpisodeMut.isPending}
+                      title="重置为缺失并清理去重记录，以便重新搜索补全"
+                      className="rounded-lg p-1 text-slate-500 transition hover:bg-slate-800 hover:text-amber-300 disabled:opacity-40"
+                    >
+                      <RotateCcw className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
               </div>
             ))}
           </div>
@@ -1504,6 +1629,21 @@ export function LibraryPage({
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          {list.length > 0 && !batchDeleteMode && (
+            <button
+              onClick={() => {
+                const targetIds =
+                  activeFilterChips.length > 0 ? filteredList.map((s) => s.id) : undefined
+                verifyAllFilesMut.mutate(targetIds)
+              }}
+              disabled={verifyAllFilesMut.isPending || filteredList.length === 0}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/10 px-3.5 py-2 text-xs font-medium text-cyan-200 hover:bg-cyan-500/20 disabled:opacity-50"
+              title="按目录聚合低 IO 校验库内已入库文件是否完好（带 115 掉挂载保护），丢失则自动重置为缺失并清理去重记录"
+            >
+              <FileCheck2 className="h-3.5 w-3.5" />
+              {verifyAllFilesMut.isPending ? '正在校验文件...' : '校验库内文件'}
+            </button>
+          )}
           {list.length > 0 && !batchDeleteMode && (
             <button
               onClick={() => {

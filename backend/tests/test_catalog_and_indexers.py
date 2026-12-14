@@ -1848,3 +1848,349 @@ async def test_subgroup_registry_alias_merging_pinyin_and_rss_harvesting(tmp_pat
                 assert "xcxr" in new_grp["initials"]
                 # Noise tag rejected
                 assert "1080P" not in names
+
+
+@pytest.mark.asyncio
+async def test_targeted_preferred_search_and_v2_revision_upgrade(tmp_path: Path) -> None:
+    """Verify:
+    1. parse_anime_title accurately extracts v2/v3 release revision numbers.
+    2. When general search misses earlier episodes of the preferred subgroup (crowded out by
+       other groups), targeted "<title> <preferred_subgroup>" follow-up finds them instead of
+       falling back to a fallback subgroup.
+    3. When both v1 and v2 exist, v2 is picked immediately; when v2 arrives later for an
+       already-grabbed preferred v1 episode, it triggers `upgrade_kind='version'`; fallback v2
+       NEVER downgrades an existing preferred v1 episode.
+    4. Series detail endpoint includes Bangumi `summary`.
+    """
+    p1 = parse_anime_title("[LoliHouse] 某暗部的少女共栖 - 06v2 [WebRip 1080p HEVC-10bit AAC]")
+    assert p1.episode == 6 and p1.version == 2
+    p2 = parse_anime_title("[喵萌奶茶屋][葬送的芙莉莲][01v3][1080p]")
+    assert p2.episode == 1 and p2.version == 3
+    p3 = parse_anime_title("[LoliHouse] 葬送的芙莉莲 S01E02v2 [1080p]")
+    assert p3.episode == 2 and p3.version == 2
+    p4 = parse_anime_title("[LoliHouse] 葬送的芙莉莲 - 01 [WebRip 1080p]")
+    assert p4.episode == 1 and p4.version == 1
+
+    media_root = tmp_path / "media"
+    media_root.mkdir()
+    archive_zip = _build_sample_archive_zip(tmp_path / "dump-v2.zip")
+
+    # General query only returns fallback for EP 01 and preferred (both v1 & v2!) for EP 02
+    general_rss = """<?xml version="1.0" encoding="utf-8"?>
+    <rss version="2.0"><channel><title>DMHY</title>
+      <item>
+        <title>[ANi] 葬送的芙莉莲 - 01 [1080P][WEB-DL][CHS]</title>
+        <link>https://share.dmhy.org/topics/view/801</link>
+        <enclosure url="magnet:?xt=urn:btih:1111111111111111111111111111111111111101" />
+      </item>
+      <item>
+        <title>[LoliHouse] 葬送的芙莉莲 - 02 [WebRip 1080p][简繁内封]</title>
+        <link>https://share.dmhy.org/topics/view/802</link>
+        <enclosure url="magnet:?xt=urn:btih:1111111111111111111111111111111111111102" />
+      </item>
+      <item>
+        <title>[LoliHouse] 葬送的芙莉莲 - 02v2 [WebRip 1080p][简繁内封]</title>
+        <link>https://share.dmhy.org/topics/view/803</link>
+        <enclosure url="magnet:?xt=urn:btih:1111111111111111111111111111111111111103" />
+      </item>
+    </channel></rss>"""
+
+    # Targeted "<title> LoliHouse" query finds LoliHouse EP 01 (v1) that fell off general results!
+    targeted_rss = """<?xml version="1.0" encoding="utf-8"?>
+    <rss version="2.0"><channel><title>DMHY</title>
+      <item>
+        <title>[LoliHouse] 葬送的芙莉莲 - 01 [WebRip 1080p][简繁内封]</title>
+        <link>https://share.dmhy.org/topics/view/804</link>
+        <enclosure url="magnet:?xt=urn:btih:1111111111111111111111111111111111111104" />
+      </item>
+      <item>
+        <title>[LoliHouse] 葬送的芙莉莲 - 02v2 [WebRip 1080p][简繁内封]</title>
+        <link>https://share.dmhy.org/topics/view/803</link>
+        <enclosure url="magnet:?xt=urn:btih:1111111111111111111111111111111111111103" />
+      </item>
+    </channel></rss>"""
+
+    # Later wave: ANi releases 01v2 (must NOT replace preferred LoliHouse 01!)
+    # and LoliHouse releases 01v2 (MUST trigger version upgrade!)
+    wave2_rss = """<?xml version="1.0" encoding="utf-8"?>
+    <rss version="2.0"><channel><title>DMHY</title>
+      <item>
+        <title>[ANi] 葬送的芙莉莲 - 01v2 [1080P][WEB-DL][CHS]</title>
+        <link>https://share.dmhy.org/topics/view/805</link>
+        <enclosure url="magnet:?xt=urn:btih:1111111111111111111111111111111111111105" />
+      </item>
+      <item>
+        <title>[LoliHouse] 葬送的芙莉莲 - 01v2 [WebRip 1080p][简繁内封]</title>
+        <link>https://share.dmhy.org/topics/view/806</link>
+        <enclosure url="magnet:?xt=urn:btih:1111111111111111111111111111111111111106" />
+      </item>
+    </channel></rss>"""
+
+    cfg = Settings(
+        database_url=f"sqlite+aiosqlite:///{tmp_path / 'v2.db'}",
+        media_root=media_root,
+        p115_auth_mode="cookie",
+        p115_cookies="UID=1",
+        p115_staging_cid=10000,
+        p115_check_mount_readiness=False,
+        enable_scheduler=False,
+    )
+    fake_115 = FakeP115Client()
+    downloader = P115Downloader(cfg, client=fake_115, task_list_cache_ttl=0.0)  # type: ignore[arg-type]
+
+    phase = {"wave": 1}
+
+    def dmhy_handler(request: httpx.Request) -> httpx.Response:
+        kw = request.url.params.get("keyword", "")
+        if phase["wave"] == 2:
+            return httpx.Response(200, text=wave2_rss)
+        if "LoliHouse" in kw:
+            return httpx.Response(200, text=targeted_rss)
+        return httpx.Response(200, text=general_rss)
+
+    with respx.mock(assert_all_called=False) as mock:
+        mock.get("https://share.dmhy.org/topics/rss/rss.xml").mock(side_effect=dmhy_handler)
+        app = create_app(
+            cfg,
+            p115_downloader=downloader,
+            renamer_engine=BuiltinRenamerEngine(cfg, meta_fetcher=fake_meta_fetcher),
+            bgm_api_client=BangumiApiClient(cfg),
+            archive_importer=BgmArchiveImporter(cfg),
+            indexer_manager=IndexerManager(cfg),
+        )
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                await client.post(
+                    "/api/catalog/sync-archive",
+                    params={"local_zip_path": str(archive_zip), "async_mode": False},
+                )
+                sub = (
+                    await client.post(
+                        "/api/series",
+                        json={
+                            "bangumi_id": 400602,
+                            "filter_rules": {
+                                "preferred_subgroups": ["LoliHouse"],
+                                "fallback_subgroups": ["ANi"],
+                                "channels": ["dmhy"],
+                            },
+                        },
+                    )
+                ).json()
+                sid = sub["id"]
+
+                # Detail endpoint returns Bangumi summary
+                detail0 = (await client.get(f"/api/series/{sid}")).json()
+                assert "打倒魔王" in detail0["series"]["summary"]
+
+                # Wave 1: missing search runs targeted LoliHouse follow-up!
+                # EP 01 gets LoliHouse v1 (NOT ANi fallback), EP 02 gets LoliHouse v2 directly!
+                res1 = (await client.post(f"/api/series/{sid}/search-missing")).json()
+                assert any("LoliHouse" in q for q in res1["searched_queries"])
+                grabbed_by_ep = {g["episode_key"]: g for g in res1["grabbed"]}
+                assert grabbed_by_ep[1]["subgroup"] == "LoliHouse"
+                assert grabbed_by_ep[1]["version"] == 1
+                assert grabbed_by_ep[2]["subgroup"] == "LoliHouse"
+                assert grabbed_by_ep[2]["version"] == 2
+
+                # Wave 2: LoliHouse 01v2 arrives -> triggers revision upgrade!
+                phase["wave"] = 2
+                res2 = (await client.post(f"/api/series/{sid}/search-missing")).json()
+                assert len(res2["grabbed"]) == 1
+                upg = res2["grabbed"][0]
+                assert upg["episode_key"] == 1
+                assert upg["subgroup"] == "LoliHouse"
+                assert upg["version"] == 2
+                assert upg["is_upgrade"] is True
+                assert upg["upgrade_kind"] == "version"
+
+                # Episode record now reflects release_version == 2
+                detail_after = (await client.get(f"/api/series/{sid}")).json()
+                ep1 = next(e for e in detail_after["episodes"] if e["ep_number"] == 1)
+                assert ep1["release_version"] == 2
+
+
+@pytest.mark.asyncio
+async def test_library_file_verification_mount_guard_episode_reset_and_task_delete(
+    tmp_path: Path,
+) -> None:
+    """Verify:
+    1. Mount-drop guard skips verification when target root is missing (never wipes library).
+    2. Manually deleted ingested file is detected via grouped scandir -> episode reset to
+       missing, SeenRelease cleared, intact episode preserved.
+    3. Single-episode reset endpoint resets status & clears SeenRelease.
+    4. Deleting a failed/non-done task reverts orphaned `grabbed` episodes back to `missing`.
+    """
+    media_root = tmp_path / "media"
+    media_root.mkdir()
+    archive_zip = _build_sample_archive_zip(tmp_path / "dump-verify.zip")
+
+    cfg = Settings(
+        database_url=f"sqlite+aiosqlite:///{tmp_path / 'verify.db'}",
+        media_root=media_root,
+        p115_staging_cid=10000,
+        p115_default_target_dir="115/library/anime",
+        enable_scheduler=False,
+    )
+    fake_115 = FakeP115Client()
+    downloader = P115Downloader(cfg, client=fake_115, task_list_cache_ttl=0.0)  # type: ignore[arg-type]
+
+    app = create_app(
+        cfg,
+        p115_downloader=downloader,
+        renamer_engine=BuiltinRenamerEngine(cfg, meta_fetcher=fake_meta_fetcher),
+        bgm_api_client=BangumiApiClient(cfg),
+        archive_importer=BgmArchiveImporter(cfg),
+        indexer_manager=IndexerManager(cfg),
+    )
+
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            await client.post(
+                "/api/catalog/sync-archive",
+                params={"local_zip_path": str(archive_zip), "async_mode": False},
+            )
+            sub = (await client.post("/api/series", json={"bangumi_id": 400602})).json()
+            sid = sub["id"]
+
+            # Seed EP 01 & EP 02 as available under 115/library/anime, EP 03 as grabbed
+            show_dir = media_root / "115" / "library" / "anime" / "葬送的芙莉莲 (2023)" / "Season 01"
+            ep1_file = show_dir / "葬送的芙莉莲 - S01E01.mkv"
+            ep2_file = show_dir / "葬送的芙莉莲 - S01E02.mkv"
+
+            async with app.state.db.session_factory() as db_sess:
+                from sqlalchemy import select as sa_select
+                from app.models.catalog import EpisodeStatus, SeenRelease, SeriesEpisode
+                from app.models.task import DownloadTask, TaskStatus
+
+                eps = list(
+                    (
+                        await db_sess.execute(
+                            sa_select(SeriesEpisode).where(SeriesEpisode.series_id == sid)
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                ep_map = {e.ep_number: e for e in eps}
+                ep_map[1].status = EpisodeStatus.AVAILABLE
+                ep_map[1].file_path = str(ep1_file)
+                ep_map[1].subgroup = "LoliHouse"
+                ep_map[1].subgroup_tier = "preferred"
+
+                ep_map[2].status = EpisodeStatus.AVAILABLE
+                ep_map[2].file_path = str(ep2_file)
+                ep_map[2].subgroup = "LoliHouse"
+                ep_map[2].subgroup_tier = "preferred"
+
+                # Failed task + grabbed EP 03 (if we had EP 03, use EP 02 later; here test EP 01/02)
+                db_sess.add(
+                    SeenRelease(
+                        guid="verify-ep1",
+                        info_hash="aa" * 20,
+                        indexer_name="dmhy",
+                        title="[LoliHouse] 葬送的芙莉莲 - 01 [1080p]",
+                        download_url="magnet:?xt=urn:btih:" + "aa" * 20,
+                        series_id=sid,
+                        task_id="task-ep1",
+                        grabbed=True,
+                    )
+                )
+                db_sess.add(
+                    SeenRelease(
+                        guid="verify-ep2",
+                        info_hash="bb" * 20,
+                        indexer_name="dmhy",
+                        title="[LoliHouse] 葬送的芙莉莲 - 02 [1080p]",
+                        download_url="magnet:?xt=urn:btih:" + "bb" * 20,
+                        series_id=sid,
+                        task_id="task-ep2",
+                        grabbed=True,
+                    )
+                )
+                await db_sess.commit()
+
+            # 1. Mount root does not exist yet -> verify-files MUST skip and NOT wipe episodes!
+            v0 = (await client.post("/api/series/verify-files")).json()
+            assert v0["missing_reset_count"] == 0
+            assert len(v0["skipped_roots"]) == 1
+            d0 = (await client.get(f"/api/series/{sid}")).json()
+            assert all(e["status"] == "available" for e in d0["episodes"] if e["ep_number"] in (1, 2))
+
+            # 2. Mount root exists with ONLY EP 02 on disk (EP 01 manually deleted!)
+            show_dir.mkdir(parents=True, exist_ok=True)
+            ep2_file.write_bytes(b"VALID_VIDEO_DATA")
+
+            v1 = (await client.post(f"/api/series/{sid}/verify-files")).json()
+            assert v1["missing_reset_count"] == 1
+            assert v1["cleared_seen_count"] == 1
+
+            d1 = (await client.get(f"/api/series/{sid}")).json()
+            ep1_after = next(e for e in d1["episodes"] if e["ep_number"] == 1)
+            ep2_after = next(e for e in d1["episodes"] if e["ep_number"] == 2)
+            assert ep1_after["status"] == "missing"
+            assert ep1_after["file_path"] == ""
+            assert ep2_after["status"] == "available"
+
+            # 3. Manual single-episode reset on EP 02
+            rst = (
+                await client.post(
+                    f"/api/series/{sid}/episodes/{ep2_after['id']}/reset",
+                    json={"delete_file": False},
+                )
+            ).json()
+            assert rst["ok"] is True
+            assert rst["cleared_seen_count"] == 1
+            assert ep2_file.exists()  # delete_file=False preserved file
+            d2 = (await client.get(f"/api/series/{sid}")).json()
+            assert next(e for e in d2["episodes"] if e["ep_number"] == 2)["status"] == "missing"
+
+            # 4. Deleting a failed task reverts its orphaned `grabbed` episode back to `missing`
+            async with app.state.db.session_factory() as db_sess:
+                from sqlalchemy import select as sa_select
+                from app.models.catalog import EpisodeStatus, SeenRelease, SeriesEpisode
+                from app.models.task import DownloadTask, TaskStatus
+
+                ep1_row = (
+                    await db_sess.execute(
+                        sa_select(SeriesEpisode).where(
+                            SeriesEpisode.series_id == sid, SeriesEpisode.ep_number == 1
+                        )
+                    )
+                ).scalar_one()
+                ep1_row.status = EpisodeStatus.GRABBED
+                ep1_row.subgroup = "LoliHouse"
+                db_sess.add(
+                    DownloadTask(
+                        id="task-failed-ep1",
+                        downloader_type="qbittorrent",
+                        source_url="magnet:?xt=urn:btih:" + "cc" * 20,
+                        source_title="[LoliHouse] 葬送的芙莉莲 - 01 [1080p]",
+                        series_id=sid,
+                        bangumi_id=400602,
+                        status=TaskStatus.FAILED,
+                    )
+                )
+                db_sess.add(
+                    SeenRelease(
+                        guid="failed-ep1",
+                        info_hash="cc" * 20,
+                        indexer_name="dmhy",
+                        title="[LoliHouse] 葬送的芙莉莲 - 01 [1080p]",
+                        download_url="magnet:?xt=urn:btih:" + "cc" * 20,
+                        series_id=sid,
+                        task_id="task-failed-ep1",
+                        grabbed=True,
+                    )
+                )
+                await db_sess.commit()
+
+            del_task_res = (await client.delete("/api/tasks/task-failed-ep1")).json()
+            assert del_task_res["reverted_episodes_count"] == 1
+            assert del_task_res["cleared_seen_count"] == 1
+            d3 = (await client.get(f"/api/series/{sid}")).json()
+            assert next(e for e in d3["episodes"] if e["ep_number"] == 1)["status"] == "missing"
+
+

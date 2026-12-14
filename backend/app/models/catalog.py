@@ -192,6 +192,7 @@ class SeriesEpisode(Base):
     subgroup: Mapped[str] = mapped_column(String(128), default="")
     subgroup_tier: Mapped[str] = mapped_column(String(16), default="")  # preferred | fallback | ""
     source_tier: Mapped[str] = mapped_column(String(16), default="")  # "" | web | bd
+    release_version: Mapped[int] = mapped_column(Integer, default=1)
     qb_info_hash: Mapped[str] = mapped_column(String(128), default="")
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, onupdate=utcnow

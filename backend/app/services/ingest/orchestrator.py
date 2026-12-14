@@ -176,6 +176,7 @@ class TaskOrchestrator:
             conflict_policy=req.conflict_policy or self.settings.renamer_default_conflict_policy,
             subgroup=req.subgroup,
             subgroup_tier=req.subgroup_tier,
+            release_version=max(1, int(req.release_version or 1)),
             is_upgrade=req.is_upgrade,
             upgrade_kind=req.upgrade_kind,
             bd_subgroup_rank=req.bd_subgroup_rank,

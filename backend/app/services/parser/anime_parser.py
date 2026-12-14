@@ -33,11 +33,15 @@ _SINGLE_VOL_RE = re.compile(
 
 # Single episode patterns (ordered from most explicit to general)
 _EP_PATTERNS = [
-    re.compile(r"\bS\d{1,2}E(\d{1,4})(?:v\d)?\b", re.IGNORECASE),
-    re.compile(r"第\s*(\d{1,4})\s*[话話集]"),
-    re.compile(r"(?:\bEP?|\s-\s)\s*(\d{1,4})(?:v\d)?(?:\b|[\s\[\【\(]|$)", re.IGNORECASE),
-    re.compile(r"[\[\【](\d{2,4})(?:v\d)?[\]\】]"),
+    re.compile(r"\bS\d{1,2}E(\d{1,4})(?:v(\d))?\b", re.IGNORECASE),
+    re.compile(r"第\s*(\d{1,4})\s*[话話集](?:\s*v(\d))?", re.IGNORECASE),
+    re.compile(r"(?:\bEP?|\s-\s)\s*(\d{1,4})(?:\s*v(\d))?(?:\b|[\s\[\【\(]|$)", re.IGNORECASE),
+    re.compile(r"[\[\【](\d{2,4})(?:\s*v(\d))?[\]\】]", re.IGNORECASE),
 ]
+_STANDALONE_VERSION_RE = re.compile(
+    r"(?:[\[\【\(]\s*v([2-9])\s*[\]\】\)]|\b(?:v|ver\.?)([2-9])\b)",
+    re.IGNORECASE,
+)
 
 _LANG_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("CHS", re.compile(r"(?:CHS|GB|SC|简日|简繁|简体|简中)", re.IGNORECASE)),
@@ -60,6 +64,7 @@ class ParsedRelease:
     episode_range: tuple[int, int] | None = None
     is_batch: bool = False
     is_special: bool = False
+    version: int = 1
 
 
 def parse_anime_title(title: str) -> ParsedRelease:
@@ -120,6 +125,7 @@ def parse_anime_title(title: str) -> ParsedRelease:
     episode_range: tuple[int, int] | None = None
     is_batch = False
     episode: int | None = None
+    version = 1
 
     m_range = _RANGE_RE.search(cleaned)
     if m_range:
@@ -142,7 +148,16 @@ def parse_anime_title(title: str) -> ParsedRelease:
                 val = int(m_ep.group(1))
                 if 0 <= val <= 2000:
                     episode = val
+                    if m_ep.lastindex and m_ep.lastindex >= 2 and m_ep.group(2):
+                        version = max(1, int(m_ep.group(2)))
                     break
+
+    if version == 1:
+        m_ver = _STANDALONE_VERSION_RE.search(cleaned)
+        if m_ver:
+            v_str = m_ver.group(1) or m_ver.group(2)
+            if v_str and v_str.isdigit():
+                version = max(1, int(v_str))
 
     return ParsedRelease(
         subgroup=subgroup,
@@ -155,6 +170,7 @@ def parse_anime_title(title: str) -> ParsedRelease:
         episode_range=episode_range,
         is_batch=is_batch,
         is_special=is_special,
+        version=version,
     )
 
 
@@ -289,6 +305,10 @@ def evaluate_release(
         score += 5
     if parsed.bit_depth == "10bit":
         score += 3
+    if parsed.version > 1:
+        v_bonus = min((parsed.version - 1) * 12, 36)
+        score += v_bonus
+        reasons.append(f"修正版 v{parsed.version} +{v_bonus}")
 
     return True, score, reasons
 

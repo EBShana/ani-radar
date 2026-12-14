@@ -9,6 +9,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Database,
+  ExternalLink,
   Filter,
   Globe,
   Image as ImageIcon,
@@ -1333,7 +1334,18 @@ export function DiscoverPage({
                     <div className="flex items-start justify-between gap-2">
                       <div>
                         <h3 className="text-xl font-bold text-white">
-                          {detailQuery.data.subject.name_cn || detailQuery.data.subject.name}
+                          <a
+                            href={`https://bgm.tv/subject/${detailQuery.data.subject.id}`}
+                            target="_blank"
+                            rel="noreferrer"
+                            title="前往 Bangumi 查看条目"
+                            className="inline-flex items-center gap-1.5 transition hover:text-indigo-300"
+                          >
+                            <span>
+                              {detailQuery.data.subject.name_cn || detailQuery.data.subject.name}
+                            </span>
+                            <ExternalLink className="h-4 w-4 shrink-0 text-slate-400" />
+                          </a>
                         </h3>
                         {detailQuery.data.subject.name !== detailQuery.data.subject.name_cn && (
                           <p className="text-xs text-slate-400">{detailQuery.data.subject.name}</p>

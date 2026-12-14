@@ -496,6 +496,7 @@ export function SearchPage() {
                   {item.parsed.episode !== null && (
                     <span className="rounded bg-amber-500/20 px-2 py-0.5 text-amber-300">
                       第 {item.parsed.episode} 话
+                      {item.parsed.version && item.parsed.version > 1 ? ` v${item.parsed.version}` : ''}
                     </span>
                   )}
                   <span className="text-slate-400">{formatBytes(item.size_bytes)}</span>

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import os
 import re
 import time
 from collections import Counter
@@ -26,13 +27,14 @@ from app.models.catalog import (
     SeriesEpisode,
     SubscriptionPreset,
 )
-from app.models.task import DownloadTask
+from app.models.task import TERMINAL_STATUSES, DownloadTask
 from app.services.catalog.archive_importer import _clean_studio, infer_region, upsert_fts_rows
 from app.services.catalog.bgm_api import BangumiApiClient
 from app.services.parser.anime_parser import parse_anime_title
 from app.services.renamer_engine.runtime_context import build_engine_settings, is_under
 from app.services.renamer_engine.throttle import (
     item_delay_ms as configured_item_delay_ms,
+    scan_dir_delay_ms as configured_scan_dir_delay_ms,
     should_throttle_paths,
     sleep_jitter_ms,
 )
@@ -1064,6 +1066,7 @@ class CatalogService:
             or parse_anime_title(task.source_title or "").source == "BDRip"
         )
         task_source_tier = "bd" if is_bd_task else "web"
+        task_release_version = max(1, int(getattr(task, "release_version", 1) or 1))
         new_qb_hash = (
             (task.info_hash or "").strip().lower()
             if task.downloader_type == "qbittorrent"
@@ -1097,6 +1100,7 @@ class CatalogService:
                     subgroup=task.subgroup or "",
                     subgroup_tier=task.subgroup_tier or "",
                     source_tier=task_source_tier,
+                    release_version=task_release_version,
                     qb_info_hash=new_qb_hash,
                 )
                 session.add(ep)
@@ -1114,6 +1118,7 @@ class CatalogService:
                     ep.subgroup_tier = task.subgroup_tier
                 if is_bd_task or not ep.source_tier:
                     ep.source_tier = task_source_tier
+                ep.release_version = task_release_version
                 if new_qb_hash:
                     ep.qb_info_hash = new_qb_hash
             updated += 1
@@ -1475,4 +1480,403 @@ class CatalogService:
             "deleted_files_count": total_deleted_files,
             "deleted_dirs_count": total_deleted_dirs,
             "file_errors": file_errors,
+        }
+
+    def _resolve_library_root_path(self, series: Series) -> Path:
+        raw = (
+            series.target_dir
+            or (
+                self.settings.qb_default_target_dir
+                if series.downloader_type == "qbittorrent"
+                else self.settings.p115_default_target_dir
+            )
+            or ""
+        ).strip()
+        if not raw:
+            return self.settings.media_root.expanduser().resolve()
+        cand = Path(raw)
+        if not cand.is_absolute():
+            cand = self.settings.media_root / raw.lstrip("/")
+        try:
+            return cand.expanduser().resolve()
+        except OSError:
+            return cand
+
+    def _scan_dir_throttle_delay_ms(self, *paths: Path) -> int:
+        engine_settings = build_engine_settings(self.settings)
+        configured = configured_scan_dir_delay_ms(engine_settings)
+        if should_throttle_paths(engine_settings, *paths):
+            return configured if configured > 0 else 150
+        if self._delete_throttle_delay_ms(*paths) > 0:
+            return configured if configured > 0 else 150
+        return 0
+
+    def _verify_files_on_disk_sync(
+        self,
+        *,
+        root_groups: dict[Path, list[tuple[int, Path]]],
+        allow_empty_root: bool,
+    ) -> tuple[set[int], dict[str, str]]:
+        """Low-IO grouped directory check with mount-drop protection.
+
+        - Verifies each library root directory exists (and for multi-series/115 mounts,
+          verifies it is non-empty so a temporary CloudDrive2/OpenList mount drop NEVER
+          resets the entire library).
+        - Groups episode files by parent directory and issues ONE `os.scandir()` per folder
+          with jittered throttling on 115 mounts instead of per-file `stat()` storms.
+        Returns `(missing_episode_ids, skipped_roots_reason_map)`.
+        """
+        missing_ep_ids: set[int] = set()
+        skipped_roots: dict[str, str] = {}
+
+        for root, ep_items in root_groups.items():
+            if not root.exists() or not root.is_dir():
+                skipped_roots[str(root)] = "目标媒体库根目录不存在，疑似网盘未挂载，已跳过校验"
+                continue
+
+            is_net_root = self._delete_throttle_delay_ms(root) > 0
+            try:
+                with os.scandir(root) as it:
+                    root_is_empty = next(it, None) is None
+            except OSError as exc:
+                skipped_roots[str(root)] = f"无法读取目标根目录（{exc}），已跳过校验"
+                continue
+
+            if root_is_empty and is_net_root and not allow_empty_root:
+                skipped_roots[str(root)] = (
+                    "115 目标库根目录为空，疑似挂载掉线，已自动跳过以防误重置；"
+                    "若确已手动清空，请进入单部动画页校验或重置"
+                )
+                continue
+
+            # Group by parent directory -> 1 scandir per Season folder
+            by_parent: dict[Path, list[tuple[int, str]]] = {}
+            for ep_id, vp in ep_items:
+                by_parent.setdefault(vp.parent, []).append((ep_id, vp.name))
+
+            dirs_scanned = 0
+            scan_delay = self._scan_dir_throttle_delay_ms(root)
+            for parent_dir, entries in by_parent.items():
+                if scan_delay > 0 and dirs_scanned > 0:
+                    sleep_jitter_ms(scan_delay)
+                dirs_scanned += 1
+
+                if not parent_dir.exists() or not parent_dir.is_dir():
+                    for ep_id, _ in entries:
+                        missing_ep_ids.add(ep_id)
+                    continue
+
+                present_files: dict[str, int] = {}
+                try:
+                    with os.scandir(parent_dir) as it:
+                        for dent in it:
+                            try:
+                                if dent.is_file(follow_symlinks=True):
+                                    present_files[dent.name] = dent.stat(follow_symlinks=True).st_size
+                            except OSError:
+                                continue
+                except OSError:
+                    # Transient read error on this folder: skip rather than false-positive reset
+                    continue
+
+                for ep_id, fname in entries:
+                    fsize = present_files.get(fname)
+                    if fsize is None or fsize <= 0:
+                        missing_ep_ids.add(ep_id)
+
+        return missing_ep_ids, skipped_roots
+
+    async def _clear_seen_releases_for_episodes(
+        self,
+        session: AsyncSession,
+        series_id: int,
+        reset_ep_numbers: set[int],
+        *,
+        extra_task_ids: set[str] | None = None,
+    ) -> int:
+        """Delete SeenRelease rows belonging to reset episodes or deleted/failed tasks so
+        subsequent missing-episode searches can re-grab them."""
+        if not reset_ep_numbers and not extra_task_ids:
+            return 0
+        rows = list(
+            (
+                await session.execute(
+                    select(SeenRelease).where(SeenRelease.series_id == series_id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        ids_to_delete: list[int] = []
+        for row in rows:
+            if extra_task_ids and row.task_id and row.task_id in extra_task_ids:
+                ids_to_delete.append(row.id)
+                continue
+            if reset_ep_numbers:
+                parsed = parse_anime_title(row.title or "")
+                if parsed.episode is not None and parsed.episode in reset_ep_numbers:
+                    ids_to_delete.append(row.id)
+                    continue
+                if parsed.is_batch:
+                    rng = parsed.episode_range
+                    if rng is None or any(rng[0] <= n <= rng[1] for n in reset_ep_numbers):
+                        ids_to_delete.append(row.id)
+        if not ids_to_delete:
+            return 0
+        res = await session.execute(delete(SeenRelease).where(SeenRelease.id.in_(ids_to_delete)))
+        return int(res.rowcount or 0)
+
+    async def _reconcile_series_metadata_after_reset(
+        self, session: AsyncSession, series: Series
+    ) -> None:
+        """Unlock `locked_subgroup` if zero preferred episodes remain, and re-enable BD polling
+        if a previously completed BD series lost all BD episodes."""
+        eps = list(
+            (
+                await session.execute(
+                    select(SeriesEpisode).where(
+                        SeriesEpisode.series_id == series.id,
+                        SeriesEpisode.ep_type == 0,
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        has_preferred = any(
+            e.status in (EpisodeStatus.AVAILABLE, EpisodeStatus.GRABBED)
+            and e.subgroup_tier == "preferred"
+            for e in eps
+        )
+        if series.locked_subgroup and not has_preferred:
+            series.locked_subgroup = ""
+
+        has_bd = any(
+            e.status == EpisodeStatus.AVAILABLE and e.source_tier == "bd" for e in eps
+        )
+        if (
+            series.bd_upgrade_rule_id
+            and series.subscribe_mode != "web_only"
+            and series.bd_status in ("completed", "upgradable")
+            and not has_bd
+        ):
+            series.bd_status = "searching"
+            series.bd_subgroup = ""
+            series.bd_subgroup_rank = None
+            series.bd_next_check_at = None
+
+    @staticmethod
+    def _reset_episode_fields(ep: SeriesEpisode) -> None:
+        ep.status = EpisodeStatus.MISSING
+        ep.file_path = ""
+        ep.renamer_operation_id = ""
+        ep.subgroup = ""
+        ep.subgroup_tier = ""
+        ep.source_tier = ""
+        ep.release_version = 1
+        ep.qb_info_hash = ""
+
+    async def verify_series_files(
+        self,
+        session: AsyncSession,
+        *,
+        series_ids: list[int] | None = None,
+        allow_empty_root: bool = False,
+    ) -> dict[str, Any]:
+        """Verify on-disk presence & integrity of ingested episodes AND reconcile orphaned
+        `grabbed` episodes whose download tasks no longer exist or already failed."""
+        stmt = select(Series).order_by(Series.id.asc())
+        if series_ids:
+            stmt = stmt.where(Series.id.in_(list(dict.fromkeys(series_ids))))
+        target_series = list((await session.execute(stmt)).scalars().all())
+        if not target_series:
+            return {
+                "ok": True,
+                "series_checked": 0,
+                "checked_episodes": 0,
+                "missing_reset_count": 0,
+                "orphan_grabbed_reset_count": 0,
+                "cleared_seen_count": 0,
+                "skipped_roots": {},
+                "message": "没有需要校验的动画",
+            }
+
+        sids = [s.id for s in target_series]
+        series_map = {s.id: s for s in target_series}
+
+        all_eps = list(
+            (
+                await session.execute(
+                    select(SeriesEpisode).where(
+                        SeriesEpisode.series_id.in_(sids),
+                        SeriesEpisode.status.in_((EpisodeStatus.AVAILABLE, EpisodeStatus.GRABBED)),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+
+        # Find active (non-terminal) tasks per series so live downloads are never mistaken as orphan grabbed
+        active_task_rows = (
+            await session.execute(
+                select(DownloadTask.series_id, DownloadTask.source_title).where(
+                    DownloadTask.series_id.in_(sids),
+                    DownloadTask.status.notin_([st.value for st in TERMINAL_STATUSES]),
+                )
+            )
+        ).all()
+        active_eps_by_series: dict[int, set[int] | None] = {}
+        for t_sid, t_title in active_task_rows:
+            if t_sid is None:
+                continue
+            p = parse_anime_title(t_title or "")
+            if p.is_batch or p.episode is None:
+                # Batch or untitled active task protects all grabbed episodes of this series
+                active_eps_by_series[t_sid] = None
+            elif active_eps_by_series.get(t_sid) is not None or t_sid not in active_eps_by_series:
+                cur_set = active_eps_by_series.setdefault(t_sid, set())
+                if cur_set is not None:
+                    cur_set.add(p.episode)
+
+        ep_by_id: dict[int, SeriesEpisode] = {}
+        root_groups: dict[Path, list[tuple[int, Path]]] = {}
+        unresolvable_missing_ids: set[int] = set()
+        orphan_grabbed_ids: set[int] = set()
+
+        for ep in all_eps:
+            ep_by_id[ep.id] = ep
+            s = series_map[ep.series_id]
+            if ep.status == EpisodeStatus.AVAILABLE:
+                if not ep.file_path:
+                    unresolvable_missing_ids.add(ep.id)
+                    continue
+                vp = self._resolve_media_file_path(ep.file_path)
+                if vp is None:
+                    # Fallback direct path resolution if file_path was stored absolute
+                    cand = Path(ep.file_path)
+                    vp = cand if cand.is_absolute() else (self.settings.media_root / ep.file_path.lstrip("/"))
+                lib_root = self._resolve_library_root_path(s)
+                root_groups.setdefault(lib_root, []).append((ep.id, vp))
+            elif ep.status == EpisodeStatus.GRABBED:
+                # Check if an active task still covers this grabbed episode
+                if ep.series_id in active_eps_by_series:
+                    covered = active_eps_by_series[ep.series_id]
+                    if covered is None or ep.ep_number in covered:
+                        continue
+                # No active task covers it: if it has a file_path verify it, else it's an orphan grabbed ep
+                if ep.file_path:
+                    vp = self._resolve_media_file_path(ep.file_path)
+                    if vp is not None:
+                        lib_root = self._resolve_library_root_path(s)
+                        root_groups.setdefault(lib_root, []).append((ep.id, vp))
+                        continue
+                orphan_grabbed_ids.add(ep.id)
+
+        disk_missing_ids: set[int] = set()
+        skipped_roots: dict[str, str] = {}
+        if root_groups:
+            disk_missing_ids, skipped_roots = await asyncio.to_thread(
+                self._verify_files_on_disk_sync,
+                root_groups=root_groups,
+                allow_empty_root=allow_empty_root,
+            )
+
+        all_missing_available_ids = unresolvable_missing_ids | {
+            eid for eid in disk_missing_ids if ep_by_id[eid].status == EpisodeStatus.AVAILABLE
+        }
+        all_orphan_grabbed_ids = orphan_grabbed_ids | {
+            eid for eid in disk_missing_ids if ep_by_id[eid].status == EpisodeStatus.GRABBED
+        }
+
+        reset_eps_by_series: dict[int, set[int]] = {}
+        for eid in all_missing_available_ids | all_orphan_grabbed_ids:
+            ep = ep_by_id[eid]
+            self._reset_episode_fields(ep)
+            reset_eps_by_series.setdefault(ep.series_id, set()).add(ep.ep_number)
+
+        cleared_seen = 0
+        for sid, ep_nums in reset_eps_by_series.items():
+            cleared_seen += await self._clear_seen_releases_for_episodes(session, sid, ep_nums)
+            await self._reconcile_series_metadata_after_reset(session, series_map[sid])
+
+        await session.commit()
+
+        missing_cnt = len(all_missing_available_ids)
+        orphan_cnt = len(all_orphan_grabbed_ids)
+        total_reset = missing_cnt + orphan_cnt
+        parts = [f"文件校验完成：共检查 {len(target_series)} 部动画（{len(all_eps)} 集）"]
+        if total_reset > 0:
+            detail_bits = []
+            if missing_cnt:
+                detail_bits.append(f"{missing_cnt} 集已入库文件缺失")
+            if orphan_cnt:
+                detail_bits.append(f"{orphan_cnt} 集孤立已推送任务")
+            parts.append(f"已重置 {'、'.join(detail_bits)} 为缺失")
+            if cleared_seen:
+                parts.append(f"清理 {cleared_seen} 条旧去重记录")
+        elif skipped_roots:
+            parts.append(f"跳过 {len(skipped_roots)} 个不可达/空根目录（防掉盘保护）")
+        else:
+            parts.append("全部已入库文件完好正常")
+
+        return {
+            "ok": True,
+            "series_checked": len(target_series),
+            "checked_episodes": len(all_eps),
+            "missing_reset_count": missing_cnt,
+            "orphan_grabbed_reset_count": orphan_cnt,
+            "cleared_seen_count": cleared_seen,
+            "skipped_roots": skipped_roots,
+            "message": "，".join(parts),
+        }
+
+    async def reset_series_episode(
+        self,
+        session: AsyncSession,
+        series_id: int,
+        episode_id: int,
+        *,
+        delete_file: bool = False,
+    ) -> dict[str, Any]:
+        """Reset a single episode back to `missing`, clearing its SeenRelease dedup entries
+        and optionally deleting its local video + sidecar files."""
+        series = await session.get(Series, series_id)
+        if series is None:
+            raise ValueError(f"未找到订阅动画 {series_id}")
+        ep = await session.get(SeriesEpisode, episode_id)
+        if ep is None or ep.series_id != series_id:
+            raise ValueError(f"未找到剧集 {episode_id}")
+
+        deleted_files_count = 0
+        file_errors: list[str] = []
+        if delete_file and ep.file_path:
+            df, _dd, errs = await asyncio.to_thread(
+                self._delete_ingested_files_for_series,
+                [ep.file_path],
+                series.target_dir,
+            )
+            deleted_files_count = df
+            file_errors = errs
+
+        ep_num = ep.ep_number
+        self._reset_episode_fields(ep)
+        cleared_seen = await self._clear_seen_releases_for_episodes(session, series_id, {ep_num})
+        await self._reconcile_series_metadata_after_reset(session, series)
+        await session.commit()
+
+        msg = f"已将 S{ep.season:02d}E{ep_num:02d} 重置为缺失状态"
+        if deleted_files_count > 0:
+            msg += f"，同时删除 {deleted_files_count} 个本地文件"
+        if cleared_seen > 0:
+            msg += f"，并清理 {cleared_seen} 条旧去重记录"
+        return {
+            "ok": True,
+            "series_id": series_id,
+            "episode_id": episode_id,
+            "ep_number": ep_num,
+            "deleted_files_count": deleted_files_count,
+            "cleared_seen_count": cleared_seen,
+            "file_errors": file_errors,
+            "message": msg,
         }

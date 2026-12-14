@@ -255,6 +255,21 @@ async def search_missing_all_series(
     )
 
 
+@router.post("/verify-files")
+async def verify_all_series_files(
+    body: dict[str, Any] | None = None,
+    session: AsyncSession = Depends(get_db_session),
+    catalog: CatalogService = Depends(get_catalog_service),
+) -> dict[str, Any]:
+    """Verify on-disk files for all (or specified) subscribed series with mount-drop protection."""
+    series_ids: list[int] | None = None
+    if body and isinstance(body.get("series_ids"), list) and body["series_ids"]:
+        series_ids = [int(x) for x in body["series_ids"]]
+    return await catalog.verify_series_files(
+        session, series_ids=series_ids, allow_empty_root=False
+    )
+
+
 def _attach_bgm_meta(data: dict[str, Any], bgm: BgmSubject | None) -> dict[str, Any]:
     if bgm is not None:
         if not data.get("cover_url") and bgm.cover_url and bgm.cover_url != "__none__":
@@ -262,6 +277,7 @@ def _attach_bgm_meta(data: dict[str, Any], bgm: BgmSubject | None) -> dict[str, 
         data["region"] = bgm.region or ""
         data["platform"] = bgm.platform or ""
         data["studio"] = bgm.studio or ""
+        data["summary"] = bgm.summary or ""
         data["tags"] = list(bgm.tags or [])
         data["score"] = float(bgm.score or 0.0)
         data["rank"] = int(bgm.rank or 0)
@@ -465,8 +481,41 @@ async def search_missing_single_series(
         raise HTTPException(status_code=404, detail=f"未找到订阅番剧 {series_id}")
     channel_list = [c.strip().lower() for c in channels.split(",") if c.strip()] or None
     return await poller.search_missing_for_series(
-        session, series, channels=channel_list, dry_run=dry_run
+        session, series, channels=channel_list, dry_run=dry_run, check_revisions=True
     )
+
+
+@router.post("/{series_id}/verify-files")
+async def verify_single_series_files(
+    series_id: int,
+    session: AsyncSession = Depends(get_db_session),
+    catalog: CatalogService = Depends(get_catalog_service),
+) -> dict[str, Any]:
+    """Verify on-disk files & orphan grabbed states for one subscribed series."""
+    series = await session.get(Series, series_id)
+    if series is None:
+        raise HTTPException(status_code=404, detail=f"未找到订阅动画 {series_id}")
+    return await catalog.verify_series_files(
+        session, series_ids=[series_id], allow_empty_root=True
+    )
+
+
+@router.post("/{series_id}/episodes/{episode_id}/reset")
+async def reset_single_series_episode(
+    series_id: int,
+    episode_id: int,
+    body: dict[str, Any] | None = None,
+    session: AsyncSession = Depends(get_db_session),
+    catalog: CatalogService = Depends(get_catalog_service),
+) -> dict[str, Any]:
+    """Manually reset one episode back to missing (clearing its SeenRelease dedup entries)."""
+    delete_file = bool((body or {}).get("delete_file", False))
+    try:
+        return await catalog.reset_series_episode(
+            session, series_id, episode_id, delete_file=delete_file
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 @router.post("/{series_id}/search-bd")

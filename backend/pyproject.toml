@@ -1,7 +1,7 @@
 [project]
 name = "ani-radar-backend"
-version = "0.1.0"
-description = "Ani-Radar backend - Anime library manager with 115 offline download and Anime Renamer integration"
+version = "0.2.0"
+description = "Ani-Radar - All-in-one anime library manager with Bangumi catalog, Mikan/DMHY/Nyaa aggregation, 115 & qBittorrent downloaders, and built-in renamer/scraper engine"
 requires-python = ">=3.12"
 dependencies = [
     "fastapi>=0.115.0",

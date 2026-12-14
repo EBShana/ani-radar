@@ -99,6 +99,7 @@ class ReleaseItem:
                 else None,
                 "is_batch": self.parsed.is_batch,
                 "is_special": self.parsed.is_special,
+                "version": self.parsed.version,
             },
             "accepted": self.accepted,
             "score": self.score,

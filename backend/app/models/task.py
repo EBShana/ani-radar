@@ -79,8 +79,9 @@ class DownloadTask(Base):
     # Two-tier subgroup & BD upgrade tracking
     subgroup: Mapped[str] = mapped_column(String(128), default="")
     subgroup_tier: Mapped[str] = mapped_column(String(16), default="")
+    release_version: Mapped[int] = mapped_column(Integer, default=1)
     is_upgrade: Mapped[bool] = mapped_column(Boolean, default=False)
-    upgrade_kind: Mapped[str] = mapped_column(String(16), default="")  # "" | "subgroup" | "bd"
+    upgrade_kind: Mapped[str] = mapped_column(String(16), default="")  # "" | "subgroup" | "version" | "bd"
     bd_subgroup_rank: Mapped[int | None] = mapped_column(Integer, nullable=True)
     replaces_file_paths: Mapped[list[str]] = mapped_column(JSON, default=list)
     replaces_qb_hashes: Mapped[list[str]] = mapped_column(JSON, default=list)

@@ -1,6 +1,8 @@
 services:
   ani-radar:
-    build: .
+    image: ebshana/ani-radar:latest
+    # 如需本地源码构建，请注释上面 image 并取消注释下面 build: .
+    # build: .
     container_name: ani-radar
     restart: unless-stopped
     ports:
@@ -8,34 +10,11 @@ services:
     environment:
       - TZ=Asia/Shanghai
       - ANI_RADAR_MEDIA_ROOT=/media
-      # 115 staging folder CID (e.g. 云下载 CID) and corresponding path under /media
-      - ANI_RADAR_P115_STAGING_CID=${ANI_RADAR_P115_STAGING_CID:-0}
-      - ANI_RADAR_P115_STAGING_RELATIVE_PATH=${ANI_RADAR_P115_STAGING_RELATIVE_PATH:-115/云下载}
-      - ANI_RADAR_P115_DEFAULT_TARGET_DIR=${ANI_RADAR_P115_DEFAULT_TARGET_DIR:-115/library/anime}
-      - ANI_RADAR_P115_DEFAULT_TRANSFER_MODE=move
-      # Anime Renamer integration (same Docker network)
-      - ANI_RADAR_ANIME_RENAMER_BASE_URL=http://anime-renamer:8080/api
-      - ANI_RADAR_ANIME_RENAMER_API_KEY=${ANI_RADAR_ANIME_RENAMER_API_KEY:-}
-      - ANI_RADAR_WEBHOOK_BASE_URL=http://ani-radar:8000
+      # 其余所有模块配置（115 扫码/路径/月配额、qBittorrent、TMDB/Bangumi、规则预设等）
+      # 均可直接在 Web UI「系统设置中心」中修改并持久化到 /app/data/ani_radar.db
     volumes:
+      # 持久化数据库、115 Cookie、Bangumi 离线归档包
       - ./data:/app/data
-      # Share the exact same /media mount view as Anime Renamer (with CloudDrive2/OpenList rslave propagation)
+      # 媒体根目录：若包含 115 CloudDrive2/OpenList FUSE 挂载点，请务必保留 :rslave 传播；
+      # 若使用 qBittorrent 硬链接保种，下载目录与目标动画库须位于同一挂载卷下。
       - ${HOST_MEDIA_DIR:-/mnt/media}:/media:rslave
-    networks:
-      - anime-net
-
-  # Example Anime Renamer service on the same Docker network & /media mount
-  # Uncomment or connect to your existing anime-renamer container via external network `anime-net`
-  # anime-renamer:
-  #   image: anime-renamer:latest
-  #   container_name: anime-renamer
-  #   ports:
-  #     - "8080:8080"
-  #   volumes:
-  #     - ${HOST_MEDIA_DIR:-/mnt/media}:/media:rslave
-  #   networks:
-  #     - anime-net
-
-networks:
-  anime-net:
-    name: anime-net

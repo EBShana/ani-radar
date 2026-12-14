@@ -133,6 +133,7 @@ class SeriesEpisodeResponse(BaseModel):
     subgroup: str = ""
     subgroup_tier: str = ""
     source_tier: str = ""
+    release_version: int = 1
     qb_info_hash: str = ""
 
 
@@ -174,6 +175,7 @@ class SeriesResponse(BaseModel):
     region: str = ""
     platform: str = ""
     studio: str = ""
+    summary: str = ""
     tags: list[str] = Field(default_factory=list)
     score: float = 0.0
     rank: int = 0

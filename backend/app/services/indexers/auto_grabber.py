@@ -22,6 +22,7 @@ from app.services.parser.anime_parser import (
     match_subgroup_tier,
     parse_anime_title,
 )
+from app.services.parser.subgroups import subgroup_matches_configured
 
 logger = logging.getLogger(__name__)
 
@@ -82,6 +83,7 @@ class _ScoredCandidate:
     subgroup: str
     rank_idx: int
     score: int
+    version: int = 1
 
 
 @dataclass(slots=True)
@@ -90,6 +92,8 @@ class _SelectedWinner:
     cand: _ScoredCandidate
     is_upgrade: bool
     replaces_file_paths: list[str]
+    upgrade_kind: str = ""  # "" | "subgroup" | "version"
+    replaces_qb_hashes: list[str] | None = None
 
 
 def _tier_weight(tier: str) -> int:
@@ -109,14 +113,28 @@ def _stored_tier(tier: str) -> str:
 
 
 def _is_better_candidate(a: _ScoredCandidate, b: _ScoredCandidate | None) -> bool:
-    """Preferred > configured fallback > any fallback; within same tier, higher score wins."""
+    """Preferred > configured fallback > any fallback.
+    Within the same subgroup (or both preferred), higher revision version (v2 > v1) ALWAYS wins;
+    otherwise higher score wins (with version as tie-breaker)."""
     if b is None:
         return True
     tier_a = _tier_weight(a.tier)
     tier_b = _tier_weight(b.tier)
     if tier_a != tier_b:
         return tier_a > tier_b
-    return a.score > b.score
+    same_group = (
+        (a.tier == "preferred" and b.tier == "preferred")
+        or (
+            bool(a.subgroup)
+            and bool(b.subgroup)
+            and subgroup_matches_configured(a.subgroup, b.subgroup)
+        )
+    )
+    if same_group and a.version != b.version:
+        return a.version > b.version
+    if a.score != b.score:
+        return a.score > b.score
+    return a.version > b.version
 
 
 class AutoRssPoller:
@@ -194,8 +212,10 @@ class AutoRssPoller:
         has_ep_records: bool,
         seen_guids: set[str],
         seen_hashes: set[str],
+        existing_eps: dict[int, SeriesEpisode] | None = None,
     ) -> tuple[list[_SelectedWinner], str, int]:
-        """Evaluate candidates with preferred-source locking & fallback->preferred upgrade selection.
+        """Evaluate candidates with preferred-source locking, fallback->preferred upgrades,
+        and v2/v3 revision upgrades.
 
         Returns `(winners, newly_locked_subgroup, checked_count)`.
         """
@@ -241,6 +261,7 @@ class AutoRssPoller:
                     subgroup=matched_grp or parsed.subgroup,
                     rank_idx=rank_idx,
                     score=score,
+                    version=max(1, int(parsed.version or 1)),
                 )
             )
 
@@ -272,12 +293,35 @@ class AutoRssPoller:
                     subgroup=matched_grp or (cand.item.parsed.subgroup if cand.item.parsed else ""),
                     rank_idx=rank_idx,
                     score=cand.score,
+                    version=cand.version,
                 )
             pool.append(cand)
 
-        best_single: dict[int, tuple[_ScoredCandidate, bool, list[str]]] = {}
-        best_batch: tuple[_ScoredCandidate, bool, list[str]] | None = None
-        best_movie: tuple[_ScoredCandidate, bool, list[str]] | None = None
+        def _can_revision_upgrade(cand: _ScoredCandidate, existing_ep: SeriesEpisode | None) -> bool:
+            if existing_ep is None:
+                return False
+            if existing_ep.status not in (EpisodeStatus.AVAILABLE, EpisodeStatus.GRABBED):
+                return False
+            if existing_ep.source_tier == "bd":
+                return False
+            cur_ver = max(1, int(getattr(existing_ep, "release_version", 1) or 1))
+            if cand.version <= cur_ver:
+                return False
+            # Never downgrade from preferred to a fallback group just for v2
+            if existing_ep.subgroup_tier == "preferred":
+                return cand.tier == "preferred"
+            # For fallback episodes, allow preferred OR same fallback subgroup v2
+            if cand.tier == "preferred":
+                return True
+            if existing_ep.subgroup and cand.subgroup:
+                return subgroup_matches_configured(cand.subgroup, existing_ep.subgroup)
+            return False
+
+        # tuple: (cand, is_upgrade, upgrade_kind, replaces_file_paths, replaces_qb_hashes)
+        best_single: dict[int, tuple[_ScoredCandidate, bool, str, list[str], list[str]]] = {}
+        best_batch: tuple[_ScoredCandidate, bool, str, list[str], list[str]] | None = None
+        best_movie: tuple[_ScoredCandidate, bool, str, list[str], list[str]] | None = None
+        ep_lookup = existing_eps or {}
 
         for cand in pool:
             parsed = cand.item.parsed
@@ -291,34 +335,57 @@ class AutoRssPoller:
                     continue
                 is_upg = can_upgrade_batch
                 replaces: list[str] = []
+                rep_qb: list[str] = []
                 if is_upg:
                     rng = parsed.episode_range
                     for ep_n, old_ep in upgradeable_eps.items():
                         if rng is None or (rng[0] <= ep_n <= rng[1]):
                             if old_ep.file_path:
                                 replaces.append(old_ep.file_path)
+                            if old_ep.qb_info_hash:
+                                rep_qb.append(old_ep.qb_info_hash)
                 if best_batch is None or _is_better_candidate(cand, best_batch[0]):
-                    best_batch = (cand, is_upg, replaces)
+                    best_batch = (cand, is_upg, "subgroup" if is_upg else "", replaces, rep_qb)
             elif parsed.episode is not None:
                 ep_num = parsed.episode
                 is_missing = (ep_num in missing_eps) or (not has_ep_records)
                 old_upg_ep = upgradeable_eps.get(ep_num)
-                is_upgrade = (not is_missing) and (old_upg_ep is not None) and (cand.tier == "preferred")
+                existing_ep = ep_lookup.get(ep_num)
+                is_subgroup_upgrade = (not is_missing) and (old_upg_ep is not None) and (cand.tier == "preferred")
+                is_version_upgrade = (
+                    (not is_missing)
+                    and (not is_subgroup_upgrade)
+                    and _can_revision_upgrade(cand, existing_ep)
+                )
+                is_upgrade = is_subgroup_upgrade or is_version_upgrade
                 if not is_missing and not is_upgrade:
                     continue
-                replaces = [old_upg_ep.file_path] if (is_upgrade and old_upg_ep and old_upg_ep.file_path) else []
+                target_old = old_upg_ep if is_subgroup_upgrade else (existing_ep if is_version_upgrade else None)
+                upg_kind = "subgroup" if is_subgroup_upgrade else ("version" if is_version_upgrade else "")
+                replaces = [target_old.file_path] if (target_old and target_old.file_path) else []
+                rep_qb = [target_old.qb_info_hash] if (target_old and target_old.qb_info_hash) else []
                 prev = best_single.get(ep_num)
                 if prev is None or _is_better_candidate(cand, prev[0]):
-                    best_single[ep_num] = (cand, is_upgrade, replaces)
+                    best_single[ep_num] = (cand, is_upgrade, upg_kind, replaces, rep_qb)
             elif series.media_type == "movie":
                 is_missing = bool(missing_eps) or (not has_ep_records)
                 old_upg_ep = upgradeable_eps.get(1)
-                is_upgrade = (not is_missing) and (old_upg_ep is not None) and (cand.tier == "preferred")
+                existing_ep = ep_lookup.get(1)
+                is_subgroup_upgrade = (not is_missing) and (old_upg_ep is not None) and (cand.tier == "preferred")
+                is_version_upgrade = (
+                    (not is_missing)
+                    and (not is_subgroup_upgrade)
+                    and _can_revision_upgrade(cand, existing_ep)
+                )
+                is_upgrade = is_subgroup_upgrade or is_version_upgrade
                 if not is_missing and not is_upgrade:
                     continue
-                replaces = [old_upg_ep.file_path] if (is_upgrade and old_upg_ep and old_upg_ep.file_path) else []
+                target_old = old_upg_ep if is_subgroup_upgrade else (existing_ep if is_version_upgrade else None)
+                upg_kind = "subgroup" if is_subgroup_upgrade else ("version" if is_version_upgrade else "")
+                replaces = [target_old.file_path] if (target_old and target_old.file_path) else []
+                rep_qb = [target_old.qb_info_hash] if (target_old and target_old.qb_info_hash) else []
                 if best_movie is None or _is_better_candidate(cand, best_movie[0]):
-                    best_movie = (cand, is_upgrade, replaces)
+                    best_movie = (cand, is_upgrade, upg_kind, replaces, rep_qb)
 
         winners: list[_SelectedWinner] = []
         uncovered_missing = missing_eps - set(best_single.keys()) if has_ep_records else set()
@@ -334,13 +401,15 @@ class AutoRssPoller:
             )
         )
         if use_batch and best_batch is not None:
-            b_cand, b_upg, b_replaces = best_batch
+            b_cand, b_upg, b_kind, b_replaces, b_qb = best_batch
             winners.append(
                 _SelectedWinner(
                     ep_key="batch",
                     cand=b_cand,
                     is_upgrade=b_upg,
                     replaces_file_paths=b_replaces,
+                    upgrade_kind=b_kind,
+                    replaces_qb_hashes=b_qb,
                 )
             )
             rng = b_cand.item.parsed.episode_range if b_cand.item.parsed else None
@@ -348,34 +417,40 @@ class AutoRssPoller:
                 for ep_num in sorted(best_single.keys()):
                     if rng[0] <= ep_num <= rng[1]:
                         continue
-                    s_cand, s_upg, s_rep = best_single[ep_num]
+                    s_cand, s_upg, s_kind, s_rep, s_qb = best_single[ep_num]
                     winners.append(
                         _SelectedWinner(
                             ep_key=ep_num,
                             cand=s_cand,
                             is_upgrade=s_upg,
                             replaces_file_paths=s_rep,
+                            upgrade_kind=s_kind,
+                            replaces_qb_hashes=s_qb,
                         )
                     )
         else:
             for ep_num in sorted(best_single.keys()):
-                s_cand, s_upg, s_rep = best_single[ep_num]
+                s_cand, s_upg, s_kind, s_rep, s_qb = best_single[ep_num]
                 winners.append(
                     _SelectedWinner(
                         ep_key=ep_num,
                         cand=s_cand,
                         is_upgrade=s_upg,
                         replaces_file_paths=s_rep,
+                        upgrade_kind=s_kind,
+                        replaces_qb_hashes=s_qb,
                     )
                 )
             if not winners and best_movie is not None:
-                m_cand, m_upg, m_rep = best_movie
+                m_cand, m_upg, m_kind, m_rep, m_qb = best_movie
                 winners.append(
                     _SelectedWinner(
                         ep_key="movie",
                         cand=m_cand,
                         is_upgrade=m_upg,
                         replaces_file_paths=m_rep,
+                        upgrade_kind=m_kind,
+                        replaces_qb_hashes=m_qb,
                     )
                 )
 
@@ -398,6 +473,7 @@ class AutoRssPoller:
         errors: dict[str, str],
     ) -> list[dict[str, Any]]:
         grabbed_summary: list[dict[str, Any]] = []
+        series_id = series.id
 
         if newly_locked_subgroup and not dry_run and not series.locked_subgroup:
             series.locked_subgroup = newly_locked_subgroup
@@ -416,7 +492,9 @@ class AutoRssPoller:
                         "score": w.cand.score,
                         "subgroup": w.cand.subgroup,
                         "subgroup_tier": persisted_tier,
+                        "version": w.cand.version,
                         "is_upgrade": w.is_upgrade,
+                        "upgrade_kind": w.upgrade_kind,
                         "dry_run": True,
                     }
                 )
@@ -444,8 +522,12 @@ class AutoRssPoller:
                     conflict_policy="overwrite" if w.is_upgrade else "",
                     subgroup=w.cand.subgroup,
                     subgroup_tier=persisted_tier,  # type: ignore[arg-type]
+                    release_version=w.cand.version,
                     is_upgrade=w.is_upgrade,
+                    upgrade_kind=w.upgrade_kind,  # type: ignore[arg-type]
                     replaces_file_paths=w.replaces_file_paths,
+                    replaces_qb_hashes=list(w.replaces_qb_hashes or []),
+                    delete_old_qb_torrents=bool(w.is_upgrade and w.replaces_qb_hashes),
                 )
                 task = await self.orchestrator.create_and_submit(session, req)
 
@@ -465,9 +547,11 @@ class AutoRssPoller:
                             ep_row.status = EpisodeStatus.GRABBED
                             ep_row.subgroup = w.cand.subgroup
                             ep_row.subgroup_tier = persisted_tier
+                            ep_row.release_version = max(1, w.cand.version)
                         elif w.is_upgrade and ep_row.status == EpisodeStatus.GRABBED:
                             ep_row.subgroup = w.cand.subgroup
                             ep_row.subgroup_tier = persisted_tier
+                            ep_row.release_version = max(1, w.cand.version)
 
                 stmt = sqlite_insert(SeenRelease).values(
                     {
@@ -503,16 +587,19 @@ class AutoRssPoller:
                         "score": w.cand.score,
                         "subgroup": w.cand.subgroup,
                         "subgroup_tier": persisted_tier,
+                        "version": w.cand.version,
                         "is_upgrade": w.is_upgrade,
+                        "upgrade_kind": w.upgrade_kind,
                         "task_id": task.id,
                         "task_status": str(task.status),
                     }
                 )
             except Exception as exc:
+                await session.rollback()
                 logger.warning(
-                    "Grab failed for series %s ep=%s: %s", series.id, w.ep_key, exc
+                    "Grab failed for series %s ep=%s: %s", series_id, w.ep_key, exc
                 )
-                errors[f"series:{series.id}:ep:{w.ep_key}"] = str(exc)
+                errors[f"series:{series_id}:ep:{w.ep_key}"] = str(exc)
 
         return grabbed_summary
 
@@ -565,7 +652,7 @@ class AutoRssPoller:
 
         # 2. Match candidates per monitored series (handles both missing & fallback->preferred upgrade)
         for s in monitored:
-            _, missing_eps, upgradeable_eps, has_ep_records = await self._load_series_episode_state(
+            ep_map, missing_eps, upgradeable_eps, has_ep_records = await self._load_series_episode_state(
                 session, s, aired_only=False
             )
             candidates: list[ReleaseItem] = []
@@ -573,7 +660,7 @@ class AutoRssPoller:
                 try:
                     mikan = self.indexer_manager.builtin.get("mikan")
                     if isinstance(mikan, MikanIndexer):
-                        candidates.extend(await mikan.fetch_bangumi(s.mikan_bangumi_id, limit=30))
+                        candidates.extend(await mikan.fetch_bangumi(s.mikan_bangumi_id, limit=50))
                 except Exception as exc:
                     errors[f"mikan:{s.mikan_bangumi_id}"] = str(exc)
 
@@ -592,6 +679,7 @@ class AutoRssPoller:
                 has_ep_records=has_ep_records,
                 seen_guids=seen_guids,
                 seen_hashes=seen_hashes,
+                existing_eps=ep_map,
             )
             checked_count += checked
             if not winners:
@@ -625,9 +713,11 @@ class AutoRssPoller:
         dry_run: bool = False,
         seen_guids: set[str] | None = None,
         seen_hashes: set[str] | None = None,
+        check_revisions: bool = False,
     ) -> dict[str, Any]:
         """Actively query indexers by keyword for a single series to find and grab
-        all aired missing episodes AND upgrade any fallback episodes to the locked preferred subgroup."""
+        all aired missing episodes, upgrade fallback episodes to the locked preferred subgroup,
+        and upgrade v1 episodes when v2/v3 revisions are published."""
         if series.subscribe_mode == "bd_only":
             return {
                 "series_id": series.id,
@@ -642,11 +732,15 @@ class AutoRssPoller:
                 "skipped_reason": "该作品设为「老番仅等 BD 全集」，已跳过 WEB 单集搜索（请使用 BD 洗版搜索）",
             }
         today_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-        _, aired_missing, upgradeable_eps, has_ep_records = await self._load_series_episode_state(
+        ep_map, aired_missing, upgradeable_eps, has_ep_records = await self._load_series_episode_state(
             session, series, aired_only=True
         )
+        has_web_eps_for_rev = any(
+            ep.status in (EpisodeStatus.AVAILABLE, EpisodeStatus.GRABBED) and ep.source_tier != "bd"
+            for ep in ep_map.values()
+        )
 
-        if has_ep_records and not aired_missing and not upgradeable_eps:
+        if has_ep_records and not aired_missing and not upgradeable_eps and not (check_revisions and has_web_eps_for_rev):
             return {
                 "series_id": series.id,
                 "series_title": series.title,
@@ -704,7 +798,7 @@ class AutoRssPoller:
             try:
                 mikan = self.indexer_manager.builtin.get("mikan")
                 if isinstance(mikan, MikanIndexer):
-                    candidates.extend(await mikan.fetch_bangumi(series.mikan_bangumi_id, limit=50))
+                    candidates.extend(await mikan.fetch_bangumi(series.mikan_bangumi_id, limit=100))
                     searched_queries.append(f"mikan_id:{series.mikan_bangumi_id}")
             except Exception as exc:
                 errors[f"mikan:{series.mikan_bangumi_id}"] = str(exc)
@@ -713,17 +807,48 @@ class AutoRssPoller:
         seen_cand_guids: set[str] = {c.guid for c in candidates if c.guid}
         target_eps = aired_missing | set(upgradeable_eps.keys())
 
-        for idx, kw in enumerate(queries):
-            if idx > 0 and candidates and target_eps:
-                covered_eps = set()
-                for c in candidates:
-                    p = parse_anime_title(c.title)
-                    if p.episode is not None:
-                        covered_eps.add(p.episode)
-                if target_eps.issubset(covered_eps):
-                    break
+        pref_groups_cfg = [
+            str(g).strip()
+            for g in ((series.filter_rules or {}).get("preferred_subgroups") or [])
+            if str(g).strip()
+        ]
+        current_locked = (series.locked_subgroup or "").strip()
+        has_pref_rules = bool(current_locked or pref_groups_cfg)
+
+        def _inspect_coverage(items: list[ReleaseItem]) -> tuple[set[int], set[int], str]:
+            """Return (all_accepted_eps, preferred_eps_for_top_group, top_preferred_group_found)."""
+            all_eps: set[int] = set()
+            pref_eps_by_grp: dict[str, tuple[int, set[int]]] = {}
+            for c in items:
+                p = parse_anime_title(c.title)
+                if p.episode is None:
+                    continue
+                ok, _, _ = evaluate_release(
+                    c.title,
+                    p,
+                    series.filter_rules,
+                    size_bytes=c.size_bytes,
+                    locked_subgroup=current_locked,
+                )
+                if not ok:
+                    continue
+                all_eps.add(p.episode)
+                tier, grp, rank_idx = match_subgroup_tier(
+                    p.subgroup, series.filter_rules, locked_subgroup=current_locked
+                )
+                if tier == "preferred":
+                    gkey = grp or p.subgroup
+                    if gkey not in pref_eps_by_grp:
+                        pref_eps_by_grp[gkey] = (rank_idx, set())
+                    pref_eps_by_grp[gkey][1].add(p.episode)
+            if pref_eps_by_grp:
+                best_grp = min(pref_eps_by_grp.items(), key=lambda kv: kv[1][0])[0]
+                return all_eps, pref_eps_by_grp[best_grp][1], best_grp
+            return all_eps, set(), ""
+
+        async def _run_query(kw: str) -> None:
             res = await self.indexer_manager.search_all(
-                kw, channels=selected_channels, limit_per_channel=30
+                kw, channels=selected_channels, limit_per_channel=100
             )
             searched_queries.append(kw)
             for ch_name, err_msg in (res.get("errors") or {}).items():
@@ -735,6 +860,39 @@ class AutoRssPoller:
                     seen_cand_guids.add(item.guid)
                 candidates.append(item)
 
+        for idx, kw in enumerate(queries):
+            if idx > 0 and candidates and target_eps:
+                all_cov, pref_cov, _ = _inspect_coverage(candidates)
+                if has_pref_rules:
+                    if target_eps.issubset(pref_cov):
+                        break
+                elif target_eps.issubset(all_cov):
+                    break
+            await _run_query(kw)
+
+        # Targeted preferred-subgroup follow-up search:
+        # Popular anime often have 60-200+ torrents across many groups, pushing earlier episodes
+        # (e.g. EP 01-05) of the preferred subgroup off the general RSS feed window.
+        # Querying "<title> <preferred_subgroup>" retrieves the full episode list of that group!
+        if has_pref_rules and queries and (target_eps or (check_revisions and current_locked)):
+            _, pref_cov, top_pref_found = _inspect_coverage(candidates)
+            if (not target_eps) or (not target_eps.issubset(pref_cov)):
+                primary_kw = queries[0]
+                if current_locked:
+                    targeted_groups = [current_locked]
+                elif top_pref_found:
+                    targeted_groups = [top_pref_found]
+                else:
+                    targeted_groups = pref_groups_cfg[:2]
+                for grp in targeted_groups:
+                    sub_q = f"{primary_kw} {grp}".strip()
+                    if sub_q in searched_queries:
+                        continue
+                    await _run_query(sub_q)
+                    _, pref_cov_after, found_after = _inspect_coverage(candidates)
+                    if target_eps.issubset(pref_cov_after) or (not top_pref_found and found_after):
+                        break
+
         winners, newly_locked, checked_count = self._select_winners(
             series,
             candidates,
@@ -743,6 +901,7 @@ class AutoRssPoller:
             has_ep_records=has_ep_records,
             seen_guids=seen_guids,
             seen_hashes=seen_hashes,
+            existing_eps=ep_map,
         )
         grabbed_summary = await self._commit_winners(
             session,

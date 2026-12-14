@@ -84,6 +84,7 @@ export interface SeriesEpisode {
   subgroup?: string
   subgroup_tier?: 'preferred' | 'fallback' | ''
   source_tier?: 'web' | 'bd' | ''
+  release_version?: number
   qb_info_hash?: string
 }
 
@@ -125,6 +126,7 @@ export interface SeriesItem {
   region?: string
   platform?: string
   studio?: string
+  summary?: string
   tags?: string[]
   score?: number
   rank?: number
@@ -167,6 +169,7 @@ export interface ReleaseItem {
     episode_range: [number, number] | null
     is_batch: boolean
     is_special: boolean
+    version?: number
   }
   accepted: boolean
   score: number
@@ -492,7 +495,17 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     ...init,
   })
   const text = await resp.text()
-  const data = text ? JSON.parse(text) : null
+  let data: any = null
+  if (text) {
+    try {
+      data = JSON.parse(text)
+    } catch {
+      if (!resp.ok) {
+        throw new Error(`HTTP ${resp.status}: ${text.slice(0, 200)}`)
+      }
+      throw new Error(`服务端返回非 JSON 响应: ${text.slice(0, 200)}`)
+    }
+  }
   if (!resp.ok) {
     throw new Error(data?.detail || data?.message || `HTTP ${resp.status}`)
   }
@@ -689,6 +702,45 @@ export const api = {
       errors: Record<string, string>
       skipped_reason?: string
     }>(`/api/series/${id}/search-missing?dry_run=${dryRun}`, { method: 'POST' }),
+  verifyAllSeriesFiles: (seriesIds?: number[]) =>
+    request<{
+      ok: boolean
+      series_checked: number
+      checked_episodes: number
+      missing_reset_count: number
+      orphan_grabbed_reset_count: number
+      cleared_seen_count: number
+      skipped_roots: Record<string, string>
+      message: string
+    }>('/api/series/verify-files', {
+      method: 'POST',
+      body: JSON.stringify(seriesIds && seriesIds.length > 0 ? { series_ids: seriesIds } : {}),
+    }),
+  verifySeriesFiles: (id: number) =>
+    request<{
+      ok: boolean
+      series_checked: number
+      checked_episodes: number
+      missing_reset_count: number
+      orphan_grabbed_reset_count: number
+      cleared_seen_count: number
+      skipped_roots: Record<string, string>
+      message: string
+    }>(`/api/series/${id}/verify-files`, { method: 'POST' }),
+  resetSeriesEpisode: (seriesId: number, episodeId: number, deleteFile = false) =>
+    request<{
+      ok: boolean
+      series_id: number
+      episode_id: number
+      ep_number: number
+      deleted_files_count: number
+      cleared_seen_count: number
+      file_errors: string[]
+      message: string
+    }>(`/api/series/${seriesId}/episodes/${episodeId}/reset`, {
+      method: 'POST',
+      body: JSON.stringify({ delete_file: deleteFile }),
+    }),
   searchMissingAllSeries: (seriesIds?: number[], dryRun = false) =>
     request<{
       ok: boolean
@@ -756,10 +808,20 @@ export const api = {
   pollTask: (id: string) => request<DownloadTask>(`/api/tasks/${id}/poll`, { method: 'POST' }),
   retryTask: (id: string) => request<DownloadTask>(`/api/tasks/${id}/retry`, { method: 'POST' }),
   cleanupTasks: (scope: 'done' | 'failed' | 'terminal' = 'done') =>
-    request<{ ok: boolean; scope: string; deleted_count: number }>(
-      `/api/tasks/cleanup?scope=${scope}`,
-      { method: 'DELETE' },
-    ),
+    request<{
+      ok: boolean
+      scope: string
+      deleted_count: number
+      reverted_episodes_count?: number
+      cleared_seen_count?: number
+    }>(`/api/tasks/cleanup?scope=${scope}`, { method: 'DELETE' }),
+  deleteTask: (taskId: string) =>
+    request<{
+      ok: boolean
+      task_id: string
+      reverted_episodes_count?: number
+      cleared_seen_count?: number
+    }>(`/api/tasks/${encodeURIComponent(taskId)}`, { method: 'DELETE' }),
   retryAllFailedTasks: () =>
     request<{
       ok: boolean

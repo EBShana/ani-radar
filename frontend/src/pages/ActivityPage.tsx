@@ -164,10 +164,32 @@ export function ActivityPage({
   const cleanupMut = useMutation({
     mutationFn: api.cleanupTasks,
     onSuccess: (res) => {
-      toast.success(`已清理 ${res.deleted_count} 条历史任务记录`)
+      const extras: string[] = []
+      if (res.reverted_episodes_count) extras.push(`回退 ${res.reverted_episodes_count} 集孤立已推送为缺失`)
+      if (res.cleared_seen_count) extras.push(`清理 ${res.cleared_seen_count} 条去重记录`)
+      toast.success(
+        `已清理 ${res.deleted_count} 条历史任务记录` +
+          (extras.length > 0 ? `（${extras.join('，')}）` : ''),
+      )
       qc.invalidateQueries({ queryKey: ['tasks'] })
+      qc.invalidateQueries({ queryKey: ['series'] })
     },
     onError: (e) => toast.error(`清理失败: ${e instanceof Error ? e.message : String(e)}`),
+  })
+
+  const deleteTaskMut = useMutation({
+    mutationFn: api.deleteTask,
+    onSuccess: (res) => {
+      const extras: string[] = []
+      if (res.reverted_episodes_count) extras.push(`回退 ${res.reverted_episodes_count} 集为缺失`)
+      if (res.cleared_seen_count) extras.push(`清理 ${res.cleared_seen_count} 条去重记录`)
+      toast.success(
+        `已删除任务 ${res.task_id}` + (extras.length > 0 ? `（${extras.join('，')}）` : ''),
+      )
+      qc.invalidateQueries({ queryKey: ['tasks'] })
+      qc.invalidateQueries({ queryKey: ['series'] })
+    },
+    onError: (e) => toast.error(`删除任务失败: ${e instanceof Error ? e.message : String(e)}`),
   })
 
   const tasks = tasksQuery.data || []
@@ -364,7 +386,11 @@ export function ActivityPage({
                             }`}
                           >
                             {isBdUpgrade && <Disc3 className="h-3 w-3" />}
-                            {isBdUpgrade ? 'BD 全集洗版' : '字幕组洗版'}
+                            {isBdUpgrade
+                              ? 'BD 全集洗版'
+                              : task.upgrade_kind === 'version'
+                                ? 'v2 修正版洗版'
+                                : '字幕组洗版'}
                           </span>
                         )}
                         {task.subgroup && (
@@ -417,6 +443,25 @@ export function ActivityPage({
                           <RotateCcw className="h-3.5 w-3.5" /> 撤销入库
                         </button>
                       )}
+                      <button
+                        onClick={async () => {
+                          const ok = await confirmDialog({
+                            title: `删除任务记录 ${task.id}？`,
+                            description:
+                              task.status === 'done'
+                                ? '仅删除该条历史记录，不影响已入库文件与动画库状态。'
+                                : '将删除任务记录，并自动清理其去重记录与未入库的孤立「已推送」状态，方便重新补全。',
+                            confirmText: '确认删除',
+                            danger: true,
+                          })
+                          if (ok) deleteTaskMut.mutate(task.id)
+                        }}
+                        disabled={deleteTaskMut.isPending}
+                        title="删除任务记录"
+                        className="inline-flex items-center gap-1 rounded-lg border border-slate-700/80 px-2 py-1 text-xs text-slate-400 hover:border-rose-500/40 hover:bg-rose-500/10 hover:text-rose-300 disabled:opacity-50"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
                     </div>
                   </div>
 
