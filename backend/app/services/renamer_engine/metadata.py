@@ -1,16 +1,17 @@
 """元数据查询：TMDB（主）与 Bangumi（辅助找作品名）。
 
-只用标准库 urllib，避免为一次 HTTP 查询引入额外依赖。
-所有函数都是同步的，FastAPI 会把同步路由放进线程池执行。
+使用 httpx 同步客户端（支持 HTTP / HTTPS / SOCKS5 代理，并兼容容器环境变量代理），
+FastAPI 会把同步路由放进线程池执行。
 """
 
 from __future__ import annotations
 
-import json
-import urllib.error
+import os
 import urllib.parse
-import urllib.request
 
+import httpx
+
+from app.core.config import normalize_proxy_url
 from .runtime_context import load_settings
 
 TMDB_BASE = "https://api.themoviedb.org/3"
@@ -28,15 +29,17 @@ class MetadataError(Exception):
 
 
 def _normalize_proxy(value: str) -> str:
-    text = (value or "").strip()
-    if not text:
-        return ""
-    if "://" not in text:
-        text = f"http://{text}"
-    scheme = urllib.parse.urlsplit(text).scheme.lower()
-    if scheme not in ("http", "https"):
-        raise MetadataError("代理地址只支持 http:// 或 https:// 开头的 HTTP 代理")
-    return text
+    try:
+        return normalize_proxy_url(value)
+    except ValueError as exc:
+        raise MetadataError(str(exc)) from exc
+
+
+def _has_env_proxy() -> bool:
+    return any(
+        bool((os.environ.get(k) or "").strip())
+        for k in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy")
+    )
 
 
 def _redact(text: str, proxy_url: str = "", api_key: str = "") -> str:
@@ -53,14 +56,17 @@ def _redact(text: str, proxy_url: str = "", api_key: str = "") -> str:
     return value
 
 
-def _build_opener(proxy_url: str) -> urllib.request.OpenerDirector:
+def _build_client(proxy_url: str, timeout: float = TIMEOUT) -> httpx.Client:
     proxy = _normalize_proxy(proxy_url)
     if proxy:
-        return urllib.request.build_opener(
-            urllib.request.ProxyHandler({"http": proxy, "https": proxy})
+        return httpx.Client(
+            timeout=timeout,
+            follow_redirects=True,
+            proxy=proxy,
+            trust_env=False,
         )
-    # 留空表示“直连”，显式忽略系统环境变量里的代理
-    return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    # 留空时允许自动沿用容器环境变量里的 HTTP_PROXY / HTTPS_PROXY / ALL_PROXY
+    return httpx.Client(timeout=timeout, follow_redirects=True, trust_env=True)
 
 
 def _current_proxy() -> str:
@@ -71,36 +77,34 @@ def _current_proxy() -> str:
 
 
 def _get_json(url: str, params: dict[str, str] | None = None, headers: dict[str, str] | None = None) -> dict:
-    query = f"?{urllib.parse.urlencode(params)}" if params else ""
-    request = urllib.request.Request(
-        f"{url}{query}",
-        headers={"Accept": "application/json", "User-Agent": USER_AGENT, **(headers or {})},
-    )
+    req_headers = {"Accept": "application/json", "User-Agent": USER_AGENT, **(headers or {})}
     proxy = _current_proxy()
     api_key = str((params or {}).get("api_key") or "")
     try:
-        opener = _build_opener(proxy)
-        with opener.open(request, timeout=TIMEOUT) as response:
-            return json.loads(response.read().decode("utf-8"))
+        with _build_client(proxy, timeout=TIMEOUT) as client:
+            response = client.get(url, params=params, headers=req_headers)
+            response.raise_for_status()
+            return response.json()
     except MetadataError:
         raise
-    except urllib.error.HTTPError as exc:
-        if exc.code == 407:
+    except httpx.HTTPStatusError as exc:
+        code = exc.response.status_code
+        if code == 407:
             raise MetadataError("代理需要认证或认证失败，请检查代理地址里的用户名和密码") from exc
-        if exc.code in (502, 503, 504):
-            raise MetadataError(f"代理或元数据源暂时不可用（HTTP {exc.code}），请稍后重试") from exc
-        if exc.code in (401, 403):
+        if code in (502, 503, 504):
+            raise MetadataError(f"代理或元数据源暂时不可用（HTTP {code}），请稍后重试") from exc
+        if code in (401, 403):
             raise MetadataError("TMDB API Key 无效或权限不足，请到设置页检查") from exc
-        if exc.code == 404:
+        if code == 404:
             raise MetadataError("元数据源没有找到这条记录") from exc
-        if exc.code == 429:
+        if code == 429:
             raise MetadataError("请求过于频繁，请稍后再试") from exc
-        raise MetadataError(f"元数据源返回错误（HTTP {exc.code}）") from exc
-    except urllib.error.URLError as exc:
-        reason = _redact(str(exc.reason), proxy, api_key)
-        raise MetadataError(f"无法连接元数据源，请检查网络或代理设置（{reason}）") from exc
-    except TimeoutError as exc:
+        raise MetadataError(f"元数据源返回错误（HTTP {code}）") from exc
+    except httpx.TimeoutException as exc:
         raise MetadataError("元数据源响应超时，请稍后重试") from exc
+    except httpx.RequestError as exc:
+        reason = _redact(str(exc), proxy, api_key)
+        raise MetadataError(f"无法连接元数据源，请检查网络或代理设置（{reason}）") from exc
     except (ValueError, OSError) as exc:
         raise MetadataError(f"读取元数据失败：{_redact(str(exc), proxy, api_key)}") from exc
 
@@ -114,89 +118,89 @@ def _network_hint(reason: str) -> str:
         or "积极拒绝" in text
         or "拒绝" in text
     ):
-        return "连接被拒绝：代理软件没有启动，或者端口填错了"
+        return "连接被拒绝：代理软件未启动、端口填错，或在容器内误填了 127.0.0.1（Docker 中请改填宿主机/NAS 局域网 IP 并开启允许局域网连接）"
     if "timed out" in text or "timeout" in text or "超时" in text:
         return "连接超时：检查代理地址、网络是否可用，或防火墙是否拦截"
     if (
         "name or service not known" in text
         or "nodename nor servname" in text
+        or "temporary failure in name resolution" in text
         or "找不到主机" in text
         or "未知的名称" in text
     ):
-        return "找不到地址：检查代理地址拼写；容器里访问宿主机请用 host.docker.internal"
+        return "找不到地址：检查代理地址拼写；容器里访问宿主机请填局域网 IP 或 host.docker.internal"
     if "certificate" in text or "ssl" in text or "证书" in text:
         return "证书校验失败：代理不支持 HTTPS，或证书有问题"
-    if "proxy" in text or "代理" in text:
-        return "代理连接失败：检查代理地址和端口"
+    if "proxy" in text or "socks" in text or "代理" in text:
+        return "代理连接失败：检查代理协议（http:// / socks5://）、地址和端口"
     return reason or "未知网络错误"
 
 
 def test_connectivity(proxy_url: str = "", api_key: str = "") -> dict:
     """测试 TMDB 连通性；返回可以直接显示给用户的中文结果。"""
     proxy = proxy_url
+    using_proxy = bool((proxy or "").strip()) or _has_env_proxy()
     key = (api_key or "").strip()
     params = _tmdb_params(key)
     headers = {"Accept": "application/json", "User-Agent": USER_AGENT, **_tmdb_auth(key)}
-    query = f"?{urllib.parse.urlencode(params)}" if params else ""
-    request = urllib.request.Request(f"{TMDB_BASE}/configuration{query}", headers=headers)
     try:
-        opener = _build_opener(proxy)
-        with opener.open(request, timeout=TIMEOUT) as response:
-            status = int(getattr(response, "status", 200))
-            if status == 200:
-                message = "连得通，TMDB API Key 有效" if key else "连得通（还没填 TMDB API Key）"
-                return {"ok": True, "message": message, "detail": "", "proxy": bool(proxy)}
+        with _build_client(proxy, timeout=TIMEOUT) as client:
+            response = client.get(f"{TMDB_BASE}/configuration", params=params, headers=headers)
+            response.raise_for_status()
+            message = "连得通，TMDB API Key 有效" if key else "连得通（还没填 TMDB API Key）"
+            return {"ok": True, "message": message, "detail": "", "proxy": using_proxy}
     except MetadataError as exc:
-        return {"ok": False, "message": "连不通", "detail": str(exc), "proxy": bool(proxy)}
-    except urllib.error.HTTPError as exc:
-        if exc.code == 407:
+        return {"ok": False, "message": "连不通", "detail": str(exc), "proxy": using_proxy}
+    except httpx.HTTPStatusError as exc:
+        code = exc.response.status_code
+        if code == 407:
             return {
                 "ok": False,
                 "message": "连不通",
                 "detail": "代理需要认证或认证失败，请检查代理地址里的用户名和密码",
-                "proxy": bool(proxy),
+                "proxy": using_proxy,
             }
-        if exc.code in (502, 503, 504):
+        if code in (502, 503, 504):
             return {
                 "ok": False,
                 "message": "连不通",
-                "detail": f"代理或 TMDB 暂时不可用（HTTP {exc.code}），请稍后重试",
-                "proxy": bool(proxy),
+                "detail": f"代理或 TMDB 暂时不可用（HTTP {code}），请稍后重试",
+                "proxy": using_proxy,
             }
-        if exc.code == 401:
+        if code == 401:
             message = "连得通，但 TMDB API Key 无效" if key else "连得通，但还没填 TMDB API Key"
-            return {"ok": True, "message": message, "detail": "", "proxy": bool(proxy)}
-        if exc.code == 429:
-            return {"ok": True, "message": "连得通，但请求太频繁被限流", "detail": "", "proxy": bool(proxy)}
+            return {"ok": True, "message": message, "detail": "", "proxy": using_proxy}
+        if code == 429:
+            return {"ok": True, "message": "连得通，但请求太频繁被限流", "detail": "", "proxy": using_proxy}
         return {
             "ok": True,
-            "message": f"连得通，但 TMDB 返回错误（HTTP {exc.code}）",
+            "message": f"连得通，但 TMDB 返回错误（HTTP {code}）",
             "detail": "",
-            "proxy": bool(proxy),
+            "proxy": using_proxy,
         }
-    except urllib.error.URLError as exc:
-        reason = _redact(str(exc.reason), proxy, key)
-        return {
-            "ok": False,
-            "message": "连不通",
-            "detail": _network_hint(reason),
-            "proxy": bool(proxy),
-        }
-    except TimeoutError:
+    except httpx.TimeoutException:
         return {
             "ok": False,
             "message": "连不通",
             "detail": "连接超时：检查代理地址、网络是否可用，或防火墙是否拦截",
-            "proxy": bool(proxy),
+            "proxy": using_proxy,
+        }
+    except httpx.RequestError as exc:
+        reason = _redact(str(exc), proxy, key)
+        return {
+            "ok": False,
+            "message": "连不通",
+            "detail": _network_hint(reason),
+            "proxy": using_proxy,
         }
     except (ValueError, OSError) as exc:
         return {
             "ok": False,
             "message": "连不通",
             "detail": _redact(str(exc), proxy, key),
-            "proxy": bool(proxy),
+            "proxy": using_proxy,
         }
-    return {"ok": False, "message": "连不通", "detail": "未知错误", "proxy": bool(proxy)}
+    return {"ok": False, "message": "连不通", "detail": "未知错误", "proxy": using_proxy}
 
 
 def _year_of(text: str | None) -> int | None:
@@ -223,26 +227,24 @@ def download_binary(url: str, timeout: int = 20) -> bytes:
     target = str(url or "").strip()
     if not target:
         raise MetadataError("图片地址为空")
-    request = urllib.request.Request(
-        target,
-        headers={"User-Agent": USER_AGENT, "Accept": "image/*,*/*;q=0.8"},
-    )
+    headers = {"User-Agent": USER_AGENT, "Accept": "image/*,*/*;q=0.8"}
     proxy = _current_proxy()
     try:
-        opener = _build_opener(proxy)
-        with opener.open(request, timeout=timeout) as response:
-            data = response.read()
+        with _build_client(proxy, timeout=timeout) as client:
+            response = client.get(target, headers=headers)
+            response.raise_for_status()
+            data = response.content
             if not data:
                 raise MetadataError("下载到的图片内容为空")
             return data
     except MetadataError:
         raise
-    except urllib.error.HTTPError as exc:
-        raise MetadataError(f"下载图片失败（HTTP {exc.code}）") from exc
-    except urllib.error.URLError as exc:
-        raise MetadataError(f"下载图片网络失败：{_redact(str(exc.reason), proxy)}") from exc
-    except TimeoutError as exc:
+    except httpx.HTTPStatusError as exc:
+        raise MetadataError(f"下载图片失败（HTTP {exc.response.status_code}）") from exc
+    except httpx.TimeoutException as exc:
         raise MetadataError("下载图片超时") from exc
+    except httpx.RequestError as exc:
+        raise MetadataError(f"下载图片网络失败：{_redact(str(exc), proxy)}") from exc
     except OSError as exc:
         raise MetadataError(f"下载图片失败：{_redact(str(exc), proxy)}") from exc
 

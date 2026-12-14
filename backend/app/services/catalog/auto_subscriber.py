@@ -186,6 +186,7 @@ class AutoSubscribeService:
         ]
         rule_filter_override: dict[str, Any] = {
             "allow_any_fallback": bool(rule.allow_any_fallback),
+            "prefer_batch": bool(rule.prefer_batch),
         }
         if rule_subgroups:
             rule_filter_override["preferred_subgroups"] = rule_subgroups

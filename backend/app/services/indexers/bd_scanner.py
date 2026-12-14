@@ -117,7 +117,7 @@ def compute_next_bd_check_at(
 
 class BdUpgradeScanner:
     """Full-season Blu-ray batch upgrade engine supporting:
-    - Seamless integration with both airing (`web_and_bd`) and old-anime (`bd_only`) presets
+    - Seamless integration with airing (`web_and_bd`) and old-anime (`bd_prefer` / `bd_only`) presets
     - Ordered BD subgroup ranking with multi-step upgrades (higher rank replaces lower rank)
     - Keyword constraints (including '|' OR syntax)
     - Independent downloader / target_dir / Anime Renamer workflow_preset_id overrides
@@ -444,6 +444,14 @@ class BdUpgradeScanner:
         )
         await session.execute(stmt)
 
+        # Mark missing main episodes as `grabbed` so UI reflects active BD download and
+        # avoids duplicate WEB grabs while the full-season BD batch is downloading.
+        for ep_row in eps:
+            if ep_row.season == series.season and ep_row.status == EpisodeStatus.MISSING:
+                ep_row.status = EpisodeStatus.GRABBED
+                ep_row.subgroup = matched_grp
+                ep_row.subgroup_tier = "preferred" if cand_rank < 999 else "fallback"
+
         series.bd_last_checked_at = now_dt
         series.bd_empty_checks = 0
         # Keep next check pushed out while download/ingest runs; callback finalizes status/next_check
@@ -491,7 +499,7 @@ class BdUpgradeScanner:
                     select(Series).where(
                         Series.monitored.is_(True),
                         Series.bd_upgrade_rule_id.is_not(None),
-                        Series.subscribe_mode.in_(["web_and_bd", "bd_only"]),
+                        Series.subscribe_mode.in_(["web_and_bd", "bd_prefer", "bd_only"]),
                         Series.bd_status == "waiting_air",
                     )
                 )
@@ -528,7 +536,7 @@ class BdUpgradeScanner:
                     .where(
                         Series.monitored.is_(True),
                         Series.bd_upgrade_rule_id.is_not(None),
-                        Series.subscribe_mode.in_(["web_and_bd", "bd_only"]),
+                        Series.subscribe_mode.in_(["web_and_bd", "bd_prefer", "bd_only"]),
                         Series.bd_status.in_(["searching", "upgradable"]),
                     )
                     .order_by(Series.bd_next_check_at.asc().nullsfirst(), Series.id.asc())

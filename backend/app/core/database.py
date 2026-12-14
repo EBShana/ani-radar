@@ -216,6 +216,12 @@ class DatabaseManager:
                             "ALTER TABLE subscription_presets ADD COLUMN allow_any_fallback BOOLEAN DEFAULT 0"
                         )
                     )
+                if preset_col_names and "prefer_batch" not in preset_col_names:
+                    await conn.execute(
+                        text(
+                            "ALTER TABLE subscription_presets ADD COLUMN prefer_batch BOOLEAN DEFAULT 0"
+                        )
+                    )
                 if preset_col_names and "subscribe_mode" not in preset_col_names:
                     await conn.execute(
                         text(
@@ -249,6 +255,12 @@ class DatabaseManager:
                     await conn.execute(
                         text(
                             "ALTER TABLE auto_subscribe_rules ADD COLUMN allow_any_fallback BOOLEAN DEFAULT 0"
+                        )
+                    )
+                if auto_col_names and "prefer_batch" not in auto_col_names:
+                    await conn.execute(
+                        text(
+                            "ALTER TABLE auto_subscribe_rules ADD COLUMN prefer_batch BOOLEAN DEFAULT 0"
                         )
                     )
 

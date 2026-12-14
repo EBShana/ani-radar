@@ -88,6 +88,8 @@ export interface SeriesEpisode {
   qb_info_hash?: string
 }
 
+export type SubscribeMode = 'web_only' | 'web_and_bd' | 'bd_prefer' | 'bd_only'
+
 export interface SeriesItem {
   id: number
   bangumi_id: number
@@ -109,7 +111,7 @@ export interface SeriesItem {
   search_keywords: string[]
   filter_rules: Record<string, unknown>
   locked_subgroup?: string
-  subscribe_mode?: 'web_only' | 'web_and_bd' | 'bd_only'
+  subscribe_mode?: SubscribeMode
   bd_upgrade_rule_id?: number | null
   bd_status?: 'disabled' | 'waiting_air' | 'searching' | 'upgradable' | 'completed' | 'dormant'
   bd_subgroup?: string
@@ -418,13 +420,14 @@ export interface SubscriptionPreset {
   preferred_subgroups: string[]
   fallback_subgroups: string[]
   allow_any_fallback: boolean
+  prefer_batch: boolean
   include_keywords: string[]
   exclude_keywords: string[]
   preferred_resolutions: string[]
   preferred_languages: string[]
   min_size_mb: number | null
   max_size_mb: number | null
-  subscribe_mode: 'web_only' | 'web_and_bd' | 'bd_only'
+  subscribe_mode: SubscribeMode
   bd_upgrade_rule_id: number | null
   created_at?: string
   updated_at?: string
@@ -478,6 +481,7 @@ export interface AutoSubscribeRule {
   preferred_subgroups: string[]
   fallback_subgroups: string[]
   allow_any_fallback: boolean
+  prefer_batch: boolean
   max_per_run: number
   last_run_at: string | null
   last_matched_count: number
@@ -507,7 +511,26 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     }
   }
   if (!resp.ok) {
-    throw new Error(data?.detail || data?.message || `HTTP ${resp.status}`)
+    const rawDetail = data?.detail ?? data?.message
+    let msg = `HTTP ${resp.status}`
+    if (typeof rawDetail === 'string' && rawDetail.trim()) {
+      msg = rawDetail
+    } else if (Array.isArray(rawDetail)) {
+      msg = rawDetail
+        .map((item) => {
+          if (typeof item === 'string') return item
+          if (item && typeof item === 'object') {
+            const loc = Array.isArray(item.loc) ? item.loc.filter((x: unknown) => x !== 'body').join('.') : ''
+            const text = item.msg || item.message || JSON.stringify(item)
+            return loc ? `${loc}: ${text}` : String(text)
+          }
+          return String(item)
+        })
+        .join('；')
+    } else if (rawDetail && typeof rawDetail === 'object') {
+      msg = JSON.stringify(rawDetail)
+    }
+    throw new Error(msg)
   }
   return data as T
 }
@@ -618,7 +641,7 @@ export const api = {
     target_dir?: string
     mikan_bangumi_id?: string
     filter_rules?: Record<string, unknown>
-    subscribe_mode?: '' | 'web_only' | 'web_and_bd' | 'bd_only'
+    subscribe_mode?: '' | SubscribeMode
     bd_upgrade_rule_id?: number | null
   }) => request<SeriesItem>('/api/series', { method: 'POST', body: JSON.stringify(body) }),
   batchSubscribeSeries: (body: {
@@ -626,7 +649,7 @@ export const api = {
     preset_id?: number | null
     season?: number
     filter_rules?: Record<string, unknown>
-    subscribe_mode?: '' | 'web_only' | 'web_and_bd' | 'bd_only'
+    subscribe_mode?: '' | SubscribeMode
     bd_upgrade_rule_id?: number | null
   }) =>
     request<{
@@ -655,7 +678,7 @@ export const api = {
     apply_preset_id?: number | null
     monitored?: boolean | null
     downloader_type?: 'p115' | 'qbittorrent' | null
-    subscribe_mode?: 'web_only' | 'web_and_bd' | 'bd_only' | null
+    subscribe_mode?: SubscribeMode | null
     bd_upgrade_rule_id?: number | null
     clear_bd_upgrade_rule?: boolean
   }) =>
@@ -701,6 +724,8 @@ export const api = {
       }>
       errors: Record<string, string>
       skipped_reason?: string
+      bd_preferred_hit?: boolean
+      bd_fallback_reason?: string
     }>(`/api/series/${id}/search-missing?dry_run=${dryRun}`, { method: 'POST' }),
   verifyAllSeriesFiles: (seriesIds?: number[]) =>
     request<{
@@ -962,7 +987,7 @@ export const api = {
       method: 'DELETE',
     }),
   testTmdb: (api_key = '') =>
-    request<{ ok: boolean; message?: string; tmdb?: Record<string, unknown> }>(
+    request<{ ok: boolean; message?: string; detail?: string; proxy?: boolean; tmdb?: Record<string, unknown> }>(
       '/api/renamer/test-tmdb',
       { method: 'POST', body: JSON.stringify({ api_key }) },
     ),

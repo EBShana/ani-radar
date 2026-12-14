@@ -804,9 +804,9 @@ async def test_subscription_presets_and_qbittorrent_hardlink_flow(tmp_path: Path
         async with app.router.lifespan_context(app):
             transport = httpx.ASGITransport(app=app)
             async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-                # 1. Default presets auto-seeded (115 + qBittorrent)
+                # 1. Default presets auto-seeded (New Airing 115 + Old Anime BD-Prefer + qBittorrent)
                 presets = (await client.get("/api/presets")).json()
-                assert len(presets) == 2
+                assert len(presets) == 3
                 qb_preset = next(p for p in presets if p["downloader_type"] == "qbittorrent")
 
                 # 2. Test qBittorrent connection
@@ -2192,5 +2192,333 @@ async def test_library_file_verification_mount_guard_episode_reset_and_task_dele
             assert del_task_res["cleared_seen_count"] == 1
             d3 = (await client.get(f"/api/series/{sid}")).json()
             assert next(e for e in d3["episodes"] if e["ep_number"] == 1)["status"] == "missing"
+
+
+@pytest.mark.asyncio
+async def test_per_instance_bgm_user_agent_and_crawl_interval_floor(tmp_path: Path) -> None:
+    """Fresh instances auto-generate a neutral per-instance Bangumi UA, migrate legacy default UA,
+    regenerate when cleared, and enforce the >= 0.8s cover crawl floor."""
+    from app.core.config import LEGACY_DEFAULT_BGM_USER_AGENT
+    from app.core.database import DatabaseManager
+    from app.models.catalog import AppSetting
+    from app.services.settings_store import load_persisted_settings, save_persisted_settings
+
+    db_url = f"sqlite+aiosqlite:///{tmp_path / 'ua_test.db'}"
+    db = DatabaseManager(db_url)
+    await db.init_models()
+
+    try:
+        # 1. Fresh startup generates neutral per-instance UA and persists it
+        cfg1 = Settings(database_url=db_url, media_root=tmp_path, enable_scheduler=False)
+        async with db.session_factory() as session:
+            await load_persisted_settings(session, cfg1)
+        ua1 = cfg1.bgm_user_agent
+        assert ua1.startswith("Ani-Radar/0.2.1 (self-hosted; id-")
+        assert "EBShana" not in ua1
+
+        # 2. Subsequent restart reloads the exact same persisted UA
+        cfg2 = Settings(database_url=db_url, media_root=tmp_path, enable_scheduler=False)
+        async with db.session_factory() as session:
+            await load_persisted_settings(session, cfg2)
+        assert cfg2.bgm_user_agent == ua1
+
+        # 3. Clearing bgm_user_agent via save regenerates a new non-empty UA, and crawl interval is clamped >= 0.8
+        async with db.session_factory() as session:
+            saved = await save_persisted_settings(
+                session,
+                cfg2,
+                {"bgm_user_agent": "   ", "bgm_cover_crawl_interval_seconds": 0.2},
+            )
+        assert saved["bgm_user_agent"].startswith("Ani-Radar/0.2.1 (self-hosted; id-")
+        assert saved["bgm_cover_crawl_interval_seconds"] == pytest.approx(0.8)
+
+        # 4. Legacy EBShana default UA persisted in older DBs auto-migrates on load
+        async with db.session_factory() as session:
+            row = await session.get(AppSetting, "bgm_user_agent")
+            assert row is not None
+            row.value_json = LEGACY_DEFAULT_BGM_USER_AGENT
+            await session.commit()
+        cfg3 = Settings(database_url=db_url, media_root=tmp_path, enable_scheduler=False)
+        async with db.session_factory() as session:
+            await load_persisted_settings(session, cfg3)
+        assert cfg3.bgm_user_agent.startswith("Ani-Radar/0.2.1 (self-hosted; id-")
+        assert "EBShana" not in cfg3.bgm_user_agent
+    finally:
+        await db.dispose()
+
+
+@pytest.mark.asyncio
+async def test_bd_prefer_and_prefer_batch_old_anime_flow(tmp_path: Path) -> None:
+    """Verify `bd_prefer` mode (try BD first, fall back to WEB if absent) and `prefer_batch`
+    (prefer WEB season batch over individual episodes when >=2 eps missing without downgrading tier)."""
+    archive_zip = _build_sample_archive_zip(tmp_path / "archive.zip")
+    cfg = Settings(
+        database_url=f"sqlite+aiosqlite:///{tmp_path / 'bd_prefer.db'}",
+        media_root=tmp_path / "media",
+        qb_base_url="http://qb.test:8080",
+        qb_username="admin",
+        qb_password="pw",
+        qb_relative_path="downloads/ani-radar",
+        qb_default_target_dir="library/anime",
+        enable_scheduler=False,
+    )
+
+    bd_hash = "11" * 20
+    web_batch_hash = "22" * 20
+    ep1_hash = "33" * 20
+    ep2_hash = "44" * 20
+    fb_batch_hash = "55" * 20
+
+    rss_with_bd_and_web = f"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel><title>DMHY</title>
+      <item>
+        <title>[VCB-Studio] 葬送的芙莉莲 [01-28 合集][BDRip 1080p HEVC-10bit 简繁外挂]</title>
+        <guid>dmhy-bd-frieren</guid>
+        <enclosure url="magnet:?xt=urn:btih:{bd_hash}" type="application/x-bittorrent" length="4000000000" />
+      </item>
+      <item>
+        <title>[LoliHouse] 葬送的芙莉莲 [01-02 合集][WebRip 1080p HEVC-10bit 简繁内封]</title>
+        <guid>dmhy-web-batch-frieren</guid>
+        <enclosure url="magnet:?xt=urn:btih:{web_batch_hash}" type="application/x-bittorrent" length="1500000000" />
+      </item>
+      <item>
+        <title>[LoliHouse] 葬送的芙莉莲 - 01 [WebRip 1080p HEVC-10bit 简繁内封]</title>
+        <guid>dmhy-web-ep1-frieren</guid>
+        <enclosure url="magnet:?xt=urn:btih:{ep1_hash}" type="application/x-bittorrent" length="700000000" />
+      </item>
+      <item>
+        <title>[LoliHouse] 葬送的芙莉莲 - 02 [WebRip 1080p HEVC-10bit 简繁内封]</title>
+        <guid>dmhy-web-ep2-frieren</guid>
+        <enclosure url="magnet:?xt=urn:btih:{ep2_hash}" type="application/x-bittorrent" length="700000000" />
+      </item>
+    </channel></rss>"""
+
+    rss_web_batch_and_singles_only = f"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel><title>DMHY</title>
+      <item>
+        <title>[LoliHouse] 葬送的芙莉莲 [01-02 合集][WebRip 1080p HEVC-10bit 简繁内封]</title>
+        <guid>dmhy-web-batch-only</guid>
+        <enclosure url="magnet:?xt=urn:btih:{web_batch_hash}" type="application/x-bittorrent" length="1500000000" />
+      </item>
+      <item>
+        <title>[LoliHouse] 葬送的芙莉莲 - 01 [WebRip 1080p HEVC-10bit 简繁内封]</title>
+        <guid>dmhy-web-ep1-only</guid>
+        <enclosure url="magnet:?xt=urn:btih:{ep1_hash}" type="application/x-bittorrent" length="700000000" />
+      </item>
+      <item>
+        <title>[LoliHouse] 葬送的芙莉莲 - 02 [WebRip 1080p HEVC-10bit 简繁内封]</title>
+        <guid>dmhy-web-ep2-only</guid>
+        <enclosure url="magnet:?xt=urn:btih:{ep2_hash}" type="application/x-bittorrent" length="700000000" />
+      </item>
+    </channel></rss>"""
+
+    rss_fallback_batch_vs_pref_singles = f"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel><title>DMHY</title>
+      <item>
+        <title>[ANi] 葬送的芙莉莲 [01-02 合集][WebRip 1080p 简日]</title>
+        <guid>dmhy-fb-batch</guid>
+        <enclosure url="magnet:?xt=urn:btih:{fb_batch_hash}" type="application/x-bittorrent" length="1400000000" />
+      </item>
+      <item>
+        <title>[LoliHouse] 葬送的芙莉莲 - 01 [WebRip 1080p 简日]</title>
+        <guid>dmhy-pref-ep1</guid>
+        <enclosure url="magnet:?xt=urn:btih:{ep1_hash}" type="application/x-bittorrent" length="700000000" />
+      </item>
+      <item>
+        <title>[LoliHouse] 葬送的芙莉莲 - 02 [WebRip 1080p 简日]</title>
+        <guid>dmhy-pref-ep2</guid>
+        <enclosure url="magnet:?xt=urn:btih:{ep2_hash}" type="application/x-bittorrent" length="700000000" />
+      </item>
+    </channel></rss>"""
+
+    with respx.mock(assert_all_called=False) as mock:
+        mock.post("http://qb.test:8080/api/v2/auth/login").mock(
+            return_value=httpx.Response(200, text="Ok.")
+        )
+        mock.post("http://qb.test:8080/api/v2/torrents/add").mock(
+            return_value=httpx.Response(200, text="Ok.")
+        )
+        dmhy_route = mock.get("https://share.dmhy.org/topics/rss/rss.xml").mock(
+            return_value=httpx.Response(200, text=rss_with_bd_and_web)
+        )
+
+        app = create_app(cfg)
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                await client.post(
+                    "/api/catalog/sync-archive",
+                    params={"local_zip_path": str(archive_zip), "async_mode": False},
+                )
+
+                bd_rule = (
+                    await client.post(
+                        "/api/bd-rules",
+                        json={
+                            "name": "老番BD规则",
+                            "preferred_subgroups": ["VCB-Studio", "LoliHouse"],
+                            "allow_any_fallback": False,
+                            "include_keywords": ["简|繁|CHS"],
+                            "exclude_keywords": ["生肉"],
+                            "channels": ["dmhy"],
+                            "downloader_type": "qbittorrent",
+                            "transfer_mode": "hardlink",
+                            "target_dir": "library/bd",
+                        },
+                    )
+                ).json()
+
+                preset = (
+                    await client.post(
+                        "/api/presets",
+                        json={
+                            "name": "老番优先BD+合集",
+                            "downloader_type": "qbittorrent",
+                            "transfer_mode": "hardlink",
+                            "channels": ["dmhy"],
+                            "preferred_subgroups": ["LoliHouse"],
+                            "fallback_subgroups": ["ANi"],
+                            "exclude_keywords": ["生肉", "合集"],
+                            "prefer_batch": True,
+                            "subscribe_mode": "bd_prefer",
+                            "bd_upgrade_rule_id": bd_rule["id"],
+                        },
+                    )
+                ).json()
+                assert preset["subscribe_mode"] == "bd_prefer"
+                assert preset["prefer_batch"] is True
+
+                sub = (
+                    await client.post(
+                        "/api/series",
+                        json={"bangumi_id": 400602, "preset_id": preset["id"]},
+                    )
+                ).json()
+                sid = sub["id"]
+                assert sub["subscribe_mode"] == "bd_prefer"
+                assert sub["filter_rules"]["prefer_batch"] is True
+
+                # 1. Scenario A: BD exists -> `bd_prefer` hits BD first & skips WEB completely
+                r_bd = (await client.post(f"/api/series/{sid}/search-missing")).json()
+                assert r_bd.get("bd_preferred_hit") is True
+                assert len(r_bd["grabbed"]) == 1
+                assert r_bd["grabbed"][0]["episode_key"] == "bd_batch"
+                assert "VCB-Studio" in r_bd["grabbed"][0]["title"]
+
+                # Missing episodes are now marked grabbed so duplicate WEB won't trigger
+                detail_after_bd = (await client.get(f"/api/series/{sid}")).json()
+                assert all(e["status"] == "grabbed" for e in detail_after_bd["episodes"])
+
+                # Delete that BD task -> episodes revert to missing for Scenario B
+                bd_task_id = r_bd["grabbed"][0]["task_id"]
+                await client.delete(f"/api/tasks/{bd_task_id}")
+
+                # 2. Scenario B: No BD available -> falls back to WEB; `prefer_batch=True` picks 1 batch
+                # over 2 singles (and ignores "合集" in exclude_keywords!)
+                dmhy_route.mock(return_value=httpx.Response(200, text=rss_web_batch_and_singles_only))
+                r_fb = (await client.post(f"/api/series/{sid}/search-missing")).json()
+                assert not r_fb.get("bd_preferred_hit")
+                assert r_fb.get("bd_fallback_reason")
+                assert len(r_fb["grabbed"]) == 1
+                assert r_fb["grabbed"][0]["episode_key"] == "batch"
+                assert "01-02 合集" in r_fb["grabbed"][0]["title"]
+
+                detail_after_batch = (await client.get(f"/api/series/{sid}")).json()
+                assert all(e["status"] == "grabbed" for e in detail_after_batch["episodes"])
+
+                # Delete batch task -> episodes revert to missing for Scenario C
+                await client.delete(f"/api/tasks/{r_fb['grabbed'][0]['task_id']}")
+
+                # 3. Scenario C: Fallback batch vs Preferred singles -> preferred singles win (no downgrade!)
+                dmhy_route.mock(return_value=httpx.Response(200, text=rss_fallback_batch_vs_pref_singles))
+                r_tier = (await client.post(f"/api/series/{sid}/search-missing")).json()
+                assert len(r_tier["grabbed"]) == 2
+                assert all(g["subgroup"] == "LoliHouse" for g in r_tier["grabbed"])
+                assert {g["episode_key"] for g in r_tier["grabbed"]} == {1, 2}
+
+
+@pytest.mark.asyncio
+async def test_unified_outbound_proxy_for_bgm_archive_tmdb_and_direct_qb(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify `indexer_proxy` applies uniformly to Bangumi API, Bangumi Archive, and TMDB
+    (supporting HTTP & SOCKS5 + env proxy fallback), while qBittorrent stays direct (`trust_env=False`)."""
+    from app.core.config import httpx_proxy_kwargs, normalize_proxy_url
+    from app.services.catalog.archive_importer import BgmArchiveImporter
+    from app.services.catalog.bgm_api import BangumiApiClient
+    from app.services.downloaders.qbittorrent import QBittorrentDownloader
+    from app.services.renamer_engine import metadata as renamer_meta
+
+    # 1. URL normalization & httpx kwargs
+    assert normalize_proxy_url("192.168.1.2:7890") == "http://192.168.1.2:7890"
+    assert normalize_proxy_url("socks5://192.168.1.2:7891") == "socks5://192.168.1.2:7891"
+    assert normalize_proxy_url("socks5h://192.168.1.2:7891") == "socks5h://192.168.1.2:7891"
+    with pytest.raises(ValueError):
+        normalize_proxy_url("ftp://192.168.1.2:21")
+
+    assert httpx_proxy_kwargs("socks5://192.168.1.2:7891") == {
+        "proxy": "socks5://192.168.1.2:7891",
+        "trust_env": False,
+    }
+    assert httpx_proxy_kwargs("") == {"trust_env": True}
+
+    # 2. TMDB `_build_client` supports SOCKS5 & honors HTTPS_PROXY env var when blank
+    with renamer_meta._build_client("socks5://192.168.1.2:7891") as c_socks:
+        assert c_socks._trust_env is False
+    monkeypatch.setenv("HTTPS_PROXY", "http://192.168.1.2:7890")
+    assert renamer_meta._has_env_proxy() is True
+    with renamer_meta._build_client("") as c_env:
+        assert c_env._trust_env is True
+
+    # 3. Verify BangumiApiClient, BgmArchiveImporter pass `proxy`, and QBittorrent sets `trust_env=False`
+    recorded_clients: list[dict[str, Any]] = []
+    real_async_client = httpx.AsyncClient
+
+    class _SpyAsyncClient(real_async_client):  # type: ignore[misc]
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            recorded_clients.append(dict(kwargs))
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", _SpyAsyncClient)
+    cfg = Settings(
+        indexer_proxy="socks5://192.168.1.2:7891",
+        qb_base_url="http://qb.local:8080",
+        qb_username="admin",
+        qb_password="pw",
+    )
+
+    with respx.mock(assert_all_called=False) as mock:
+        mock.get("https://api.bgm.tv/calendar").mock(return_value=httpx.Response(200, json=[]))
+        mock.get(cfg.bgm_archive_latest_url).mock(
+            return_value=httpx.Response(200, json={"name": "dump.zip"})
+        )
+        mock.post("http://qb.local:8080/api/v2/auth/login").mock(
+            return_value=httpx.Response(200, text="Ok.")
+        )
+        mock.get("http://qb.local:8080/api/v2/app/version").mock(
+            return_value=httpx.Response(200, text="v5.0.0")
+        )
+        mock.get("http://qb.local:8080/api/v2/app/webapiVersion").mock(
+            return_value=httpx.Response(200, text="2.11.0")
+        )
+
+        bgm = BangumiApiClient(cfg)
+        assert await bgm.get_calendar() == []
+        assert recorded_clients[-1].get("proxy") == "socks5://192.168.1.2:7891"
+        assert recorded_clients[-1].get("trust_env") is False
+
+        importer = BgmArchiveImporter(cfg)
+        assert (await importer.fetch_latest_manifest())["name"] == "dump.zip"
+        assert recorded_clients[-1].get("proxy") == "socks5://192.168.1.2:7891"
+        assert recorded_clients[-1].get("trust_env") is False
+
+        qb = QBittorrentDownloader(cfg)
+        res_qb = await qb.check_connection()
+        assert res_qb["ok"] is True
+        assert "proxy" not in recorded_clients[-1]
+        assert recorded_clients[-1].get("trust_env") is False
+
+
+
 
 

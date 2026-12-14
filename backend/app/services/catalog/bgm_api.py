@@ -5,7 +5,7 @@ from typing import Any
 
 import httpx
 
-from app.core.config import Settings
+from app.core.config import Settings, httpx_proxy_kwargs
 
 logger = logging.getLogger(__name__)
 
@@ -54,7 +54,10 @@ class BangumiApiClient:
                 timeout=timeout,
             )
         else:
-            async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+            proxy_kwargs = httpx_proxy_kwargs(self.settings.indexer_proxy)
+            async with httpx.AsyncClient(
+                timeout=timeout, follow_redirects=True, **proxy_kwargs
+            ) as client:
                 resp = await client.request(
                     method,
                     url,

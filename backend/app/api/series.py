@@ -177,6 +177,7 @@ async def batch_update_series(
                 "preferred_subgroups": list(preset.preferred_subgroups or []),
                 "fallback_subgroups": list(preset.fallback_subgroups or []),
                 "allow_any_fallback": bool(preset.allow_any_fallback),
+                "prefer_batch": bool(preset.prefer_batch),
                 "include_keywords": list(preset.include_keywords or []),
                 "exclude_keywords": list(preset.exclude_keywords or []),
                 "preferred_resolutions": list(preset.preferred_resolutions or []),

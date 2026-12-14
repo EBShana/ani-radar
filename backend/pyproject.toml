@@ -1,6 +1,6 @@
 [project]
 name = "ani-radar-backend"
-version = "0.2.0"
+version = "0.2.1"
 description = "Ani-Radar - All-in-one anime library manager with Bangumi catalog, Mikan/DMHY/Nyaa aggregation, 115 & qBittorrent downloaders, and built-in renamer/scraper engine"
 requires-python = ">=3.12"
 dependencies = [
@@ -10,7 +10,7 @@ dependencies = [
     "aiosqlite>=0.20.0",
     "pydantic>=2.10.0",
     "pydantic-settings>=2.6.0",
-    "httpx>=0.28.0",
+    "httpx[socks]>=0.28.0",
     "apscheduler>=3.10.4",
     "p115client>=0.0.9",
     "pypinyin>=0.55.0",

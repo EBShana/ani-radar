@@ -527,7 +527,7 @@ export function BdUpgradeRulesPanel() {
                 <span>
                   <strong className="text-rose-300">洗版成功后自动删除 qBittorrent 旧种子及对应下载源文件</strong>
                   <span className="block text-[11px] text-slate-400">
-                    仅在 Anime Renamer 回调确认新 BD 全集已安全入库后才执行删除，避免双倍占满磁盘空间
+                    仅在内置整理引擎确认新 BD 全集已安全入库后才删除旧种与旧文件，避免双倍占满磁盘空间
                   </span>
                 </span>
               </label>

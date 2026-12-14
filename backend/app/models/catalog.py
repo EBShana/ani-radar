@@ -142,7 +142,7 @@ class Series(Base):
     locked_subgroup: Mapped[str] = mapped_column(String(128), default="")
 
     # Subscribe mode & BD upgrade tracking
-    # subscribe_mode: "web_only" | "web_and_bd" | "bd_only"
+    # subscribe_mode: "web_only" | "web_and_bd" | "bd_prefer" | "bd_only"
     subscribe_mode: Mapped[str] = mapped_column(String(16), default="web_only")
     bd_upgrade_rule_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
     # bd_status: "disabled" | "waiting_air" | "searching" | "upgradable" | "completed" | "dormant"
@@ -270,6 +270,7 @@ class SubscriptionPreset(Base):
     preferred_subgroups: Mapped[list[str]] = mapped_column(JSON, default=list)
     fallback_subgroups: Mapped[list[str]] = mapped_column(JSON, default=list)
     allow_any_fallback: Mapped[bool] = mapped_column(Boolean, default=False)
+    prefer_batch: Mapped[bool] = mapped_column(Boolean, default=False)
     include_keywords: Mapped[list[str]] = mapped_column(JSON, default=list)
     exclude_keywords: Mapped[list[str]] = mapped_column(JSON, default=list)
     preferred_resolutions: Mapped[list[str]] = mapped_column(
@@ -281,7 +282,7 @@ class SubscriptionPreset(Base):
     min_size_mb: Mapped[float | None] = mapped_column(Float, nullable=True)
     max_size_mb: Mapped[float | None] = mapped_column(Float, nullable=True)
 
-    # Integration with BD upgrade rules ("web_only" | "web_and_bd" | "bd_only")
+    # Integration with BD upgrade rules ("web_only" | "web_and_bd" | "bd_prefer" | "bd_only")
     subscribe_mode: Mapped[str] = mapped_column(String(16), default="web_only")
     bd_upgrade_rule_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
@@ -322,6 +323,7 @@ class AutoSubscribeRule(Base):
     preferred_subgroups: Mapped[list[str]] = mapped_column(JSON, default=list)
     fallback_subgroups: Mapped[list[str]] = mapped_column(JSON, default=list)
     allow_any_fallback: Mapped[bool] = mapped_column(Boolean, default=False)
+    prefer_batch: Mapped[bool] = mapped_column(Boolean, default=False)
     max_per_run: Mapped[int] = mapped_column(Integer, default=20)
 
     # Execution stats

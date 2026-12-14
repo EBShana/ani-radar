@@ -25,7 +25,7 @@ import {
   Tv,
   X,
 } from 'lucide-react'
-import { api, type BgmSubject } from '../api'
+import { api, type BgmSubject, type SubscribeMode } from '../api'
 import { useFeedback } from '../components/FeedbackProvider'
 import { SearchableSelect } from '../components/SearchableSelect'
 import { Select } from '../components/Select'
@@ -201,11 +201,12 @@ export function DiscoverPage({
   const [selectingAllPages, setSelectingAllPages] = useState(false)
   const [batchModalOpen, setBatchModalOpen] = useState(false)
   const [batchPresetId, setBatchPresetId] = useState<string>('')
-  const [batchSubscribeMode, setBatchSubscribeMode] = useState<'web_only' | 'web_and_bd' | 'bd_only'>('web_only')
+  const [batchSubscribeMode, setBatchSubscribeMode] = useState<SubscribeMode>('web_only')
   const [batchBdRuleId, setBatchBdRuleId] = useState<string>('')
   const [batchSubgroups, setBatchSubgroups] = useState<string[]>([])
   const [batchFallbackSubgroups, setBatchFallbackSubgroups] = useState<string[]>([])
   const [batchAllowAnyFallback, setBatchAllowAnyFallback] = useState(false)
+  const [batchPreferBatch, setBatchPreferBatch] = useState(false)
   const [batchExcludeKws, setBatchExcludeKws] = useState<string[]>([])
   const [batchErr, setBatchErr] = useState('')
 
@@ -213,13 +214,14 @@ export function DiscoverPage({
   const [detailId, setDetailId] = useState<number | null>(null)
   const [modalSubject, setModalSubject] = useState<BgmSubject | null>(null)
   const [selectedPresetId, setSelectedPresetId] = useState<string>('')
-  const [subscribeMode, setSubscribeMode] = useState<'web_only' | 'web_and_bd' | 'bd_only'>('web_only')
+  const [subscribeMode, setSubscribeMode] = useState<SubscribeMode>('web_only')
   const [bdRuleId, setBdRuleId] = useState<string>('')
   const [tmdbId, setTmdbId] = useState('')
   const [subSeason, setSubSeason] = useState('1')
   const [subgroups, setSubgroups] = useState<string[]>([])
   const [fallbackSubgroups, setFallbackSubgroups] = useState<string[]>([])
   const [allowAnyFallback, setAllowAnyFallback] = useState(false)
+  const [preferBatch, setPreferBatch] = useState(false)
   const [excludeKws, setExcludeKws] = useState<string[]>([])
   const [subErr, setSubErr] = useState('')
   const [notice, setNotice] = useState('')
@@ -422,6 +424,7 @@ export function DiscoverPage({
       setSubgroups([...(preset.preferred_subgroups || [])])
       setFallbackSubgroups([...(preset.fallback_subgroups || [])])
       setAllowAnyFallback(Boolean(preset.allow_any_fallback))
+      setPreferBatch(Boolean(preset.prefer_batch))
       setExcludeKws([...(preset.exclude_keywords || [])])
       setSubscribeMode(preset.subscribe_mode || 'web_only')
       setBdRuleId(preset.bd_upgrade_rule_id ? String(preset.bd_upgrade_rule_id) : '')
@@ -429,6 +432,7 @@ export function DiscoverPage({
       setSubgroups([])
       setFallbackSubgroups([])
       setAllowAnyFallback(false)
+      setPreferBatch(false)
       setExcludeKws([])
       setSubscribeMode('web_only')
       setBdRuleId('')
@@ -442,6 +446,7 @@ export function DiscoverPage({
       setBatchSubgroups([...(preset.preferred_subgroups || [])])
       setBatchFallbackSubgroups([...(preset.fallback_subgroups || [])])
       setBatchAllowAnyFallback(Boolean(preset.allow_any_fallback))
+      setBatchPreferBatch(Boolean(preset.prefer_batch))
       setBatchExcludeKws([...(preset.exclude_keywords || [])])
       setBatchSubscribeMode(preset.subscribe_mode || 'web_only')
       setBatchBdRuleId(preset.bd_upgrade_rule_id ? String(preset.bd_upgrade_rule_id) : '')
@@ -449,6 +454,7 @@ export function DiscoverPage({
       setBatchSubgroups([])
       setBatchFallbackSubgroups([])
       setBatchAllowAnyFallback(false)
+      setBatchPreferBatch(false)
       setBatchExcludeKws([])
       setBatchSubscribeMode('web_only')
       setBatchBdRuleId('')
@@ -557,6 +563,7 @@ export function DiscoverPage({
         preferred_subgroups: batchSubgroups,
         fallback_subgroups: batchFallbackSubgroups,
         allow_any_fallback: batchAllowAnyFallback,
+        prefer_batch: batchPreferBatch,
         exclude_keywords: batchExcludeKws,
       },
     })
@@ -575,6 +582,7 @@ export function DiscoverPage({
         preferred_subgroups: subgroups,
         fallback_subgroups: fallbackSubgroups,
         allow_any_fallback: allowAnyFallback,
+        prefer_batch: preferBatch,
         exclude_keywords: excludeKws,
       },
     })
@@ -1514,7 +1522,7 @@ export function DiscoverPage({
                   <Select
                     value={subscribeMode}
                     onChange={(e) => {
-                      const m = e.target.value as 'web_only' | 'web_and_bd' | 'bd_only'
+                      const m = e.target.value as SubscribeMode
                       setSubscribeMode(m)
                       if (m !== 'web_only' && !bdRuleId && (bdRulesQuery.data || [])[0]) {
                         setBdRuleId(String((bdRulesQuery.data || [])[0].id))
@@ -1526,6 +1534,7 @@ export function DiscoverPage({
                   >
                     <option value="web_only">仅追更 WEB</option>
                     <option value="web_and_bd">追更 WEB + 完结洗 BD</option>
+                    <option value="bd_prefer">老番优先 BD（无 BD 回退 WEB）</option>
                     <option value="bd_only">老番仅等 BD 全集</option>
                   </Select>
                 </label>
@@ -1609,6 +1618,15 @@ export function DiscoverPage({
                     />
                     <span>搜索不到设置的备选字幕组时，允许任意其他通过过滤的字幕组作为备选</span>
                   </label>
+                  <label className="flex items-start gap-2 rounded-lg border border-cyan-500/25 bg-cyan-500/5 px-2.5 py-2 text-xs text-slate-200 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={preferBatch}
+                      onChange={(e) => setPreferBatch(e.target.checked)}
+                      className="mt-0.5 h-3.5 w-3.5 shrink-0 rounded accent-cyan-500"
+                    />
+                    <span>合集优先：缺失 ≥ 2 集且有同等顺位合集包时，优先打包下载（无合集自动回退单集）</span>
+                  </label>
                   <div className="block">
                     <span className="text-xs text-slate-400">排除关键词</span>
                     <TagListInput
@@ -1682,7 +1700,7 @@ export function DiscoverPage({
                   <Select
                     value={batchSubscribeMode}
                     onChange={(e) => {
-                      const m = e.target.value as 'web_only' | 'web_and_bd' | 'bd_only'
+                      const m = e.target.value as SubscribeMode
                       setBatchSubscribeMode(m)
                       if (m !== 'web_only' && !batchBdRuleId && (bdRulesQuery.data || [])[0]) {
                         setBatchBdRuleId(String((bdRulesQuery.data || [])[0].id))
@@ -1694,6 +1712,7 @@ export function DiscoverPage({
                   >
                     <option value="web_only">仅追更 WEB</option>
                     <option value="web_and_bd">追更 WEB + 完结洗 BD</option>
+                    <option value="bd_prefer">老番优先 BD（无 BD 回退 WEB）</option>
                     <option value="bd_only">老番仅等 BD 全集</option>
                   </Select>
                 </label>
@@ -1754,6 +1773,15 @@ export function DiscoverPage({
                       className="mt-0.5 h-3.5 w-3.5 shrink-0 rounded accent-amber-500"
                     />
                     <span>搜索不到设置的备选字幕组时，允许任意其他通过过滤的字幕组作为备选</span>
+                  </label>
+                  <label className="flex items-start gap-2 rounded-lg border border-cyan-500/25 bg-cyan-500/5 px-2.5 py-2 text-xs text-slate-200 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={batchPreferBatch}
+                      onChange={(e) => setBatchPreferBatch(e.target.checked)}
+                      className="mt-0.5 h-3.5 w-3.5 shrink-0 rounded accent-cyan-500"
+                    />
+                    <span>合集优先：缺失 ≥ 2 集且有同等顺位合集包时，优先打包下载（无合集自动回退单集）</span>
                   </label>
                   <div className="block">
                     <span className="text-xs text-slate-400">排除关键词</span>

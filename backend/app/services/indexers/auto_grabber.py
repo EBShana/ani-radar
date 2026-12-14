@@ -12,6 +12,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.catalog import EpisodeStatus, SeenRelease, Series, SeriesEpisode
+from app.models.task import DownloadTask
 from app.schemas.task import CreateOfflineTaskRequest
 from app.services.indexers.base import ReleaseItem
 from app.services.indexers.manager import IndexerManager
@@ -146,9 +147,11 @@ class AutoRssPoller:
         self,
         indexer_manager: IndexerManager,
         orchestrator: TaskOrchestrator,
+        bd_scanner: Any | None = None,
     ) -> None:
         self.indexer_manager = indexer_manager
         self.orchestrator = orchestrator
+        self.bd_scanner = bd_scanner
 
     async def _load_series_episode_state(
         self,
@@ -388,9 +391,31 @@ class AutoRssPoller:
                     best_movie = (cand, is_upgrade, upg_kind, replaces, rep_qb)
 
         winners: list[_SelectedWinner] = []
+        prefer_batch = bool((series.filter_rules or {}).get("prefer_batch", False))
         uncovered_missing = missing_eps - set(best_single.keys()) if has_ep_records else set()
+
+        prefer_batch_ok = False
+        if prefer_batch and best_batch is not None:
+            b_cand_pb, b_upg_pb, _, _, _ = best_batch
+            target_needed = missing_eps | (set(upgradeable_eps.keys()) if b_upg_pb else set())
+            if not has_ep_records:
+                covered_count = 2
+            else:
+                rng_pb = b_cand_pb.item.parsed.episode_range if b_cand_pb.item.parsed else None
+                if rng_pb is not None:
+                    covered_count = sum(1 for e in target_needed if rng_pb[0] <= e <= rng_pb[1])
+                else:
+                    covered_count = len(target_needed)
+            batch_tier_w = _tier_weight(b_cand_pb.tier)
+            single_max_tier_w = max(
+                (_tier_weight(v[0].tier) for v in best_single.values()),
+                default=0,
+            )
+            prefer_batch_ok = covered_count >= 2 and batch_tier_w >= single_max_tier_w
+
         use_batch = best_batch is not None and (
-            len(uncovered_missing) >= 2
+            prefer_batch_ok
+            or len(uncovered_missing) >= 2
             or (
                 not best_single
                 and (
@@ -552,6 +577,33 @@ class AutoRssPoller:
                             ep_row.subgroup = w.cand.subgroup
                             ep_row.subgroup_tier = persisted_tier
                             ep_row.release_version = max(1, w.cand.version)
+                elif w.ep_key == "batch":
+                    rng = winner.parsed.episode_range if winner.parsed else None
+                    batch_eps = list(
+                        (
+                            await session.execute(
+                                select(SeriesEpisode).where(
+                                    SeriesEpisode.series_id == series.id,
+                                    SeriesEpisode.season == series.season,
+                                    SeriesEpisode.ep_type == 0,
+                                )
+                            )
+                        )
+                        .scalars()
+                        .all()
+                    )
+                    for ep_row in batch_eps:
+                        if rng is not None and not (rng[0] <= ep_row.ep_number <= rng[1]):
+                            continue
+                        if ep_row.status == EpisodeStatus.MISSING:
+                            ep_row.status = EpisodeStatus.GRABBED
+                            ep_row.subgroup = w.cand.subgroup
+                            ep_row.subgroup_tier = persisted_tier
+                            ep_row.release_version = max(1, w.cand.version)
+                        elif w.is_upgrade and ep_row.status == EpisodeStatus.GRABBED:
+                            ep_row.subgroup = w.cand.subgroup
+                            ep_row.subgroup_tier = persisted_tier
+                            ep_row.release_version = max(1, w.cand.version)
 
                 stmt = sqlite_insert(SeenRelease).values(
                     {
@@ -652,6 +704,33 @@ class AutoRssPoller:
 
         # 2. Match candidates per monitored series (handles both missing & fallback->preferred upgrade)
         for s in monitored:
+            if s.subscribe_mode == "bd_only":
+                continue
+            if s.subscribe_mode == "bd_prefer" and s.bd_upgrade_rule_id is not None:
+                # Hold off WEB RSS grabs until the first BD scan has run or while a BD task is in progress
+                if s.bd_status == "searching" and s.bd_last_checked_at is None:
+                    continue
+                active_bd = (
+                    await session.execute(
+                        select(DownloadTask.id).where(
+                            DownloadTask.series_id == s.id,
+                            DownloadTask.upgrade_kind == "bd",
+                            DownloadTask.status.in_(
+                                [
+                                    "pending",
+                                    "submitted",
+                                    "downloading",
+                                    "cloud_completed",
+                                    "waiting_mount",
+                                    "ingesting",
+                                ]
+                            ),
+                        )
+                    )
+                ).scalar_one_or_none()
+                if active_bd is not None:
+                    continue
+
             ep_map, missing_eps, upgradeable_eps, has_ep_records = await self._load_series_episode_state(
                 session, s, aired_only=False
             )
@@ -772,6 +851,77 @@ class AutoRssPoller:
                 "skipped_reason": f"尚未开播 ({series.air_date})",
             }
 
+        # `bd_prefer` mode: for finished/old anime with a bound BD rule, try full-season BD batch FIRST.
+        # Only fall back to WEB search if no qualifying BD batch is found.
+        bd_fallback_reason = ""
+        bd_result: dict[str, Any] | None = None
+        if (
+            series.subscribe_mode == "bd_prefer"
+            and self.bd_scanner is not None
+            and series.bd_upgrade_rule_id is not None
+            and series.bd_status != "completed"
+            and (aired_missing or not has_ep_records or upgradeable_eps)
+        ):
+            from app.services.indexers.bd_scanner import is_series_finished_airing
+
+            bd_eligible = (not has_ep_records) or is_series_finished_airing(
+                series, list(ep_map.values())
+            )
+            if bd_eligible:
+                bd_res = await self.bd_scanner.search_bd_for_series(
+                    session, series, dry_run=dry_run, force=True
+                )
+                bd_result = bd_res
+                if bd_res.get("status") == "in_progress":
+                    return {
+                        "series_id": series.id,
+                        "series_title": series.title,
+                        "aired_missing_count": len(aired_missing),
+                        "upgradeable_count": len(upgradeable_eps),
+                        "locked_subgroup": series.locked_subgroup,
+                        "searched_queries": ["[BD 优先扫描]"],
+                        "checked_releases": int(bd_res.get("candidates_checked") or 0),
+                        "grabbed": [],
+                        "errors": dict(bd_res.get("errors") or {}),
+                        "skipped_reason": str(bd_res.get("reason") or "已有进行中的 BD 下载任务"),
+                        "bd_result": bd_res,
+                    }
+                if bd_res.get("grabbed"):
+                    bd_g = bd_res["grabbed"]
+                    rank_val = bd_g.get("bd_subgroup_rank")
+                    bd_grab_item: dict[str, Any] = {
+                        "series_id": series.id,
+                        "series_title": series.title,
+                        "episode_key": "bd_batch",
+                        "title": bd_g.get("title", ""),
+                        "indexer": bd_g.get("indexer", ""),
+                        "score": bd_g.get("score", 0),
+                        "subgroup": bd_g.get("subgroup", ""),
+                        "subgroup_tier": "preferred" if (rank_val is not None and int(rank_val) < 999) else "fallback",
+                        "is_upgrade": True,
+                        "upgrade_kind": "bd",
+                        "dry_run": dry_run,
+                    }
+                    if not dry_run:
+                        bd_grab_item["task_id"] = bd_g.get("task_id", "")
+                        bd_grab_item["task_status"] = bd_g.get("task_status", "")
+                    return {
+                        "series_id": series.id,
+                        "series_title": series.title,
+                        "aired_missing_count": len(aired_missing),
+                        "upgradeable_count": len(upgradeable_eps),
+                        "locked_subgroup": series.locked_subgroup,
+                        "searched_queries": ["[BD 优先命中]"],
+                        "checked_releases": int(bd_res.get("candidates_checked") or 0),
+                        "grabbed": [bd_grab_item],
+                        "errors": dict(bd_res.get("errors") or {}),
+                        "bd_preferred_hit": True,
+                        "bd_result": bd_res,
+                    }
+                bd_fallback_reason = str(
+                    bd_res.get("reason") or "未找到符合规则的 BD 全集，已自动回退搜索 WEB"
+                )
+
         if seen_guids is None or seen_hashes is None:
             seen_rows = (
                 await session.execute(select(SeenRelease.guid, SeenRelease.info_hash))
@@ -814,14 +964,20 @@ class AutoRssPoller:
         ]
         current_locked = (series.locked_subgroup or "").strip()
         has_pref_rules = bool(current_locked or pref_groups_cfg)
+        prefer_batch = bool((series.filter_rules or {}).get("prefer_batch", False))
 
-        def _inspect_coverage(items: list[ReleaseItem]) -> tuple[set[int], set[int], str]:
-            """Return (all_accepted_eps, preferred_eps_for_top_group, top_preferred_group_found)."""
+        def _inspect_coverage(
+            items: list[ReleaseItem],
+        ) -> tuple[set[int], set[int], str, bool, bool]:
+            """Return (all_accepted_eps, preferred_eps_for_top_group, top_preferred_group_found,
+            has_any_batch, has_preferred_batch)."""
             all_eps: set[int] = set()
             pref_eps_by_grp: dict[str, tuple[int, set[int]]] = {}
+            has_any_batch = False
+            has_pref_batch = False
             for c in items:
                 p = parse_anime_title(c.title)
-                if p.episode is None:
+                if p.episode is None and not p.is_batch:
                     continue
                 ok, _, _ = evaluate_release(
                     c.title,
@@ -832,10 +988,17 @@ class AutoRssPoller:
                 )
                 if not ok:
                     continue
-                all_eps.add(p.episode)
                 tier, grp, rank_idx = match_subgroup_tier(
                     p.subgroup, series.filter_rules, locked_subgroup=current_locked
                 )
+                if p.is_batch:
+                    has_any_batch = True
+                    if tier == "preferred":
+                        has_pref_batch = True
+                    continue
+                if p.episode is None:
+                    continue
+                all_eps.add(p.episode)
                 if tier == "preferred":
                     gkey = grp or p.subgroup
                     if gkey not in pref_eps_by_grp:
@@ -843,8 +1006,8 @@ class AutoRssPoller:
                     pref_eps_by_grp[gkey][1].add(p.episode)
             if pref_eps_by_grp:
                 best_grp = min(pref_eps_by_grp.items(), key=lambda kv: kv[1][0])[0]
-                return all_eps, pref_eps_by_grp[best_grp][1], best_grp
-            return all_eps, set(), ""
+                return all_eps, pref_eps_by_grp[best_grp][1], best_grp, has_any_batch, has_pref_batch
+            return all_eps, set(), "", has_any_batch, has_pref_batch
 
         async def _run_query(kw: str) -> None:
             res = await self.indexer_manager.search_all(
@@ -862,11 +1025,12 @@ class AutoRssPoller:
 
         for idx, kw in enumerate(queries):
             if idx > 0 and candidates and target_eps:
-                all_cov, pref_cov, _ = _inspect_coverage(candidates)
+                all_cov, pref_cov, _, has_any_b, has_pref_b = _inspect_coverage(candidates)
+                need_batch = prefer_batch and len(target_eps) >= 2
                 if has_pref_rules:
-                    if target_eps.issubset(pref_cov):
+                    if target_eps.issubset(pref_cov) and (not need_batch or has_pref_b):
                         break
-                elif target_eps.issubset(all_cov):
+                elif target_eps.issubset(all_cov) and (not need_batch or has_any_b):
                     break
             await _run_query(kw)
 
@@ -875,8 +1039,9 @@ class AutoRssPoller:
         # (e.g. EP 01-05) of the preferred subgroup off the general RSS feed window.
         # Querying "<title> <preferred_subgroup>" retrieves the full episode list of that group!
         if has_pref_rules and queries and (target_eps or (check_revisions and current_locked)):
-            _, pref_cov, top_pref_found = _inspect_coverage(candidates)
-            if (not target_eps) or (not target_eps.issubset(pref_cov)):
+            _, pref_cov, top_pref_found, _, has_pref_b = _inspect_coverage(candidates)
+            need_pref_batch = prefer_batch and len(target_eps) >= 2 and not has_pref_b
+            if (not target_eps) or (not target_eps.issubset(pref_cov)) or need_pref_batch:
                 primary_kw = queries[0]
                 if current_locked:
                     targeted_groups = [current_locked]
@@ -889,9 +1054,21 @@ class AutoRssPoller:
                     if sub_q in searched_queries:
                         continue
                     await _run_query(sub_q)
-                    _, pref_cov_after, found_after = _inspect_coverage(candidates)
-                    if target_eps.issubset(pref_cov_after) or (not top_pref_found and found_after):
+                    _, pref_cov_after, found_after, _, has_pref_b_after = _inspect_coverage(candidates)
+                    if (
+                        (target_eps.issubset(pref_cov_after) and (not (prefer_batch and len(target_eps) >= 2) or has_pref_b_after))
+                        or (not top_pref_found and found_after and not need_pref_batch)
+                    ):
                         break
+
+        # If `prefer_batch` is enabled for a multi-episode backfill and no batch has been seen yet,
+        # run one lightweight `<title> 合集` query to surface buried season packs.
+        if prefer_batch and queries and len(target_eps) >= 2:
+            _, _, _, has_any_b, has_pref_b = _inspect_coverage(candidates)
+            if not (has_pref_b if has_pref_rules else has_any_b):
+                batch_q = f"{queries[0]} 合集".strip()
+                if batch_q not in searched_queries:
+                    await _run_query(batch_q)
 
         winners, newly_locked, checked_count = self._select_winners(
             series,
@@ -914,7 +1091,7 @@ class AutoRssPoller:
             errors=errors,
         )
 
-        return {
+        out: dict[str, Any] = {
             "series_id": series.id,
             "series_title": series.title,
             "aired_missing_count": len(aired_missing),
@@ -925,6 +1102,11 @@ class AutoRssPoller:
             "grabbed": grabbed_summary,
             "errors": errors,
         }
+        if bd_fallback_reason:
+            out["bd_fallback_reason"] = bd_fallback_reason
+        if bd_result is not None:
+            out["bd_result"] = bd_result
+        return out
 
     async def search_missing_all(
         self,

@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_db_session, get_qb_downloader
 from app.core.config import Settings
-from app.models.catalog import SubscriptionPreset
+from app.models.catalog import BdUpgradeRule, SubscriptionPreset
 from app.schemas.catalog import SubscriptionPresetPayload, SubscriptionPresetResponse
 from app.services.downloaders.qbittorrent import QBittorrentDownloader, QBittorrentError
 
@@ -16,43 +16,74 @@ router = APIRouter(tags=["presets-and-bt"])
 
 
 async def ensure_default_presets(session: AsyncSession, cfg: Settings) -> None:
-    """Seed two ready-to-use presets on first boot if the table is empty."""
+    """Seed three ready-to-use presets on first boot if the table is empty."""
     existing = (await session.execute(select(SubscriptionPreset.id).limit(1))).scalar_one_or_none()
     if existing is not None:
         return
+    default_bd_rule_id = (
+        await session.execute(select(BdUpgradeRule.id).order_by(BdUpgradeRule.id.asc()).limit(1))
+    ).scalar_one_or_none()
     session.add_all(
         [
             SubscriptionPreset(
                 name="新番追更 · 115 云端",
-                description="115 离线秒传至隔离目录，云端直接移动重命名并刮削",
+                description="新番自动追更：115 离线下载并原地云端整理入库，完结后自动蹲守 BD 全集洗版（目标目录留空即沿用 115 全局设置）",
                 is_default=True,
                 downloader_type="p115",
                 transfer_mode="move",
-                target_dir=cfg.p115_default_target_dir,
+                target_dir="",
                 scrape=True,
                 channels=["mikan", "dmhy", "nyaa"],
-                preferred_subgroups=["LoliHouse", "VCB-Studio", "Nekomoe kissaten"],
-                fallback_subgroups=["ANi", "喵萌奶茶屋"],
+                preferred_subgroups=["LoliHouse", "Nekomoe kissaten", "SweetSub", "喵萌奶茶屋"],
+                fallback_subgroups=["ANi", "动漫国字幕组"],
+                allow_any_fallback=True,
+                prefer_batch=False,
                 include_keywords=[],
                 exclude_keywords=["生肉", "720p"],
                 preferred_resolutions=["1080p", "2160p", "720p"],
                 preferred_languages=["CHS", "Bilingual"],
+                subscribe_mode="web_and_bd" if default_bd_rule_id else "web_only",
+                bd_upgrade_rule_id=default_bd_rule_id,
+            ),
+            SubscriptionPreset(
+                name="老番收藏 · 优先 BD 与合集",
+                description="老番一键收藏：优先抓取 BD 全集，无 BD 时自动回退抓取 WEB 合集包，无合集再补单集（目标目录留空即沿用 115 全局设置）",
+                is_default=False,
+                downloader_type="p115",
+                transfer_mode="move",
+                target_dir="",
+                scrape=True,
+                channels=["mikan", "dmhy", "nyaa"],
+                preferred_subgroups=["VCB-Studio", "LoliHouse", "Nekomoe kissaten", "SweetSub"],
+                fallback_subgroups=["ANi", "喵萌奶茶屋"],
+                allow_any_fallback=True,
+                prefer_batch=True,
+                include_keywords=[],
+                exclude_keywords=["生肉", "720p"],
+                preferred_resolutions=["1080p", "2160p"],
+                preferred_languages=["CHS", "Bilingual"],
+                subscribe_mode="bd_prefer" if default_bd_rule_id else "web_only",
+                bd_upgrade_rule_id=default_bd_rule_id,
             ),
             SubscriptionPreset(
                 name="本地保种 · qBittorrent 硬链接",
-                description="推送至本地 qBittorrent 下载并硬链接入库，保留做种不占双倍空间",
+                description="本地 BT 保种：推送至 qBittorrent 下载后硬链接整理入库，保留做种不占双倍空间（目标目录留空即沿用 qB 全局设置）",
                 is_default=False,
                 downloader_type="qbittorrent",
                 transfer_mode="hardlink",
-                target_dir=cfg.qb_default_target_dir,
+                target_dir="",
                 scrape=True,
                 channels=["mikan", "dmhy", "nyaa"],
-                preferred_subgroups=["VCB-Studio", "LoliHouse", "ReinForce"],
+                preferred_subgroups=["LoliHouse", "VCB-Studio", "Nekomoe kissaten", "ReinForce"],
                 fallback_subgroups=["ANi", "喵萌奶茶屋"],
+                allow_any_fallback=True,
+                prefer_batch=False,
                 include_keywords=[],
-                exclude_keywords=["生肉"],
+                exclude_keywords=["生肉", "720p"],
                 preferred_resolutions=["1080p", "2160p"],
                 preferred_languages=["CHS", "Bilingual"],
+                subscribe_mode="web_and_bd" if default_bd_rule_id else "web_only",
+                bd_upgrade_rule_id=default_bd_rule_id,
             ),
         ]
     )

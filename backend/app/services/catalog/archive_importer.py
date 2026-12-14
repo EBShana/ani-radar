@@ -14,7 +14,7 @@ from sqlalchemy import text
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.config import Settings
+from app.core.config import Settings, httpx_proxy_kwargs
 from app.models.catalog import BgmEpisode, BgmRelation, BgmSubject, BgmSyncState
 
 logger = logging.getLogger(__name__)
@@ -237,7 +237,10 @@ class BgmArchiveImporter:
         if self._external_client is not None:
             resp = await self._external_client.get(url, timeout=30.0)
         else:
-            async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
+            proxy_kwargs = httpx_proxy_kwargs(self.settings.indexer_proxy)
+            async with httpx.AsyncClient(
+                timeout=30.0, follow_redirects=True, **proxy_kwargs
+            ) as client:
                 resp = await client.get(url)
         resp.raise_for_status()
         return resp.json()
@@ -253,7 +256,10 @@ class BgmArchiveImporter:
             resp.raise_for_status()
             tmp_dest.write_bytes(resp.content)
         else:
-            async with httpx.AsyncClient(timeout=300.0, follow_redirects=True) as client:
+            proxy_kwargs = httpx_proxy_kwargs(self.settings.indexer_proxy)
+            async with httpx.AsyncClient(
+                timeout=300.0, follow_redirects=True, **proxy_kwargs
+            ) as client:
                 async with client.stream("GET", download_url) as resp:
                     resp.raise_for_status()
                     with tmp_dest.open("wb") as fp:

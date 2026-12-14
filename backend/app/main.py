@@ -72,8 +72,8 @@ def create_app(
         catalog_service=catalog_service,
         downloaders={"p115": downloader, "qbittorrent": qb},
     )
-    auto_rss_poller = AutoRssPoller(indexers, orchestrator)
     bd_scanner = BdUpgradeScanner(indexers, orchestrator)
+    auto_rss_poller = AutoRssPoller(indexers, orchestrator, bd_scanner=bd_scanner)
     poll_lock = asyncio.Lock()
     rss_lock = asyncio.Lock()
     bd_lock = asyncio.Lock()
@@ -133,8 +133,8 @@ def create_app(
                 indexers.rebuild_builtin()
                 qb.reset_session()
                 logger.info("Loaded %d persisted settings from SQLite", len(loaded))
-            await ensure_default_presets(session, cfg)
             await ensure_default_bd_rules(session)
+            await ensure_default_presets(session, cfg)
             await ensure_default_naming_presets(session)
         scheduler: AsyncIOScheduler | None = None
         if cfg.enable_scheduler:
@@ -199,7 +199,7 @@ def create_app(
                 scheduler.shutdown(wait=False)
             await db.dispose()
 
-    app = FastAPI(title=cfg.app_name, version="0.2.0", lifespan=lifespan)
+    app = FastAPI(title=cfg.app_name, version="0.2.1", lifespan=lifespan)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],

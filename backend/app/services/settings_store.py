@@ -8,7 +8,13 @@ from sqlalchemy import select
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.config import Settings
+from app.core.config import (
+    DEFAULT_BGM_USER_AGENT,
+    LEGACY_DEFAULT_BGM_USER_AGENT,
+    MIN_BGM_COVER_CRAWL_INTERVAL_SECONDS,
+    Settings,
+    generate_default_bgm_user_agent,
+)
 from app.models.catalog import AppSetting
 
 logger = logging.getLogger(__name__)
@@ -32,8 +38,6 @@ EDITABLE_SETTING_KEYS: tuple[str, ...] = (
     "p115_api_min_interval_ms",
     "p115_cleanup_staging_dir_on_done",
     "p115_cleanup_offline_record_on_done",
-    "p115_monthly_quota",
-    "p115_api_min_interval_ms",
     # qBittorrent BT Downloader
     "qb_base_url",
     "qb_username",
@@ -133,8 +137,6 @@ _BOOL_KEYS = {
     "p115_check_mount_readiness",
     "p115_cleanup_staging_dir_on_done",
     "p115_cleanup_offline_record_on_done",
-    "p115_monthly_quota",
-    "p115_api_min_interval_ms",
     "renamer_keep_empty_dirs",
     "renamer_scan_all_files",
     "renamer_ignore_special_dirs",
@@ -174,7 +176,10 @@ def _coerce_value(key: str, raw: Any) -> Any:
     if key in _INT_KEYS:
         return int(raw)
     if key in _FLOAT_KEYS:
-        return float(raw)
+        val = float(raw)
+        if key == "bgm_cover_crawl_interval_seconds":
+            return max(MIN_BGM_COVER_CRAWL_INTERVAL_SECONDS, val)
+        return val
     if key in _NULLABLE_FLOAT_KEYS:
         if raw in (None, ""):
             return None
@@ -189,7 +194,10 @@ def _coerce_value(key: str, raw: Any) -> Any:
         if isinstance(raw, list):
             return [str(x).strip() for x in raw if str(x).strip()]
         return []
-    return "" if raw is None else str(raw).strip()
+    text = "" if raw is None else str(raw).strip()
+    if key == "bgm_user_agent" and not text:
+        return generate_default_bgm_user_agent()
+    return text
 
 
 def apply_setting_value(cfg: Settings, key: str, raw: Any) -> Any:
@@ -211,6 +219,23 @@ async def load_persisted_settings(session: AsyncSession, cfg: Settings) -> dict[
             loaded[row.key] = apply_setting_value(cfg, row.key, row.value_json)
         except Exception as exc:
             logger.warning("Skipping invalid persisted setting %s=%r: %s", row.key, row.value_json, exc)
+
+    # Ensure each deployment has its own isolated neutral Bangumi User-Agent persisted in SQLite.
+    # Respect explicit custom env/DB values; auto-generate only when unset, generic default, or legacy default.
+    current_ua = (cfg.bgm_user_agent or "").strip()
+    if not current_ua or current_ua in (DEFAULT_BGM_USER_AGENT, LEGACY_DEFAULT_BGM_USER_AGENT):
+        generated_ua = generate_default_bgm_user_agent()
+        cfg.bgm_user_agent = generated_ua
+        stmt = sqlite_insert(AppSetting).values(key="bgm_user_agent", value_json=generated_ua)
+        stmt = stmt.on_conflict_do_update(
+            index_elements=[AppSetting.key],
+            set_={"value_json": generated_ua},
+        )
+        await session.execute(stmt)
+        await session.commit()
+        loaded["bgm_user_agent"] = generated_ua
+        logger.info("Initialized per-instance Bangumi User-Agent: %s", generated_ua)
+
     return loaded
 
 

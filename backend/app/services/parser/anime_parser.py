@@ -244,9 +244,16 @@ def evaluate_release(
     reasons: list[str] = []
     score = 0
 
+    prefer_batch = bool(cfg.get("prefer_batch", False))
+    _BATCH_MARKER_EXCLUDES = {"合集", "全集", "全话", "全話", "batch", "complete", "collection"}
     for kw in cfg.get("exclude_keywords") or []:
-        if kw and str(kw).lower() in lower_title:
-            return False, -100, [f"命中排除关键词: {kw}"]
+        kw_str = str(kw).strip()
+        if not kw_str:
+            continue
+        if prefer_batch and parsed.is_batch and kw_str.lower() in _BATCH_MARKER_EXCLUDES:
+            continue
+        if kw_str.lower() in lower_title:
+            return False, -100, [f"命中排除关键词: {kw_str}"]
 
     include_kws = [str(kw) for kw in (cfg.get("include_keywords") or []) if kw]
     if include_kws:

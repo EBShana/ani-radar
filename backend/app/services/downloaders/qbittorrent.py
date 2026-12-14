@@ -149,7 +149,8 @@ class QBittorrentDownloader(BaseDownloader):
         if self._external_client is not None:
             resp = await _send(self._external_client)
         else:
-            async with httpx.AsyncClient(timeout=20.0) as client:
+            # Always talk to LAN/local qBittorrent directly, ignoring outbound HTTP_PROXY env vars
+            async with httpx.AsyncClient(timeout=20.0, trust_env=False) as client:
                 resp = await _send(client)
 
         if resp.status_code >= 400:

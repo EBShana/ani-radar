@@ -159,7 +159,7 @@ class CoverCrawler:
                         continue
                     await self.crawl_one(session, sid)
 
-                interval = max(0.3, float(self.settings.bgm_cover_crawl_interval_seconds))
+                interval = max(0.8, float(self.settings.bgm_cover_crawl_interval_seconds))
                 await asyncio.sleep(interval)
         except asyncio.CancelledError:
             raise

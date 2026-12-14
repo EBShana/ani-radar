@@ -29,6 +29,7 @@ const EMPTY_RULE: AutoSubscribeRulePayload = {
   preferred_subgroups: [],
   fallback_subgroups: [],
   allow_any_fallback: false,
+  prefer_batch: false,
   max_per_run: 15,
 }
 
@@ -142,6 +143,7 @@ export function AutoSubscribePanel() {
       preferred_subgroups: presetSubs,
       fallback_subgroups: presetFallbacks,
       allow_any_fallback: Boolean(defPreset?.allow_any_fallback),
+      prefer_batch: Boolean(defPreset?.prefer_batch),
     })
     setErr('')
     setEditingId('new')
@@ -159,6 +161,7 @@ export function AutoSubscribePanel() {
       preferred_subgroups: presetSubs,
       fallback_subgroups: presetFallbacks,
       allow_any_fallback: Boolean(preset?.allow_any_fallback),
+      prefer_batch: Boolean(preset?.prefer_batch),
     }))
   }
 
@@ -187,6 +190,7 @@ export function AutoSubscribePanel() {
       preferred_subgroups: subs,
       fallback_subgroups: fbs,
       allow_any_fallback: Boolean(r.allow_any_fallback),
+      prefer_batch: Boolean(r.prefer_batch),
       max_per_run: r.max_per_run,
     })
     setErr('')
@@ -574,6 +578,21 @@ export function AutoSubscribePanel() {
                   <strong className="text-amber-300">未命中备选字幕组时允许任意其他组兜底</strong>
                   <span className="block text-[11px] text-slate-400">
                     搜索不到首选和上方设置的备选字幕组时，允许任意其他通过过滤的字幕组作为备选
+                  </span>
+                </span>
+              </label>
+
+              <label className="flex items-start gap-2 rounded-lg border border-cyan-500/25 bg-cyan-500/5 px-3 py-2 text-xs text-slate-200 sm:col-span-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={Boolean(form.prefer_batch)}
+                  onChange={(e) => patch('prefer_batch', e.target.checked)}
+                  className="mt-0.5 h-4 w-4 shrink-0 rounded accent-cyan-500"
+                />
+                <span>
+                  <strong className="text-cyan-300">合集优先（老番优先打包下载全季）</strong>
+                  <span className="block text-[11px] text-slate-400">
+                    缺失 ≥ 2 集且存在同等顺位合集包时，优先打包下载，无合集则自动回退单集
                   </span>
                 </span>
               </label>

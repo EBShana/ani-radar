@@ -1,10 +1,45 @@
 from __future__ import annotations
 
+import secrets
+import urllib.parse
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+DEFAULT_BGM_USER_AGENT = "Ani-Radar/0.2.1 (self-hosted)"
+LEGACY_DEFAULT_BGM_USER_AGENT = "ani-radar/0.2.0 (https://github.com/EBShana/ani-radar)"
+MIN_BGM_COVER_CRAWL_INTERVAL_SECONDS = 0.8
+
+
+def generate_default_bgm_user_agent() -> str:
+    """Generate a neutral, per-instance Bangumi API User-Agent to isolate rate limits."""
+    return f"Ani-Radar/0.2.1 (self-hosted; id-{secrets.token_hex(4)})"
+
+
+def normalize_proxy_url(value: str) -> str:
+    """Normalize an outbound proxy URL (http://, https://, socks5://, socks5h://).
+    Bare `host:port` defaults to `http://host:port`. Empty string means no explicit override."""
+    text = (value or "").strip()
+    if not text:
+        return ""
+    if "://" not in text:
+        text = f"http://{text}"
+    scheme = urllib.parse.urlsplit(text).scheme.lower()
+    if scheme not in ("http", "https", "socks5", "socks5h"):
+        raise ValueError("代理地址仅支持 http://、https://、socks5:// 或 socks5h://")
+    return text
+
+
+def httpx_proxy_kwargs(proxy_url: str) -> dict[str, Any]:
+    """Return proxy kwargs for httpx.Client / httpx.AsyncClient.
+    - Explicit proxy configured -> `proxy=...`, `trust_env=False`.
+    - Blank -> `trust_env=True` so container HTTP_PROXY/HTTPS_PROXY/ALL_PROXY works."""
+    proxy = normalize_proxy_url(proxy_url)
+    if proxy:
+        return {"proxy": proxy, "trust_env": False}
+    return {"trust_env": True}
 
 
 class Settings(BaseSettings):
@@ -123,11 +158,13 @@ class Settings(BaseSettings):
     )
     bgm_archive_dir: str = "./data/bgm_archive"
     bgm_api_base_url: str = "https://api.bgm.tv"
-    bgm_user_agent: str = "ani-radar/0.2.0 (https://github.com/EBShana/ani-radar)"
+    bgm_user_agent: str = DEFAULT_BGM_USER_AGENT
     bgm_access_token: str = ""
     bgm_calendar_sync_hours: int = Field(default=12, ge=1)
     bgm_cover_crawl_enabled: bool = True
-    bgm_cover_crawl_interval_seconds: float = Field(default=1.2, ge=0.3)
+    bgm_cover_crawl_interval_seconds: float = Field(
+        default=1.2, ge=MIN_BGM_COVER_CRAWL_INTERVAL_SECONDS
+    )
 
     # Resource Indexer defaults (Mikan, DMHY, Nyaa)
     mikan_base_url: str = "https://mikanani.me"

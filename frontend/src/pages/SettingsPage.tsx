@@ -284,7 +284,12 @@ export function SettingsPage({ onOpenPresets }: { onOpenPresets?: () => void }) 
         indexer_proxy: form.indexer_proxy,
       })
       const res = await api.testTmdb(form.tmdb_api_key)
-      setTmdbStatus(res.message || 'TMDB 连接正常！')
+      const modeTag = res.proxy ? '（已通过代理）' : '（直连）'
+      if (res.ok) {
+        setTmdbStatus(`${res.message || 'TMDB 连接正常！'}${modeTag}`)
+      } else {
+        setTmdbStatus(`TMDB 连接失败${modeTag}：${res.detail || res.message || '未知错误'}`)
+      }
     } catch (e) {
       setTmdbStatus(`TMDB 连接失败: ${e instanceof Error ? e.message : String(e)}`)
     }
@@ -518,7 +523,7 @@ export function SettingsPage({ onOpenPresets }: { onOpenPresets?: () => void }) 
 
             <div className="grid grid-cols-1 gap-3 text-sm sm:grid-cols-2">
               <label className="block">
-                <span className="text-xs text-slate-400">115 离线下载目录 CID（直接下载到此目录，不建 task-xxx 子目录）</span>
+                <span className="text-xs text-slate-400">115 离线下载目录 CID（通过上方浏览选中，文件直接下载到此目录）</span>
                 <input
                   type="number"
                   value={form.p115_staging_cid}
@@ -527,18 +532,20 @@ export function SettingsPage({ onOpenPresets }: { onOpenPresets?: () => void }) 
                 />
               </label>
               <label className="block">
-                <span className="text-xs text-slate-400">对应挂载相对路径（相对 MEDIA_ROOT）</span>
+                <span className="text-xs text-slate-400">115 暂存目录的本地挂载路径（相对 MEDIA_ROOT，须与上方 CID 对应同一目录）</span>
                 <input
                   value={form.p115_staging_relative_path}
                   onChange={(e) => patch('p115_staging_relative_path', e.target.value)}
+                  placeholder="例如 115/云下载"
                   className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-white"
                 />
               </label>
               <label className="block">
-                <span className="text-xs text-slate-400">默认入库目标媒体库目录</span>
+                <span className="text-xs text-slate-400">115 默认目标动画库路径（相对 MEDIA_ROOT，须与暂存目录同挂载盘以云端秒移）</span>
                 <input
                   value={form.p115_default_target_dir}
                   onChange={(e) => patch('p115_default_target_dir', e.target.value)}
+                  placeholder="例如 115/library/anime"
                   className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-white"
                 />
               </label>
@@ -704,7 +711,7 @@ export function SettingsPage({ onOpenPresets }: { onOpenPresets?: () => void }) 
             <div>
               <h2 className="text-base font-semibold text-white">qBittorrent Web API (BT 下载通道)</h2>
               <p className="text-xs text-slate-400">
-                种子直接下载到指定保存目录（不再新建 task-xxx 子目录），完成后自动读取 qBittorrent 精确路径并以硬链接保种模式整理入库
+                推送种子至 qBittorrent 下载，完成后自动定位文件并以硬链接保种或移动方式整理入库
               </p>
             </div>
             <button
@@ -736,11 +743,11 @@ export function SettingsPage({ onOpenPresets }: { onOpenPresets?: () => void }) 
               </Select>
             </label>
             <label className="block">
-              <span className="text-xs text-slate-400">qBittorrent Web UI 地址</span>
+              <span className="text-xs text-slate-400">qBittorrent Web UI 地址（独立部署请填宿主机局域网 IP，不要填 127.0.0.1）</span>
               <input
                 value={form.qb_base_url}
                 onChange={(e) => patch('qb_base_url', e.target.value)}
-                placeholder="http://qbittorrent:8080 或 http://127.0.0.1:8080"
+                placeholder="例如 http://192.168.1.2:8080 或同 compose 内 http://qbittorrent:8080"
                 className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
               />
             </label>
@@ -780,7 +787,7 @@ export function SettingsPage({ onOpenPresets }: { onOpenPresets?: () => void }) 
               />
             </label>
             <label className="block">
-              <span className="text-xs text-slate-400">qB 下载保存目录（种子直接保存在此目录，不建 task-xxx）</span>
+              <span className="text-xs text-slate-400">qB 自身视角的下载目录（传给 qBittorrent 的绝对保存路径）</span>
               <input
                 value={form.qb_save_path}
                 onChange={(e) => patch('qb_save_path', e.target.value)}
@@ -789,7 +796,7 @@ export function SettingsPage({ onOpenPresets }: { onOpenPresets?: () => void }) 
               />
             </label>
             <label className="block">
-              <span className="text-xs text-slate-400">对应相对 MEDIA_ROOT 的路径（供内置整理引擎访问）</span>
+              <span className="text-xs text-slate-400">Ani-Radar 视角的下载目录（相对 MEDIA_ROOT，须与上方目录指向宿主机同一位置）</span>
               <input
                 value={form.qb_relative_path}
                 onChange={(e) => patch('qb_relative_path', e.target.value)}
@@ -798,7 +805,7 @@ export function SettingsPage({ onOpenPresets }: { onOpenPresets?: () => void }) 
               />
             </label>
             <label className="block">
-              <span className="text-xs text-slate-400">BT 默认目标媒体库目录（同卷支持硬链接）</span>
+              <span className="text-xs text-slate-400">BT 默认目标动画库目录（相对 MEDIA_ROOT，与下载目录同卷同挂载支持硬链接保种）</span>
               <input
                 value={form.qb_default_target_dir}
                 onChange={(e) => patch('qb_default_target_dir', e.target.value)}
@@ -832,7 +839,7 @@ export function SettingsPage({ onOpenPresets }: { onOpenPresets?: () => void }) 
               <div>
                 <h2 className="text-base font-semibold text-white">内置重命名与整理策略</h2>
                 <p className="text-xs text-slate-400">
-                  已整合 Anime Renamer 后半段引擎：直接基于已知 Bangumi ID / TMDB ID 整理入库，无需配置外部服务或 Webhook。命名模板请在「规则中心 → 重命名模板预设」编辑。
+                  内置整理与刮削引擎：下载完成后自动依据 Bangumi ID / TMDB ID 重命名整理入库并可选生成 NFO/海报。命名模板请在「规则中心 → 重命名模板预设」自定义。
                 </p>
               </div>
               {onOpenPresets && (
@@ -1308,9 +1315,9 @@ export function SettingsPage({ onOpenPresets }: { onOpenPresets?: () => void }) 
           <div className="space-y-4 rounded-2xl border border-slate-800 bg-slate-900/60 p-6">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
-                <h2 className="text-base font-semibold text-white">TMDB 元数据与作品命名语言</h2>
+                <h2 className="text-base font-semibold text-white">TMDB 元数据、外网代理与作品命名语言</h2>
                 <p className="text-xs text-slate-400">
-                  用于重命名命名查询、本地刮削补全单集剧照/背景图/季海报，外部代理自动复用「资源渠道」设置。
+                  外网全局代理同时作用于 TMDB、Bangumi API、GitHub 离线归档与资源站，不影响 115 与本地 qBittorrent。
                 </p>
               </div>
               <button
@@ -1374,6 +1381,18 @@ export function SettingsPage({ onOpenPresets }: { onOpenPresets?: () => void }) 
                   <option value="cn_jp_tw_en">简体 → 日文原名 → 繁体 → 英文</option>
                   <option value="cn_tw_en_jp">简体 → 繁体 → 英文 → 日文原名</option>
                 </Select>
+              </label>
+
+              <label className="block md:col-span-3">
+                <span className="text-xs text-slate-400">
+                  外网全局代理（支持 http:// 与 socks5://，留空则直连并兼容容器 HTTP_PROXY；Docker 中请填宿主机/NAS 局域网 IP 而非 127.0.0.1）
+                </span>
+                <input
+                  value={form.indexer_proxy}
+                  onChange={(e) => patch('indexer_proxy', e.target.value)}
+                  placeholder="例如 http://192.168.1.2:7890 或 socks5://192.168.1.2:7891"
+                  className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
+                />
               </label>
             </div>
           </div>
@@ -1473,11 +1492,11 @@ export function SettingsPage({ onOpenPresets }: { onOpenPresets?: () => void }) 
               />
             </label>
             <label className="block">
-              <span className="text-xs text-slate-400">后台封面慢爬请求间隔（秒，建议 ≥ 1.0 防限流）</span>
+              <span className="text-xs text-slate-400">后台封面慢爬请求间隔（秒，最小 0.8s，建议 ≥ 1.0 防限流）</span>
               <input
                 type="number"
                 step="0.1"
-                min={0.3}
+                min={0.8}
                 value={form.bgm_cover_crawl_interval_seconds}
                 onChange={(e) =>
                   patch('bgm_cover_crawl_interval_seconds', Number(e.target.value) || 1.2)
@@ -1495,10 +1514,11 @@ export function SettingsPage({ onOpenPresets }: { onOpenPresets?: () => void }) 
               启用后台自动缓慢爬取 Archive 条目封面（优先补当前浏览页与高分新番）
             </label>
             <label className="block">
-              <span className="text-xs text-slate-400">请求 User-Agent（Bangumi API 规范要求）</span>
+              <span className="text-xs text-slate-400">请求 User-Agent（默认按实例随机生成，留空保存可重新生成）</span>
               <input
                 value={form.bgm_user_agent}
                 onChange={(e) => patch('bgm_user_agent', e.target.value)}
+                placeholder="留空保存将自动生成独立的随机实例标识"
                 className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
               />
             </label>
@@ -1558,12 +1578,12 @@ export function SettingsPage({ onOpenPresets }: { onOpenPresets?: () => void }) 
               </label>
               <label className="block">
                 <span className="text-xs text-slate-400">
-                  资源站专用代理（仅用于抓取 RSS/种子，绝不影响 115 直连 IP）
+                  外网全局代理（与「元数据」页同步；作用于资源站 / TMDB / Bangumi / GitHub 归档，不影响 115 与本地 qB）
                 </span>
                 <input
                   value={form.indexer_proxy}
                   onChange={(e) => patch('indexer_proxy', e.target.value)}
-                  placeholder="留空直连，如 http://127.0.0.1:7890"
+                  placeholder="支持 http:// 与 socks5://，如 http://192.168.1.2:7890"
                   className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
                 />
               </label>

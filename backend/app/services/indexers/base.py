@@ -9,7 +9,7 @@ from typing import Any
 
 import httpx
 
-from app.core.config import Settings
+from app.core.config import Settings, httpx_proxy_kwargs
 from app.services.parser.anime_parser import ParsedRelease
 
 _SIZE_RE = re.compile(r"([\d.]+)\s*(B|KiB|KB|MiB|MB|GiB|GB|TiB|TB)", re.IGNORECASE)
@@ -140,9 +140,8 @@ class BaseIndexer(ABC):
         client_kwargs: dict[str, Any] = {
             "timeout": self.settings.indexer_timeout_seconds,
             "follow_redirects": True,
+            **httpx_proxy_kwargs(self.settings.indexer_proxy),
         }
-        if self.settings.indexer_proxy:
-            client_kwargs["proxy"] = self.settings.indexer_proxy
         async with httpx.AsyncClient(**client_kwargs) as client:
             resp = await client.get(url, params=params, headers=headers)
             resp.raise_for_status()

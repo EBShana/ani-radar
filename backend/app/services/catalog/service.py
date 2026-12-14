@@ -878,6 +878,7 @@ class CatalogService:
                 "preferred_subgroups": list(preset.preferred_subgroups or []),
                 "fallback_subgroups": list(preset.fallback_subgroups or []),
                 "allow_any_fallback": bool(preset.allow_any_fallback),
+                "prefer_batch": bool(preset.prefer_batch),
                 "include_keywords": list(preset.include_keywords or []),
                 "exclude_keywords": list(preset.exclude_keywords or []),
                 "preferred_resolutions": list(preset.preferred_resolutions or []),
@@ -962,8 +963,8 @@ class CatalogService:
             session.add(ep_obj)
             created_eps.append(ep_obj)
 
-        # If `web_and_bd` and the anime already finished airing, promote straight to `searching`
-        if resolved_mode == "web_and_bd" and resolved_bd_rule_id is not None:
+        # If `web_and_bd` or `bd_prefer` and the anime already finished airing, promote straight to `searching`
+        if resolved_mode in ("web_and_bd", "bd_prefer") and resolved_bd_rule_id is not None:
             from app.services.indexers.bd_scanner import is_series_finished_airing
 
             if is_series_finished_airing(series, created_eps):
@@ -1168,7 +1169,7 @@ class CatalogService:
             ):
                 series.bd_status = "completed"
                 series.bd_next_check_at = None
-            elif rule is not None and series.subscribe_mode in ("web_and_bd", "bd_only"):
+            elif rule is not None and series.subscribe_mode in ("web_and_bd", "bd_prefer", "bd_only"):
                 from app.services.indexers.bd_scanner import compute_next_bd_check_at
 
                 series.bd_status = "upgradable"

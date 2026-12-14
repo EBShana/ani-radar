@@ -68,7 +68,7 @@ class SubscribeSeriesRequest(BaseModel):
     mikan_bangumi_id: str = ""
     search_keywords: list[str] | None = None
     filter_rules: dict[str, Any] | None = None
-    subscribe_mode: Literal["", "web_only", "web_and_bd", "bd_only"] = ""
+    subscribe_mode: Literal["", "web_only", "web_and_bd", "bd_prefer", "bd_only"] = ""
     bd_upgrade_rule_id: int | None = None
 
 
@@ -77,7 +77,7 @@ class BatchSubscribeSeriesRequest(BaseModel):
     preset_id: int | None = None
     season: int = Field(default=1, ge=0)
     filter_rules: dict[str, Any] | None = None
-    subscribe_mode: Literal["", "web_only", "web_and_bd", "bd_only"] = ""
+    subscribe_mode: Literal["", "web_only", "web_and_bd", "bd_prefer", "bd_only"] = ""
     bd_upgrade_rule_id: int | None = None
 
 
@@ -91,7 +91,7 @@ class BatchUpdateSeriesRequest(BaseModel):
     apply_preset_id: int | None = None
     monitored: bool | None = None
     downloader_type: Literal["p115", "qbittorrent"] | None = None
-    subscribe_mode: Literal["web_only", "web_and_bd", "bd_only"] | None = None
+    subscribe_mode: Literal["web_only", "web_and_bd", "bd_prefer", "bd_only"] | None = None
     bd_upgrade_rule_id: int | None = None
     clear_bd_upgrade_rule: bool = False
 
@@ -110,7 +110,7 @@ class UpdateSeriesRequest(BaseModel):
     search_keywords: list[str] | None = None
     filter_rules: dict[str, Any] | None = None
     locked_subgroup: str | None = None
-    subscribe_mode: Literal["web_only", "web_and_bd", "bd_only"] | None = None
+    subscribe_mode: Literal["web_only", "web_and_bd", "bd_prefer", "bd_only"] | None = None
     bd_upgrade_rule_id: int | None = None
     clear_bd_upgrade_rule: bool = False
     reset_bd_state: bool = False
@@ -224,13 +224,14 @@ class SubscriptionPresetPayload(BaseModel):
     preferred_subgroups: list[str] = Field(default_factory=list)
     fallback_subgroups: list[str] = Field(default_factory=list)
     allow_any_fallback: bool = False
+    prefer_batch: bool = False
     include_keywords: list[str] = Field(default_factory=list)
     exclude_keywords: list[str] = Field(default_factory=list)
     preferred_resolutions: list[str] = Field(default_factory=lambda: ["1080p", "2160p", "720p"])
     preferred_languages: list[str] = Field(default_factory=lambda: ["CHS", "Bilingual"])
     min_size_mb: float | None = None
     max_size_mb: float | None = None
-    subscribe_mode: Literal["web_only", "web_and_bd", "bd_only"] = "web_only"
+    subscribe_mode: Literal["web_only", "web_and_bd", "bd_prefer", "bd_only"] = "web_only"
     bd_upgrade_rule_id: int | None = None
 
 
@@ -290,6 +291,7 @@ class AutoSubscribeRulePayload(BaseModel):
     preferred_subgroups: list[str] = Field(default_factory=list)
     fallback_subgroups: list[str] = Field(default_factory=list)
     allow_any_fallback: bool = False
+    prefer_batch: bool = False
     max_per_run: int = Field(default=20, ge=1, le=200)
 
 

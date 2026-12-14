@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Check, Copy, Edit3, Plus, Star, Trash2, X } from 'lucide-react'
-import { api, type SubscriptionPreset, type SubscriptionPresetPayload } from '../api'
+import { api, type SubscribeMode, type SubscriptionPreset, type SubscriptionPresetPayload } from '../api'
 import { useFeedback } from '../components/FeedbackProvider'
 import { Select } from '../components/Select'
 import { TagListInput } from '../components/TagListInput'
@@ -26,6 +26,7 @@ const EMPTY_FORM: SubscriptionPresetPayload = {
   preferred_subgroups: ['LoliHouse', 'VCB-Studio', 'Nekomoe kissaten'],
   fallback_subgroups: ['ANi', '喵萌奶茶屋'],
   allow_any_fallback: false,
+  prefer_batch: false,
   include_keywords: [],
   exclude_keywords: ['生肉', '720p'],
   preferred_resolutions: ['1080p', '2160p', '720p'],
@@ -36,9 +37,10 @@ const EMPTY_FORM: SubscriptionPresetPayload = {
   bd_upgrade_rule_id: null,
 }
 
-const SUBSCRIBE_MODE_LABELS: Record<'web_only' | 'web_and_bd' | 'bd_only', string> = {
+const SUBSCRIBE_MODE_LABELS: Record<SubscribeMode, string> = {
   web_only: '仅追更 WEB',
   web_and_bd: '追更 WEB + 完结洗 BD',
+  bd_prefer: '老番优先 BD（无 BD 回退 WEB）',
   bd_only: '老番仅等 BD 全集',
 }
 
@@ -124,6 +126,7 @@ export function PresetsPage({ embedded = false }: { embedded?: boolean } = {}) {
       preferred_subgroups: [...(p.preferred_subgroups || [])],
       fallback_subgroups: [...(p.fallback_subgroups || [])],
       allow_any_fallback: Boolean(p.allow_any_fallback),
+      prefer_batch: Boolean(p.prefer_batch),
       include_keywords: [...(p.include_keywords || [])],
       exclude_keywords: [...(p.exclude_keywords || [])],
       preferred_resolutions: [...(p.preferred_resolutions || [])],
@@ -244,6 +247,11 @@ export function PresetsPage({ embedded = false }: { embedded?: boolean } = {}) {
                 >
                   {SUBSCRIBE_MODE_LABELS[p.subscribe_mode || 'web_only']}
                 </span>
+                {p.prefer_batch && (
+                  <span className="rounded-md bg-cyan-500/15 px-2 py-0.5 text-cyan-300">
+                    合集优先
+                  </span>
+                )}
                 {p.bd_upgrade_rule_id && bdRuleMap.get(p.bd_upgrade_rule_id) && (
                   <span className="rounded-md bg-fuchsia-500/15 px-2 py-0.5 text-fuchsia-200">
                     BD规则: {bdRuleMap.get(p.bd_upgrade_rule_id)?.name}
@@ -453,7 +461,7 @@ export function PresetsPage({ embedded = false }: { embedded?: boolean } = {}) {
                 <Select
                   value={form.subscribe_mode}
                   onChange={(e) => {
-                    const nextMode = e.target.value as 'web_only' | 'web_and_bd' | 'bd_only'
+                    const nextMode = e.target.value as SubscribeMode
                     patch('subscribe_mode', nextMode)
                     if (nextMode !== 'web_only' && !form.bd_upgrade_rule_id && bdRules[0]) {
                       patch('bd_upgrade_rule_id', bdRules[0].id)
@@ -465,6 +473,7 @@ export function PresetsPage({ embedded = false }: { embedded?: boolean } = {}) {
                 >
                   <option value="web_only">仅追更 WEB（不洗 BD）</option>
                   <option value="web_and_bd">追更 WEB + 完结后自动洗 BD 全集</option>
+                  <option value="bd_prefer">老番优选：优先 BD 全集，无 BD 时回退 WEB</option>
                   <option value="bd_only">老番收藏：跳过 WEB，仅等 BD 全集</option>
                 </Select>
               </label>
@@ -531,6 +540,21 @@ export function PresetsPage({ embedded = false }: { embedded?: boolean } = {}) {
                   <strong className="text-amber-300">未命中备选字幕组时允许任意其他组兜底</strong>
                   <span className="block text-[11px] text-slate-400">
                     勾选后：当首选和上方指定备选字幕组都搜不到时，允许任意其他通过过滤规则的字幕组作为备选（优先级低于指定备选，后续扫到首选仍会自动洗版替换）
+                  </span>
+                </span>
+              </label>
+
+              <label className="flex items-start gap-2 rounded-lg border border-cyan-500/25 bg-cyan-500/5 px-3 py-2 text-xs text-slate-200 sm:col-span-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={Boolean(form.prefer_batch)}
+                  onChange={(e) => patch('prefer_batch', e.target.checked)}
+                  className="mt-0.5 h-4 w-4 shrink-0 rounded accent-cyan-500"
+                />
+                <span>
+                  <strong className="text-cyan-300">老番合集优先（打包下载全季，节省配额与任务数）</strong>
+                  <span className="block text-[11px] text-slate-400">
+                    勾选后：缺失 ≥ 2 集时，若搜到同等或更高顺位字幕组的合集包，优先 1 个任务打包下载（无合集时自动回退单集补全，并自动忽略排除词中的「合集/Batch」）
                   </span>
                 </span>
               </label>

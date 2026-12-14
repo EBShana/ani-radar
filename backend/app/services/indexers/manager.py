@@ -8,7 +8,7 @@ from typing import Any
 import httpx
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.config import Settings
+from app.core.config import Settings, httpx_proxy_kwargs
 from app.models.catalog import DiscoveredSubgroup
 from app.services.downloaders.p115 import extract_magnet_info_hash
 from app.services.downloaders.torrent import torrent_bytes_to_magnet
@@ -221,9 +221,8 @@ class IndexerManager:
                     client_kwargs: dict[str, Any] = {
                         "timeout": self.settings.indexer_timeout_seconds,
                         "follow_redirects": True,
+                        **httpx_proxy_kwargs(self.settings.indexer_proxy),
                     }
-                    if self.settings.indexer_proxy:
-                        client_kwargs["proxy"] = self.settings.indexer_proxy
                     async with httpx.AsyncClient(**client_kwargs) as client:
                         resp = await client.get(candidate_torrent)
                 resp.raise_for_status()

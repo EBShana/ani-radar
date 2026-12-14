@@ -27,7 +27,7 @@ import {
   Tv,
   X,
 } from 'lucide-react'
-import { api, formatBytes, type ReleaseItem, type SeriesItem } from '../api'
+import { api, formatBytes, type ReleaseItem, type SeriesItem, type SubscribeMode } from '../api'
 import { useFeedback } from '../components/FeedbackProvider'
 import { SearchableSelect } from '../components/SearchableSelect'
 import { Select } from '../components/Select'
@@ -46,6 +46,9 @@ function getBdBadge(item: SeriesItem): { label: string; cls: string } | null {
   }
   if (item.subscribe_mode === 'bd_only') {
     return { label: '仅等 BD', cls: 'bg-fuchsia-500/80 text-white' }
+  }
+  if (item.subscribe_mode === 'bd_prefer' && item.bd_status === 'searching') {
+    return { label: '优先 BD', cls: 'bg-purple-500/85 text-white' }
   }
   if (item.bd_status === 'searching') {
     return { label: '待洗 BD', cls: 'bg-amber-500/85 text-slate-950' }
@@ -89,7 +92,14 @@ const REGIONS = ['', '日本', '中国', '欧美', '韩国', '其他']
 const PLATFORMS = ['', 'TV', '剧场版', 'OVA', 'WEB']
 const LIBRARY_FILTERS_STORAGE_KEY = 'ani_radar_library_filters_v1'
 
-type LibraryBdFilter = '' | 'bd_completed' | 'bd_upgradable' | 'bd_searching' | 'bd_only' | 'web_only'
+type LibraryBdFilter =
+  | ''
+  | 'bd_completed'
+  | 'bd_upgradable'
+  | 'bd_searching'
+  | 'bd_prefer'
+  | 'bd_only'
+  | 'web_only'
 
 interface SavedLibraryFilters {
   libQ: string
@@ -146,7 +156,7 @@ function loadSavedLibraryFilters(): SavedLibraryFilters {
           : 'all',
       filterBdStatus:
         p.filterBdStatus &&
-        ['bd_completed', 'bd_upgradable', 'bd_searching', 'bd_only', 'web_only'].includes(
+        ['bd_completed', 'bd_upgradable', 'bd_searching', 'bd_prefer', 'bd_only', 'web_only'].includes(
           p.filterBdStatus,
         )
           ? p.filterBdStatus
@@ -219,9 +229,10 @@ export function LibraryPage({
   const [editSubgroups, setEditSubgroups] = useState<string[]>([])
   const [editFallbacks, setEditFallbacks] = useState<string[]>([])
   const [editAllowAnyFallback, setEditAllowAnyFallback] = useState(false)
+  const [editPreferBatch, setEditPreferBatch] = useState(false)
   const [editLockedSubgroup, setEditLockedSubgroup] = useState('')
   const [editExclude, setEditExclude] = useState<string[]>([])
-  const [editSubscribeMode, setEditSubscribeMode] = useState<'web_only' | 'web_and_bd' | 'bd_only'>('web_only')
+  const [editSubscribeMode, setEditSubscribeMode] = useState<SubscribeMode>('web_only')
   const [editBdRuleId, setEditBdRuleId] = useState<string>('')
   const [editResetBd, setEditResetBd] = useState(false)
 
@@ -308,7 +319,7 @@ export function LibraryPage({
   const [batchEditPresetId, setBatchEditPresetId] = useState<string>('')
   const [batchEditMonitored, setBatchEditMonitored] = useState<'' | 'true' | 'false'>('')
   const [batchEditDownloader, setBatchEditDownloader] = useState<'' | 'p115' | 'qbittorrent'>('')
-  const [batchEditMode, setBatchEditMode] = useState<'' | 'web_only' | 'web_and_bd' | 'bd_only'>('')
+  const [batchEditMode, setBatchEditMode] = useState<'' | SubscribeMode>('')
   const [batchEditBdRuleId, setBatchEditBdRuleId] = useState<string>('')
   const [batchEditErr, setBatchEditErr] = useState('')
 
@@ -445,10 +456,15 @@ export function LibraryPage({
     onSuccess: (res) => {
       if (res.skipped_reason) {
         setGrabMsg(`无需补全：${res.skipped_reason}`)
+      } else if (res.bd_preferred_hit) {
+        setGrabMsg(
+          `BD 优先命中！已跳过 WEB 并推送全集 BD 任务（检查 ${res.checked_releases} 条候选）：${res.grabbed[0]?.title || ''}`,
+        )
       } else {
         const errCount = Object.keys(res.errors || {}).length
+        const fbPrefix = res.bd_fallback_reason ? `${res.bd_fallback_reason}；` : ''
         setGrabMsg(
-          `缺失集检索完成（已播缺失 ${res.aired_missing_count} 集，检查 ${res.checked_releases} 条候选）：新推送 ${res.grabbed.length} 个下载任务` +
+          `${fbPrefix}缺失集检索完成（已播缺失 ${res.aired_missing_count} 集，检查 ${res.checked_releases} 条候选）：新推送 ${res.grabbed.length} 个下载任务` +
             (errCount > 0 ? `（${errCount} 项异常）` : ''),
         )
       }
@@ -550,6 +566,7 @@ export function LibraryPage({
     setEditSubgroups([...((rules.preferred_subgroups as string[] | undefined) || [])])
     setEditFallbacks([...((rules.fallback_subgroups as string[] | undefined) || [])])
     setEditAllowAnyFallback(Boolean(rules.allow_any_fallback))
+    setEditPreferBatch(Boolean(rules.prefer_batch))
     setEditLockedSubgroup(s.locked_subgroup || '')
     setEditExclude([...((rules.exclude_keywords as string[] | undefined) || [])])
     setEditSubscribeMode(s.subscribe_mode || 'web_only')
@@ -676,6 +693,7 @@ export function LibraryPage({
         ) {
           return false
         }
+        if (filterBdStatus === 'bd_prefer' && item.subscribe_mode !== 'bd_prefer') return false
         if (filterBdStatus === 'bd_only' && item.subscribe_mode !== 'bd_only') return false
         if (filterBdStatus === 'web_only' && (item.subscribe_mode || 'web_only') !== 'web_only') {
           return false
@@ -876,6 +894,7 @@ export function LibraryPage({
       bd_completed: 'BD 终版',
       bd_upgradable: 'BD 可升阶',
       bd_searching: '待洗 BD',
+      bd_prefer: '优先 BD',
       bd_only: '老番仅等 BD',
       web_only: '仅 WEB',
     }
@@ -1140,6 +1159,11 @@ export function LibraryPage({
               <span className="rounded-md bg-slate-800 px-2.5 py-1 text-slate-400">
                 目标库: {series.target_dir || '默认'}
               </span>
+              {Boolean((series.filter_rules as Record<string, unknown> | undefined)?.prefer_batch) && (
+                <span className="rounded-md bg-cyan-500/20 px-2.5 py-1 font-medium text-cyan-300">
+                  合集优先
+                </span>
+              )}
               {series.locked_subgroup && (
                 <span className="rounded-md bg-emerald-500/20 px-2.5 py-1 font-medium text-emerald-300">
                   已锁定首选源: {series.locked_subgroup}
@@ -1361,6 +1385,20 @@ export function LibraryPage({
                   </span>
                 </span>
               </label>
+              <label className="flex items-center gap-2 rounded-lg border border-cyan-500/25 bg-cyan-500/5 px-3 py-2 text-xs text-slate-200 sm:col-span-2 lg:col-span-3 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={editPreferBatch}
+                  onChange={(e) => setEditPreferBatch(e.target.checked)}
+                  className="h-4 w-4 shrink-0 rounded accent-cyan-500"
+                />
+                <span>
+                  <strong className="text-cyan-300">老番合集优先</strong>
+                  <span className="ml-1.5 text-slate-400">
+                    （缺失 ≥ 2 集且有同等顺位合集包时，优先打包下载，无合集自动回退单集）
+                  </span>
+                </span>
+              </label>
               <div className="block sm:col-span-2 lg:col-span-3">
                 <span className="text-xs text-slate-400">排除关键词</span>
                 <TagListInput
@@ -1378,7 +1416,7 @@ export function LibraryPage({
                 <Select
                   value={editSubscribeMode}
                   onChange={(e) => {
-                    const m = e.target.value as 'web_only' | 'web_and_bd' | 'bd_only'
+                    const m = e.target.value as SubscribeMode
                     setEditSubscribeMode(m)
                     if (m !== 'web_only' && !editBdRuleId && (bdRulesQuery.data || [])[0]) {
                       setEditBdRuleId(String((bdRulesQuery.data || [])[0].id))
@@ -1390,6 +1428,7 @@ export function LibraryPage({
                 >
                   <option value="web_only">仅追更 WEB（不洗 BD）</option>
                   <option value="web_and_bd">追更 WEB + 完结后自动洗 BD 全集</option>
+                  <option value="bd_prefer">老番优选：优先 BD 全集，无 BD 时回退 WEB</option>
                   <option value="bd_only">老番收藏：跳过 WEB，仅等 BD 全集</option>
                 </Select>
               </label>
@@ -1450,6 +1489,7 @@ export function LibraryPage({
                         preferred_subgroups: editSubgroups,
                         fallback_subgroups: editFallbacks,
                         allow_any_fallback: editAllowAnyFallback,
+                        prefer_batch: editPreferBatch,
                         exclude_keywords: editExclude,
                       },
                     },
@@ -1523,7 +1563,7 @@ export function LibraryPage({
 
         <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-5">
           <h3 className="mb-3 text-sm font-semibold text-slate-200">
-            分集入库状态（仅以 Anime Renamer 最终重命名落盘结果为准）
+            分集入库状态（以内置整理引擎实际重命名落盘结果为准）
           </h3>
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
             {episodes.map((ep) => (
@@ -1904,6 +1944,7 @@ export function LibraryPage({
                         { id: 'bd_completed', label: 'BD 终版' },
                         { id: 'bd_upgradable', label: 'BD 可升阶' },
                         { id: 'bd_searching', label: '待洗 BD' },
+                        { id: 'bd_prefer', label: '优先 BD' },
                         { id: 'bd_only', label: '老番仅等 BD' },
                         { id: 'web_only', label: '仅 WEB' },
                       ] as const
@@ -2320,10 +2361,10 @@ export function LibraryPage({
                 <Select
                   value={batchEditMode}
                   onChange={(e) => {
-                    const m = e.target.value as '' | 'web_only' | 'web_and_bd' | 'bd_only'
+                    const m = e.target.value as '' | SubscribeMode
                     setBatchEditMode(m)
                     if (
-                      (m === 'web_and_bd' || m === 'bd_only') &&
+                      (m === 'web_and_bd' || m === 'bd_prefer' || m === 'bd_only') &&
                       !batchEditBdRuleId &&
                       (bdRulesQuery.data || [])[0]
                     ) {
@@ -2337,6 +2378,7 @@ export function LibraryPage({
                   <option value="">保持不变</option>
                   <option value="web_only">仅追更 WEB（关闭 BD 洗版）</option>
                   <option value="web_and_bd">追更 WEB + 完结后自动洗 BD 全集</option>
+                  <option value="bd_prefer">老番优选：优先 BD 全集，无 BD 时回退 WEB</option>
                   <option value="bd_only">老番收藏：跳过 WEB，仅等 BD 全集</option>
                 </Select>
               </label>
