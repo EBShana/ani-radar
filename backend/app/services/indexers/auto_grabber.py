@@ -185,8 +185,9 @@ class AutoRssPoller:
         ep_map: dict[int, SeriesEpisode] = {}
         missing_eps: set[int] = set()
         upgradeable_eps: dict[int, SeriesEpisode] = {}
+        current_locked = (series.locked_subgroup or "").strip()
         has_pref_configured = bool(
-            (series.filter_rules or {}).get("preferred_subgroups") or series.locked_subgroup
+            (series.filter_rules or {}).get("preferred_subgroups") or current_locked
         )
 
         for ep in all_main_eps:
@@ -198,8 +199,15 @@ class AutoRssPoller:
             elif (
                 has_pref_configured
                 and ep.status in (EpisodeStatus.AVAILABLE, EpisodeStatus.GRABBED)
-                and ep.subgroup_tier != "preferred"
                 and ep.source_tier != "bd"
+                and (
+                    ep.subgroup_tier != "preferred"
+                    or (
+                        current_locked
+                        and ep.subgroup
+                        and not subgroup_matches_configured(ep.subgroup, current_locked)
+                    )
+                )
             ):
                 upgradeable_eps[ep.ep_number] = ep
 
@@ -804,6 +812,7 @@ class AutoRssPoller:
         seen_guids: set[str] | None = None,
         seen_hashes: set[str] | None = None,
         check_revisions: bool = False,
+        skip_bd_prefer: bool = False,
     ) -> dict[str, Any]:
         """Actively query indexers by keyword for a single series to find and grab
         all aired missing episodes, upgrade fallback episodes to the locked preferred subgroup,
@@ -867,7 +876,8 @@ class AutoRssPoller:
         bd_fallback_reason = ""
         bd_result: dict[str, Any] | None = None
         if (
-            series.subscribe_mode == "bd_prefer"
+            not skip_bd_prefer
+            and series.subscribe_mode == "bd_prefer"
             and self.bd_scanner is not None
             and series.bd_upgrade_rule_id is not None
             and series.bd_status != "completed"

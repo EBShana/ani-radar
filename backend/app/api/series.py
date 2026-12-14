@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import desc, select
+from pydantic import BaseModel, Field
+from sqlalchemy import delete, desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import (
@@ -15,7 +16,15 @@ from app.api.deps import (
     get_db_session,
     get_indexer_manager,
 )
-from app.models.catalog import BgmSubject, Series, SeriesEpisode, SubscriptionPreset
+from app.models.catalog import (
+    BdUpgradeRule,
+    BgmSubject,
+    EpisodeStatus,
+    SeenRelease,
+    Series,
+    SeriesEpisode,
+    SubscriptionPreset,
+)
 from app.schemas.catalog import (
     BatchDeleteSeriesRequest,
     BatchSubscribeSeriesRequest,
@@ -30,8 +39,17 @@ from app.services.catalog.service import CatalogService
 from app.services.indexers.auto_grabber import AutoRssPoller
 from app.services.indexers.bd_scanner import BdUpgradeScanner, is_series_finished_airing
 from app.services.indexers.manager import IndexerManager
+from app.services.parser.subgroups import subgroup_matches_configured
 
 router = APIRouter(prefix="/api/series", tags=["series"])
+
+
+class SwitchSeriesSourceRequest(BaseModel):
+    target_subgroup: str = Field(..., min_length=1, max_length=128, description="目标字幕组/压制组名称")
+    source_type: Literal["web", "bd"] = Field(
+        default="web", description="换源类型：web=常规追更/老番WEB换源；bd=BD全集换源"
+    )
+    search_now: bool = Field(default=True, description="是否立即搜索并触发换源下载")
 
 
 @router.post("", response_model=SeriesResponse)
@@ -532,3 +550,161 @@ async def search_bd_single_series(
     if series is None:
         raise HTTPException(status_code=404, detail=f"未找到订阅番剧 {series_id}")
     return await scanner.search_bd_for_series(session, series, dry_run=dry_run, force=True)
+
+
+@router.post("/{series_id}/switch-source")
+async def switch_series_source(
+    series_id: int,
+    body: SwitchSeriesSourceRequest,
+    session: AsyncSession = Depends(get_db_session),
+    catalog: CatalogService = Depends(get_catalog_service),
+    poller: AutoRssPoller = Depends(get_auto_rss_poller),
+    scanner: BdUpgradeScanner = Depends(get_bd_scanner),
+) -> dict[str, Any]:
+    """Switch a series (new airing, completed old anime, or BD) to a specific target subgroup:
+    updates the series' locked subgroup & filter rules, prepares existing non-matching episodes
+    for seamless replacement (old files + companion subtitles + old qB torrents cleaned up only
+    after the new source finishes ingesting), clears stale SeenRelease dedup rows for this series,
+    and optionally triggers an immediate search."""
+    series = await session.get(Series, series_id)
+    if series is None:
+        raise HTTPException(status_code=404, detail=f"未找到订阅动画 {series_id}")
+
+    target_grp = body.target_subgroup.strip()
+    if not target_grp:
+        raise HTTPException(status_code=400, detail="请指定目标发布组 / 字幕组")
+
+    now_dt = datetime.now(timezone.utc)
+    rules = dict(series.filter_rules or {})
+
+    # Clear previous SeenRelease dedup entries for this series so target_grp releases can be re-grabbed
+    seen_del = await session.execute(
+        delete(SeenRelease).where(SeenRelease.series_id == series.id)
+    )
+    cleared_seen = int(seen_del.rowcount or 0)
+    downgraded_eps = 0
+
+    if body.source_type == "web":
+        # Lock series to target_grp and prepend it to preferred_subgroups (deduped)
+        existing_prefs = [
+            str(g).strip() for g in (rules.get("preferred_subgroups") or []) if str(g).strip()
+        ]
+        new_prefs = [target_grp] + [
+            g for g in existing_prefs if not subgroup_matches_configured(g, target_grp)
+        ]
+        rules["preferred_subgroups"] = new_prefs
+        rules.pop("bd_target_subgroup", None)
+        series.filter_rules = rules
+        series.locked_subgroup = target_grp
+        if series.subscribe_mode == "bd_only":
+            series.subscribe_mode = "web_only"
+
+        eps = list(
+            (
+                await session.execute(
+                    select(SeriesEpisode).where(
+                        SeriesEpisode.series_id == series.id,
+                        SeriesEpisode.season == series.season,
+                        SeriesEpisode.ep_type == 0,
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for ep in eps:
+            if ep.status not in (EpisodeStatus.AVAILABLE, EpisodeStatus.GRABBED):
+                continue
+            same_grp = bool(ep.subgroup and subgroup_matches_configured(ep.subgroup, target_grp))
+            if not same_grp or ep.source_tier == "bd":
+                ep.subgroup_tier = "fallback"
+                if ep.source_tier == "bd":
+                    ep.source_tier = "web"
+                downgraded_eps += 1
+
+        await session.commit()
+        await session.refresh(series)
+
+        search_res: dict[str, Any] | None = None
+        if body.search_now:
+            search_res = await poller.search_missing_for_series(
+                session,
+                series,
+                dry_run=False,
+                check_revisions=True,
+                skip_bd_prefer=True,
+            )
+            await session.refresh(series)
+
+        grabbed_cnt = len((search_res or {}).get("grabbed") or [])
+        msg = f"已将锁定字幕组切换为「{target_grp}」（待换源旧集 {downgraded_eps} 集）"
+        if body.search_now:
+            if grabbed_cnt > 0:
+                msg += f"，已推送 {grabbed_cnt} 个换源下载任务（入库后自动替换旧文件及外挂字幕）"
+            else:
+                skipped_r = (search_res or {}).get("skipped_reason")
+                msg += (
+                    f"，{skipped_r}"
+                    if skipped_r
+                    else "，暂未搜到新源资源，后续自动追番搜到后将自动替换"
+                )
+    else:
+        # BD full-season switch: lock per-series BD target subgroup without mutating shared BdUpgradeRule
+        rules["bd_target_subgroup"] = target_grp
+        series.filter_rules = rules
+        series.locked_subgroup = target_grp
+        if series.subscribe_mode == "web_only":
+            series.subscribe_mode = "web_and_bd"
+        if series.bd_upgrade_rule_id is None:
+            default_bd_rule = (
+                await session.execute(
+                    select(BdUpgradeRule)
+                    .order_by(BdUpgradeRule.id.asc())
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if default_bd_rule is not None:
+                series.bd_upgrade_rule_id = default_bd_rule.id
+
+        series.bd_status = "searching"
+        series.bd_subgroup_rank = None
+        series.bd_empty_checks = 0
+        series.bd_next_check_at = now_dt
+        await session.commit()
+        await session.refresh(series)
+
+        search_res = None
+        if body.search_now:
+            search_res = await scanner.search_bd_for_series(
+                session,
+                series,
+                dry_run=False,
+                force=True,
+                target_subgroup=target_grp,
+            )
+            await session.refresh(series)
+
+        grabbed_bd = (search_res or {}).get("grabbed")
+        msg = f"已将目标 BD 发布组切换为「{target_grp}」"
+        if body.search_now:
+            if grabbed_bd:
+                msg += f"，已命中并推送全集 BD 换源任务（入库后自动替换旧文件）：{grabbed_bd.get('title', '')}"
+            else:
+                reason = (search_res or {}).get("reason") or "暂未搜到该发布组的全集 BD 资源"
+                msg += f"，{reason}"
+
+    data = SeriesResponse.model_validate(series).model_dump(mode="json")
+    data["episode_stats"] = await catalog.get_series_episode_stats(session, series.id)
+    bgm = await session.get(BgmSubject, series.bangumi_id) if series.bangumi_id else None
+    _attach_bgm_meta(data, bgm)
+
+    return {
+        "ok": True,
+        "target_subgroup": target_grp,
+        "source_type": body.source_type,
+        "downgraded_episodes_count": downgraded_eps,
+        "cleared_seen_count": cleared_seen,
+        "message": msg,
+        "search_result": search_res,
+        "series": data,
+    }

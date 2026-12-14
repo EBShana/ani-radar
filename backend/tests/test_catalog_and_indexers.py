@@ -2605,6 +2605,213 @@ async def test_classic_anime_bd_parser_pixel_res_exclusion_and_logs_api(tmp_path
             assert logs_after["total"] == 0
 
 
+@pytest.mark.asyncio
+async def test_manual_switch_source_for_web_and_bd(tmp_path: Path) -> None:
+    """Verify POST /api/series/{id}/switch-source for both WEB (new/old anime) and BD:
+    1. WEB switch updates locked_subgroup + preferred_subgroups[0], downgrades non-target
+       already-available episodes, clears stale SeenRelease rows, and immediately grabs
+       new subgroup upgrades with `replaces_file_paths`.
+    2. BD switch can replace an already-completed rank-0 BD with a user-specified BD subgroup
+       without mutating the shared BdUpgradeRule."""
+    from app.models.catalog import BdUpgradeRule, EpisodeStatus, SeenRelease, Series, SeriesEpisode
+    from app.models.task import DownloadTask
+    from app.services.downloaders.base import BaseDownloader, CloudDownloadState, DownloadPollResult, SubmittedDownload
+    from app.services.indexers.base import ReleaseItem
+
+    class _DummyDownloader(BaseDownloader):
+        def __init__(self) -> None:
+            self.submitted: list[tuple[str, str]] = []
+
+        async def submit(self, *, task_id: str, url: str) -> SubmittedDownload:
+            self.submitted.append((task_id, url))
+            return SubmittedDownload(
+                info_hash=f"{len(self.submitted):040x}",
+                staging_parent_cid=10000,
+                staging_folder_cid=0,
+                staging_folder_name="",
+                ingest_relative_path="115/downloads",
+            )
+
+        async def poll(self, **kwargs) -> DownloadPollResult:  # type: ignore[override]
+            return DownloadPollResult(state=CloudDownloadState.DOWNLOADING, progress=10.0, file_count=0)
+
+        async def check_connection(self) -> dict:
+            return {"ok": True}
+
+        async def cleanup_after_ingest(self, **kwargs) -> None:  # type: ignore[override]
+            return None
+
+    cfg = Settings(
+        database_url=f"sqlite+aiosqlite:///{tmp_path / 'switch_src.db'}",
+        media_root=tmp_path / "media",
+        enable_scheduler=False,
+    )
+    dl = _DummyDownloader()
+    app = create_app(cfg, p115_downloader=dl)
+
+    fake_releases = [
+        ReleaseItem(
+            guid="rel-lolihouse-01",
+            title="[LoliHouse] Sousou no Frieren - 01 [WebRip 1080p HEVC-10bit AAC].mkv",
+            indexer_name="mikan",
+            download_url="magnet:?xt=urn:btih:" + "11" * 20,
+            magnet_url="magnet:?xt=urn:btih:" + "11" * 20,
+            info_hash="11" * 20,
+            size_bytes=500 * 1024 * 1024,
+        ),
+        ReleaseItem(
+            guid="rel-moozzi2-bd",
+            title="[Moozzi2] Sousou no Frieren [01-02 Fin][BDRip 1080p HEVC-10bit]",
+            indexer_name="nyaa",
+            download_url="magnet:?xt=urn:btih:" + "22" * 20,
+            magnet_url="magnet:?xt=urn:btih:" + "22" * 20,
+            info_hash="22" * 20,
+            size_bytes=4000 * 1024 * 1024,
+        ),
+    ]
+
+    async def _fake_search_all(keyword: str, *, channels=None, limit_per_channel=100, **kwargs):
+        return {
+            "keyword": keyword,
+            "channels": channels or ["mikan", "nyaa"],
+            "total": len(fake_releases),
+            "errors": {},
+            "items": list(fake_releases),
+        }
+
+    async with app.router.lifespan_context(app):
+        app.state.indexer_manager.search_all = _fake_search_all  # type: ignore[method-assign]
+
+        async with app.state.db.session_factory() as s:
+            bd_rule = BdUpgradeRule(
+                name="默认 BD 规则",
+                preferred_subgroups=["VCB-Studio"],
+                allow_any_fallback=False,
+                exclude_keywords=["720p", "web"],
+                preferred_resolutions=["1080p", "2160p"],
+            )
+            s.add(bd_rule)
+            await s.flush()
+
+            series = Series(
+                bangumi_id=400602,
+                title="Sousou no Frieren",
+                original_title="葬送のフリーレン",
+                media_type="tv",
+                season=1,
+                total_episodes=2,
+                air_date="2023-09-29",
+                locked_subgroup="ANi",
+                subscribe_mode="web_and_bd",
+                bd_upgrade_rule_id=bd_rule.id,
+                bd_status="searching",
+                search_keywords=["Sousou no Frieren"],
+                filter_rules={
+                    "preferred_subgroups": ["ANi"],
+                    "fallback_subgroups": [],
+                    "allow_any_fallback": False,
+                    "exclude_keywords": ["720p"],
+                },
+            )
+            s.add(series)
+            await s.flush()
+
+            ep1 = SeriesEpisode(
+                series_id=series.id,
+                season=1,
+                ep_number=1,
+                ep_type=0,
+                air_date="2023-09-29",
+                status=EpisodeStatus.AVAILABLE,
+                file_path="/media/anime/Frieren/S01E01-ANi.mkv",
+                subgroup="ANi",
+                subgroup_tier="preferred",
+                source_tier="web",
+            )
+            ep2 = SeriesEpisode(
+                series_id=series.id,
+                season=1,
+                ep_number=2,
+                ep_type=0,
+                air_date="2023-10-06",
+                status=EpisodeStatus.AVAILABLE,
+                file_path="/media/anime/Frieren/S01E02-ANi.mkv",
+                subgroup="ANi",
+                subgroup_tier="preferred",
+                source_tier="web",
+            )
+            s.add_all([ep1, ep2])
+            # Plant a stale SeenRelease for LoliHouse EP01 to prove switch-source clears it
+            s.add(
+                SeenRelease(
+                    guid="rel-lolihouse-01",
+                    info_hash="11" * 20,
+                    indexer_name="mikan",
+                    title="stale",
+                    download_url="magnet:?xt=urn:btih:" + "11" * 20,
+                    series_id=series.id,
+                    grabbed=True,
+                )
+            )
+            await s.commit()
+            sid = series.id
+            bd_rule_id = bd_rule.id
+
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            # 1) WEB switch ANi -> LoliHouse
+            res_web = (
+                await client.post(
+                    f"/api/series/{sid}/switch-source",
+                    json={"target_subgroup": "LoliHouse", "source_type": "web", "search_now": True},
+                )
+            ).json()
+            assert res_web["ok"] is True
+            assert res_web["downgraded_episodes_count"] == 2
+            assert res_web["cleared_seen_count"] == 1
+            assert res_web["series"]["locked_subgroup"] == "LoliHouse"
+            assert res_web["series"]["filter_rules"]["preferred_subgroups"][0] == "LoliHouse"
+            grabbed_web = res_web["search_result"]["grabbed"]
+            assert len(grabbed_web) == 1
+            assert grabbed_web[0]["subgroup"] == "LoliHouse"
+            assert grabbed_web[0]["is_upgrade"] is True
+            assert grabbed_web[0]["upgrade_kind"] == "subgroup"
+
+            async with app.state.db.session_factory() as s:
+                web_task = await s.get(DownloadTask, grabbed_web[0]["task_id"])
+                assert web_task is not None
+                assert web_task.replaces_file_paths == ["/media/anime/Frieren/S01E01-ANi.mkv"]
+                # Mark series as already completed rank-0 BD from VCB-Studio
+                sr = await s.get(Series, sid)
+                assert sr is not None
+                sr.bd_status = "completed"
+                sr.bd_subgroup = "VCB-Studio"
+                sr.bd_subgroup_rank = 0
+                await s.commit()
+
+            # 2) BD switch VCB-Studio (rank 0 completed) -> Moozzi2 without touching shared BdUpgradeRule
+            res_bd = (
+                await client.post(
+                    f"/api/series/{sid}/switch-source",
+                    json={"target_subgroup": "Moozzi2", "source_type": "bd", "search_now": True},
+                )
+            ).json()
+            assert res_bd["ok"] is True
+            assert res_bd["series"]["locked_subgroup"] == "Moozzi2"
+            assert res_bd["series"]["filter_rules"]["bd_target_subgroup"] == "Moozzi2"
+            grabbed_bd = res_bd["search_result"]["grabbed"]
+            assert grabbed_bd is not None
+            assert grabbed_bd["subgroup"] == "Moozzi2"
+            assert grabbed_bd["replaces_files_count"] == 2
+
+            # Verify shared BdUpgradeRule stayed untouched (still VCB-Studio only)
+            async with app.state.db.session_factory() as s:
+                rule_after = await s.get(BdUpgradeRule, bd_rule_id)
+                assert rule_after is not None
+                assert rule_after.preferred_subgroups == ["VCB-Studio"]
+
+
+
 
 
 

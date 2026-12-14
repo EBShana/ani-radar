@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   AlertTriangle,
   ArrowLeft,
+  ArrowLeftRight,
   Building2,
   Calendar,
   Check,
@@ -328,6 +329,13 @@ export function LibraryPage({
   const [scopeModalAction, setScopeModalAction] = useState<'backfill' | 'verify' | null>(null)
   const [actionScope, setActionScope] = useState<LibraryActionScope>('selected')
 
+  // Single-series manual source switch modal state
+  const [switchModalOpen, setSwitchModalOpen] = useState(false)
+  const [switchTargetSubgroup, setSwitchTargetSubgroup] = useState('')
+  const [switchSourceType, setSwitchSourceType] = useState<'web' | 'bd'>('web')
+  const [switchSearchNow, setSwitchSearchNow] = useState(true)
+  const [switchErr, setSwitchErr] = useState('')
+
   const [libNotice, setLibNotice] = useState('')
   const [missingGrabbedList, setMissingGrabbedList] = useState<
     Array<{ series_title: string; episode_key: number | string; title: string; indexer: string }>
@@ -349,6 +357,57 @@ export function LibraryPage({
   })
 
   const webSubgroupSuggestions = useSubgroupSuggestions('web')
+  const allSubgroupSuggestions = useSubgroupSuggestions('all')
+
+  const switchSubgroupMatches = useMemo(() => {
+    const kw = switchTargetSubgroup.trim().toLowerCase()
+    const pool = allSubgroupSuggestions.filter((item) => {
+      if (switchSourceType === 'bd' && item.badge === '追更') return false
+      return true
+    })
+    if (!kw) return pool.slice(0, 18)
+    return pool
+      .filter((item) => {
+        const hay = [
+          item.value,
+          ...(item.aliases || []),
+          item.pinyin || '',
+          item.initials || '',
+        ]
+          .join(' ')
+          .toLowerCase()
+        return hay.includes(kw)
+      })
+      .slice(0, 18)
+  }, [allSubgroupSuggestions, switchTargetSubgroup, switchSourceType])
+
+  const switchSourceMut = useMutation({
+    mutationFn: ({
+      seriesId,
+      target_subgroup,
+      source_type,
+      search_now,
+    }: {
+      seriesId: number
+      target_subgroup: string
+      source_type: 'web' | 'bd'
+      search_now: boolean
+    }) => api.switchSeriesSource(seriesId, { target_subgroup, source_type, search_now }),
+    onSuccess: (res) => {
+      setSwitchModalOpen(false)
+      setSwitchErr('')
+      setGrabMsg(res.message)
+      toast.success(res.message)
+      qc.invalidateQueries({ queryKey: ['series'] })
+      qc.invalidateQueries({ queryKey: ['series-detail', selectedId] })
+      qc.invalidateQueries({ queryKey: ['tasks'] })
+    },
+    onError: (e) => {
+      const msg = `换源失败: ${e instanceof Error ? e.message : String(e)}`
+      setSwitchErr(msg)
+      toast.error(msg)
+    },
+  })
 
   const searchBdOneMut = useMutation({
     mutationFn: (seriesId: number) => api.searchSeriesBd(seriesId, false),
@@ -376,7 +435,15 @@ export function LibraryPage({
 
   // ESC shortcut to exit detail view when no modal is open
   useEffect(() => {
-    if (selectedId === null || deleteModalOpen || batchEditModalOpen || scopeModalAction || editingSeries) return
+    if (
+      selectedId === null ||
+      deleteModalOpen ||
+      batchEditModalOpen ||
+      scopeModalAction ||
+      switchModalOpen ||
+      editingSeries
+    )
+      return
     function onKey(e: KeyboardEvent) {
       if (e.key === 'Escape') {
         setSelectedId(null)
@@ -386,7 +453,7 @@ export function LibraryPage({
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [selectedId, deleteModalOpen, batchEditModalOpen, scopeModalAction, editingSeries])
+  }, [selectedId, deleteModalOpen, batchEditModalOpen, scopeModalAction, switchModalOpen, editingSeries])
 
   const batchDeleteMut = useMutation({
     mutationFn: api.batchDeleteSeries,
@@ -1225,6 +1292,12 @@ export function LibraryPage({
                   已锁定首选源: {series.locked_subgroup}
                 </span>
               )}
+              {Boolean((series.filter_rules as Record<string, unknown> | undefined)?.bd_target_subgroup) && (
+                <span className="rounded-md bg-fuchsia-500/20 px-2.5 py-1 font-medium text-fuchsia-200">
+                  指定 BD 组:{' '}
+                  {String((series.filter_rules as Record<string, unknown>).bd_target_subgroup)}
+                </span>
+              )}
               {(() => {
                 const badge = getBdBadge(series)
                 if (!badge) return null
@@ -1313,6 +1386,26 @@ export function LibraryPage({
               >
                 <FileCheck2 className="h-4 w-4" />
                 {verifyOneFilesMut.isPending ? '校验中...' : '校验本地文件'}
+              </button>
+              <button
+                onClick={() => {
+                  const hasBd =
+                    series.subscribe_mode === 'bd_only' ||
+                    series.bd_status === 'completed' ||
+                    series.bd_status === 'upgradable' ||
+                    episodes.some((e) => e.source_tier === 'bd')
+                  setSwitchSourceType(hasBd ? 'bd' : 'web')
+                  setSwitchTargetSubgroup('')
+                  setSwitchSearchNow(true)
+                  setSwitchErr('')
+                  setSwitchModalOpen(true)
+                }}
+                disabled={switchSourceMut.isPending}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/15 px-3.5 py-1.5 text-sm font-medium text-amber-200 hover:bg-amber-500/25 disabled:opacity-50"
+                title="指定目标发布组进行全季换源（自动更新锁定字幕组，支持新番、老番与 BD 无缝替换）"
+              >
+                <ArrowLeftRight className="h-4 w-4" />
+                换源
               </button>
               {series.bd_upgrade_rule_id && (
                 <button
@@ -1710,6 +1803,174 @@ export function LibraryPage({
           </div>
         </div>
         {deleteConfirmModal}
+        {switchModalOpen && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
+            <div className="w-full max-w-lg space-y-4 rounded-2xl border border-slate-700 bg-slate-900 p-6">
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-start gap-3">
+                  <div className="rounded-xl bg-amber-500/15 p-2.5 text-amber-300">
+                    <ArrowLeftRight className="h-5 w-5" />
+                  </div>
+                  <div>
+                    <h3 className="text-lg font-bold text-white">指定发布组换源</h3>
+                    <p className="mt-0.5 text-xs text-slate-400">
+                      {series.title}
+                      {series.locked_subgroup ? ` · 当前锁定：${series.locked_subgroup}` : ''}
+                      {series.bd_subgroup ? ` · 当前 BD：${series.bd_subgroup}` : ''}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  onClick={() => setSwitchModalOpen(false)}
+                  disabled={switchSourceMut.isPending}
+                  className="text-slate-400 hover:text-white disabled:opacity-40"
+                >
+                  <X className="h-5 w-5" />
+                </button>
+              </div>
+
+              {switchErr && (
+                <div className="rounded-lg border border-rose-500/40 bg-rose-500/15 px-3 py-2 text-xs text-rose-300">
+                  {switchErr}
+                </div>
+              )}
+
+              <div className="space-y-3 text-sm">
+                <div>
+                  <span className="text-xs text-slate-400">换源类型</span>
+                  <div className="mt-1.5 grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setSwitchSourceType('web')}
+                      className={`rounded-xl border px-3 py-2 text-left text-xs transition ${
+                        switchSourceType === 'web'
+                          ? 'border-emerald-500 bg-emerald-500/15 text-white'
+                          : 'border-slate-800 bg-slate-950/60 text-slate-400 hover:border-slate-700 hover:text-slate-200'
+                      }`}
+                    >
+                      <p className="font-semibold">新番 / 老番常规换源</p>
+                      <p className="mt-0.5 text-[11px] opacity-80">
+                        切换锁定字幕组并替换全季旧源（支持单集与合集）
+                      </p>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSwitchSourceType('bd')}
+                      className={`rounded-xl border px-3 py-2 text-left text-xs transition ${
+                        switchSourceType === 'bd'
+                          ? 'border-fuchsia-500 bg-fuchsia-500/15 text-white'
+                          : 'border-slate-800 bg-slate-950/60 text-slate-400 hover:border-slate-700 hover:text-slate-200'
+                      }`}
+                    >
+                      <p className="font-semibold">BD 全集换源</p>
+                      <p className="mt-0.5 text-[11px] opacity-80">
+                        指定目标 BD 压制组，直接替换现有 WEB 或旧 BD
+                      </p>
+                    </button>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block">
+                    <span className="text-xs text-slate-400">
+                      目标发布组 / 字幕组（支持直接输入或点选下方联想候选）
+                    </span>
+                    <input
+                      value={switchTargetSubgroup}
+                      onChange={(e) => setSwitchTargetSubgroup(e.target.value)}
+                      placeholder={
+                        switchSourceType === 'bd'
+                          ? '例如 VCB-Studio / Moozzi2 / Snow-Raws（支持拼音筛选）'
+                          : '例如 LoliHouse / 桜都字幕组 / 喵萌奶茶屋（支持拼音筛选）'
+                      }
+                      autoFocus
+                      className="mt-1.5 w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white placeholder-slate-500 focus:border-amber-500 focus:outline-none"
+                    />
+                  </label>
+                  {switchSubgroupMatches.length > 0 && (
+                    <div className="mt-2 flex max-h-32 flex-wrap gap-1.5 overflow-y-auto rounded-xl border border-slate-800 bg-slate-950/60 p-2">
+                      {switchSubgroupMatches.map((item) => {
+                        const active =
+                          switchTargetSubgroup.trim().toLowerCase() === item.value.toLowerCase()
+                        return (
+                          <button
+                            key={item.value}
+                            type="button"
+                            onClick={() => setSwitchTargetSubgroup(item.value)}
+                            className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs transition ${
+                              active
+                                ? 'bg-amber-500 text-slate-950 font-semibold'
+                                : 'bg-slate-800/90 text-slate-200 hover:bg-slate-700'
+                            }`}
+                          >
+                            <span>{item.value}</span>
+                            {item.badge && (
+                              <span
+                                className={`text-[10px] ${
+                                  active ? 'text-slate-900/80' : 'text-slate-400'
+                                }`}
+                              >
+                                {item.badge}
+                              </span>
+                            )}
+                          </button>
+                        )
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                <label className="flex cursor-pointer items-center gap-2 rounded-xl border border-slate-800 bg-slate-950/60 px-3 py-2 text-xs text-slate-200">
+                  <input
+                    type="checkbox"
+                    checked={switchSearchNow}
+                    onChange={(e) => setSwitchSearchNow(e.target.checked)}
+                    className="h-4 w-4 rounded accent-amber-500"
+                  />
+                  <span>保存锁定规则后立即搜索并推送换源下载</span>
+                </label>
+
+                <p className="text-[11px] leading-relaxed text-slate-400">
+                  换源会自动更改该番剧的锁定字幕组，并采用无损洗版机制：新源下载并入库成功后自动覆盖旧视频、清理旧同名外挂字幕（及旧 qB 种子）；目标组暂未更新的集数会保留原文件不受影响。
+                </p>
+              </div>
+
+              <div className="flex justify-end gap-2 pt-1">
+                <button
+                  onClick={() => setSwitchModalOpen(false)}
+                  disabled={switchSourceMut.isPending}
+                  className="rounded-lg border border-slate-700 px-4 py-1.5 text-sm text-slate-300 hover:bg-slate-800 disabled:opacity-50"
+                >
+                  取消
+                </button>
+                <button
+                  onClick={() => {
+                    const grp = switchTargetSubgroup.trim()
+                    if (!grp) {
+                      setSwitchErr('请先输入或选择一个目标发布组')
+                      return
+                    }
+                    setSwitchErr('')
+                    switchSourceMut.mutate({
+                      seriesId: series.id,
+                      target_subgroup: grp,
+                      source_type: switchSourceType,
+                      search_now: switchSearchNow,
+                    })
+                  }}
+                  disabled={!switchTargetSubgroup.trim() || switchSourceMut.isPending}
+                  className="rounded-lg bg-amber-600 px-4 py-1.5 text-sm font-medium text-white hover:bg-amber-500 disabled:opacity-50"
+                >
+                  {switchSourceMut.isPending
+                    ? '正在切换并搜索...'
+                    : switchSearchNow
+                      ? '确认换源并立即搜索'
+                      : '仅更新锁定发布组'}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
     )
   }

@@ -810,6 +810,23 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ delete_file: deleteFile }),
     }),
+  switchSeriesSource: (
+    seriesId: number,
+    body: { target_subgroup: string; source_type: 'web' | 'bd'; search_now?: boolean },
+  ) =>
+    request<{
+      ok: boolean
+      target_subgroup: string
+      source_type: 'web' | 'bd'
+      downgraded_episodes_count: number
+      cleared_seen_count: number
+      message: string
+      search_result: Record<string, unknown> | null
+      series: SeriesItem
+    }>(`/api/series/${seriesId}/switch-source`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
   searchMissingAllSeries: (seriesIds?: number[], dryRun = false) =>
     request<{
       ok: boolean

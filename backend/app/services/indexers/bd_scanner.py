@@ -20,6 +20,7 @@ from app.services.indexers.base import ReleaseItem
 from app.services.indexers.manager import IndexerManager
 from app.services.ingest.orchestrator import TaskOrchestrator
 from app.services.parser.anime_parser import match_bd_release, parse_anime_title
+from app.services.parser.subgroups import subgroup_matches_configured
 
 logger = logging.getLogger(__name__)
 
@@ -198,28 +199,38 @@ class BdUpgradeScanner:
         dry_run: bool = False,
         force: bool = False,
         now: datetime | None = None,
+        target_subgroup: str | None = None,
     ) -> dict[str, Any]:
-        """Search indexers for a qualifying full-season BD batch strictly better than current BD rank."""
+        """Search indexers for a qualifying full-season BD batch strictly better than current BD rank,
+        or matching an explicitly specified `target_subgroup` for manual BD source switching."""
         now_dt = now or datetime.now(timezone.utc)
+        series_bd_target = str(
+            (series.filter_rules or {}).get("bd_target_subgroup") or ""
+        ).strip()
+        effective_target_grp = (target_subgroup or series_bd_target).strip()
 
-        if series.bd_upgrade_rule_id is None:
+        rule: BdUpgradeRule | None = None
+        if series.bd_upgrade_rule_id is not None:
+            rule = await session.get(BdUpgradeRule, series.bd_upgrade_rule_id)
+        if rule is None and effective_target_grp:
+            rule = (
+                await session.execute(
+                    select(BdUpgradeRule)
+                    .order_by(BdUpgradeRule.id.asc())
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+
+        if rule is None and not effective_target_grp:
             return {
                 "series_id": series.id,
                 "series_title": series.title,
                 "status": "skipped",
-                "reason": "未绑定 BD 洗版规则",
-                "grabbed": None,
-                "candidates_checked": 0,
-                "errors": {},
-            }
-
-        rule = await session.get(BdUpgradeRule, series.bd_upgrade_rule_id)
-        if rule is None:
-            return {
-                "series_id": series.id,
-                "series_title": series.title,
-                "status": "skipped",
-                "reason": f"绑定的 BD 洗版规则 #{series.bd_upgrade_rule_id} 不存在",
+                "reason": (
+                    f"绑定的 BD 洗版规则 #{series.bd_upgrade_rule_id} 不存在"
+                    if series.bd_upgrade_rule_id is not None
+                    else "未绑定 BD 洗版规则"
+                ),
                 "grabbed": None,
                 "candidates_checked": 0,
                 "errors": {},
@@ -295,15 +306,26 @@ class BdUpgradeScanner:
         queries: list[str] = []
         if base_titles:
             primary = base_titles[0]
+            if effective_target_grp:
+                queries.append(f"{primary} {effective_target_grp} BDRip")
+                queries.append(f"{primary} {effective_target_grp} BD")
+                queries.append(f"{primary} {effective_target_grp}")
             queries.append(f"{primary} BDRip")
             queries.append(f"{primary} BD")
             queries.append(primary)
         for t in base_titles[1:]:
+            if effective_target_grp:
+                queries.append(f"{t} {effective_target_grp} BDRip")
             queries.append(f"{t} BDRip")
             queries.append(f"{t} BD")
-        queries = list(dict.fromkeys(queries))[:5]
+        queries = list(dict.fromkeys(queries))[:6]
 
-        target_channels = list(rule.channels or ["mikan", "dmhy", "nyaa"])
+        series_channels = (series.filter_rules or {}).get("channels")
+        target_channels = list(
+            (rule.channels if rule is not None and rule.channels else None)
+            or (series_channels if isinstance(series_channels, list) and series_channels else None)
+            or ["mikan", "dmhy", "nyaa"]
+        )
         all_items: dict[str, ReleaseItem] = {}
         errors: dict[str, str] = {}
 
@@ -317,7 +339,30 @@ class BdUpgradeScanner:
                 if it.guid not in all_items:
                     all_items[it.guid] = it
 
-        rule_dict = self._rule_to_dict(rule)
+        if rule is not None:
+            rule_dict = self._rule_to_dict(rule)
+        else:
+            rule_dict = {
+                "preferred_subgroups": [],
+                "allow_any_fallback": False,
+                "include_keywords": [],
+                "exclude_keywords": ["720p", "web", "webrip"],
+                "preferred_resolutions": ["1080p", "2160p"],
+                "preferred_languages": [],
+                "min_size_mb": None,
+                "max_size_mb": None,
+            }
+
+        effective_current_rank = series.bd_subgroup_rank
+        if effective_target_grp:
+            rule_dict["preferred_subgroups"] = [effective_target_grp]
+            rule_dict["allow_any_fallback"] = False
+            if target_subgroup or not (
+                series.bd_subgroup
+                and subgroup_matches_configured(series.bd_subgroup, effective_target_grp)
+            ):
+                effective_current_rank = None
+
         best: tuple[int, int, str, ReleaseItem, list[str]] | None = None
         # tuple: (cand_rank, -score, matched_subgroup, item, reasons) -> lower tuple is better
         checked = 0
@@ -340,7 +385,7 @@ class BdUpgradeScanner:
                 raw_item.title,
                 parsed,
                 rule_dict,
-                current_bd_rank=series.bd_subgroup_rank,
+                current_bd_rank=effective_current_rank,
                 media_type=series.media_type,
                 total_episodes=total_eps,
             )
@@ -366,7 +411,8 @@ class BdUpgradeScanner:
                 series.bd_last_checked_at = now_dt
                 series.bd_empty_checks = (series.bd_empty_checks or 0) + 1
                 if (
-                    rule.dormant_after_empty_checks > 0
+                    rule is not None
+                    and rule.dormant_after_empty_checks > 0
                     and series.bd_empty_checks >= rule.dormant_after_empty_checks
                 ):
                     series.bd_status = "dormant"
@@ -375,13 +421,22 @@ class BdUpgradeScanner:
                     series.bd_status = (
                         "upgradable" if series.bd_subgroup_rank is not None else "searching"
                     )
-                    series.bd_next_check_at = compute_next_bd_check_at(series, rule, now=now_dt)
+                    series.bd_next_check_at = (
+                        compute_next_bd_check_at(series, rule, now=now_dt)
+                        if rule is not None
+                        else now_dt + timedelta(days=7)
+                    )
                 await session.commit()
+            not_found_msg = (
+                f"暂未找到目标发布组「{effective_target_grp}」的全集 BD 资源"
+                if effective_target_grp
+                else "未找到更高顺位的全集 BD 资源"
+            )
             return {
                 "series_id": series.id,
                 "series_title": series.title,
                 "status": series.bd_status,
-                "reason": "未找到更高顺位的全集 BD 资源",
+                "reason": not_found_msg,
                 "grabbed": None,
                 "candidates_checked": checked,
                 "next_check_at": series.bd_next_check_at.isoformat() if series.bd_next_check_at else None,
@@ -425,12 +480,12 @@ class BdUpgradeScanner:
         )
         replaces_files, replaces_qb_hashes = await self._collect_replaces_for_series(session, series)
 
-        dl_type = rule.downloader_type or series.downloader_type or "p115"
-        transfer_mode = rule.transfer_mode or (
+        dl_type = (rule.downloader_type if rule is not None else "") or series.downloader_type or "p115"
+        transfer_mode = (rule.transfer_mode if rule is not None else "") or (
             "hardlink" if dl_type == "qbittorrent" else "move"
         )
-        target_dir = rule.target_dir or series.target_dir
-        naming_preset_id = rule.naming_preset_id or series.naming_preset_id
+        target_dir = (rule.target_dir if rule is not None else "") or series.target_dir
+        naming_preset_id = (rule.naming_preset_id if rule is not None else "") or series.naming_preset_id
 
         req = CreateOfflineTaskRequest(
             url=resolved_url,
@@ -452,7 +507,7 @@ class BdUpgradeScanner:
             bd_subgroup_rank=cand_rank,
             replaces_file_paths=replaces_files,
             replaces_qb_hashes=replaces_qb_hashes,
-            delete_old_qb_torrents=bool(rule.delete_old_qb_torrents),
+            delete_old_qb_torrents=bool(rule.delete_old_qb_torrents if rule is not None else True),
         )
         task = await self.orchestrator.create_and_submit(session, req)
 
