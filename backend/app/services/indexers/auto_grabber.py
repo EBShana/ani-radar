@@ -12,7 +12,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.catalog import EpisodeStatus, SeenRelease, Series, SeriesEpisode
-from app.models.task import DownloadTask
+from app.models.task import DownloadTask, TaskStatus
 from app.schemas.task import CreateOfflineTaskRequest
 from app.services.indexers.base import ReleaseItem
 from app.services.indexers.manager import IndexerManager
@@ -555,6 +555,17 @@ class AutoRssPoller:
                     delete_old_qb_torrents=bool(w.is_upgrade and w.replaces_qb_hashes),
                 )
                 task = await self.orchestrator.create_and_submit(session, req)
+
+                if task.status == TaskStatus.FAILED:
+                    logger.warning(
+                        "任务 %s 提交失败，不标记分集为已抓取也不写入去重记录: %s",
+                        task.id,
+                        task.error_message,
+                    )
+                    errors[f"series:{series_id}:ep:{w.ep_key}"] = (
+                        task.error_message or "下载任务提交失败"
+                    )
+                    continue
 
                 if isinstance(w.ep_key, int):
                     ep_row = (

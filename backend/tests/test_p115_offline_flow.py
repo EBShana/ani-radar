@@ -609,19 +609,132 @@ async def test_p115_monthly_quota_blocks_when_exceeded(tmp_path: Path) -> None:
             assert q2["remaining"] == 0
             assert q2["exceeded"] is True
 
-            # 3rd task must be blocked BEFORE calling 115 API and NOT increment used count
+            # 3rd task must be queued as PENDING BEFORE calling 115 API and NOT increment used count
             r3 = await client.post(
                 "/api/tasks/offline",
                 json={"url": f"magnet:?xt=urn:btih:{3:040x}", "bangumi_id": 400602},
             )
             assert r3.status_code == 200
             body3 = r3.json()
-            assert body3["status"] == TaskStatus.FAILED.value
-            assert "每月" in body3["error_message"] or "本月" in body3["error_message"]
+            assert body3["status"] == TaskStatus.PENDING.value
+            assert body3["error_message"] == ""
+            assert "本月" in body3["renamer_message"] or "每月" in body3["renamer_message"]
             assert len(fake_client.tasks) == 2
 
             q3 = (await client.get("/api/p115/quota")).json()
             assert q3["used"] == 2
+            assert q3["queued_count"] == 1
+
+            # Raising monthly quota & running background poll_all_active auto-resumes the queued task
+            cfg.p115_monthly_quota = 3
+            async with app.state.db.session_factory() as s:
+                await app.state.orchestrator.poll_all_active(s)
+
+            t3_after = (await client.get(f"/api/tasks/{body3['id']}")).json()
+            assert t3_after["status"] in (
+                TaskStatus.SUBMITTED.value,
+                TaskStatus.DOWNLOADING.value,
+            )
+            assert t3_after["submitted_at"] is not None
+            assert len(fake_client.tasks) == 3
+
+            q4 = (await client.get("/api/p115/quota")).json()
+            assert q4["used"] == 3
+            assert q4["queued_count"] == 0
+
+
+@pytest.mark.asyncio
+async def test_p115_daily_quota_and_cloud_quota_queue_resume(tmp_path: Path) -> None:
+    """Verify daily quota queueing + FIFO auto-resume, cloud quota inspection, and
+    115 server-side quota exhaustion gracefully deferring to PENDING instead of FAILED."""
+    db_file = tmp_path / "daily_quota.db"
+    cfg = Settings(
+        database_url=f"sqlite+aiosqlite:///{db_file}",
+        media_root=tmp_path / "media",
+        p115_staging_cid=10000,
+        p115_monthly_quota=1500,
+        p115_daily_quota=1,
+        enable_scheduler=False,
+    )
+
+    class _QuotaAwareFakeClient(FakeP115Client):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fail_with_cloud_quota = False
+
+        async def clouddownload_quota_info(self, async_: bool = True) -> dict:
+            return {"state": True, "count": 1500, "surplus": 1200, "used": 300}
+
+        async def clouddownload_task_add_url(self, payload: dict, async_: bool = True) -> dict:
+            if self.fail_with_cloud_quota:
+                return {"state": False, "errno": 10004, "error_msg": "本月离线配额已用完"}
+            return await super().clouddownload_task_add_url(payload, async_=async_)
+
+    fake_client = _QuotaAwareFakeClient()
+    downloader = P115Downloader(cfg, client=fake_client)
+    renamer = BuiltinRenamerEngine(cfg, meta_fetcher=fake_meta_fetcher)
+    app = create_app(cfg, p115_downloader=downloader, renamer_engine=renamer)
+
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            # Verify cloud quota is exposed via /api/p115/quota
+            q0 = (await client.get("/api/p115/quota")).json()
+            assert q0["daily_limit"] == 1
+            assert q0["daily_used"] == 0
+            assert q0["cloud"] == {"total": 1500, "used": 300, "surplus": 1200}
+
+            # 1st task submits; 2nd & 3rd queue due to daily_quota=1
+            t1 = (
+                await client.post(
+                    "/api/tasks/offline",
+                    json={"url": f"magnet:?xt=urn:btih:{11:040x}", "bangumi_id": 400602},
+                )
+            ).json()
+            t2 = (
+                await client.post(
+                    "/api/tasks/offline",
+                    json={"url": f"magnet:?xt=urn:btih:{12:040x}", "bangumi_id": 400602},
+                )
+            ).json()
+            t3 = (
+                await client.post(
+                    "/api/tasks/offline",
+                    json={"url": f"magnet:?xt=urn:btih:{13:040x}", "bangumi_id": 400602},
+                )
+            ).json()
+
+            assert t1["status"] == TaskStatus.SUBMITTED.value
+            assert t2["status"] == TaskStatus.PENDING.value
+            assert t3["status"] == TaskStatus.PENDING.value
+            assert "今日" in t2["renamer_message"]
+
+            q1 = (await client.get("/api/p115/quota")).json()
+            assert q1["daily_used"] == 1
+            assert q1["daily_exceeded"] is True
+            assert q1["queued_count"] == 2
+
+            # Raise daily quota to 2 -> poll_all_active drains t2 (FIFO) and keeps t3 queued
+            cfg.p115_daily_quota = 2
+            async with app.state.db.session_factory() as s:
+                await app.state.orchestrator.poll_all_active(s)
+
+            assert (await client.get(f"/api/tasks/{t2['id']}")).json()["status"] in (
+                TaskStatus.SUBMITTED.value,
+                TaskStatus.DOWNLOADING.value,
+            )
+            assert (await client.get(f"/api/tasks/{t3['id']}")).json()["status"] == TaskStatus.PENDING.value
+
+            # Simulate 115 server-side quota error when quota raised further -> t3 stays PENDING (not FAILED)
+            cfg.p115_daily_quota = 10
+            fake_client.fail_with_cloud_quota = True
+            async with app.state.db.session_factory() as s:
+                await app.state.orchestrator.poll_all_active(s)
+
+            t3_after = (await client.get(f"/api/tasks/{t3['id']}")).json()
+            assert t3_after["status"] == TaskStatus.PENDING.value
+            assert t3_after["error_message"] == ""
+            assert "配额" in t3_after["renamer_message"]
 
 
 @pytest.mark.asyncio
@@ -697,5 +810,239 @@ async def test_p115_19_digit_cid_precision_and_app_api_dir_id(tmp_path: Path) ->
             ).json()
             assert sub["status"] == TaskStatus.SUBMITTED.value
             assert submitted_wp_path_ids == [exact_cid_int]
+
+
+@pytest.mark.asyncio
+async def test_activity_batch_task_and_operation_actions(tmp_path: Path) -> None:
+    """Verify batch-retry, batch-rescrape, batch-undo, and batch-delete endpoints for both
+    DownloadTask and RenamerOperation."""
+    media_root = tmp_path / "media"
+    cfg = Settings(
+        database_url=f"sqlite+aiosqlite:///{tmp_path / 'batch_act.db'}",
+        media_root=media_root,
+        p115_staging_cid=10000,
+        p115_staging_relative_path="115/downloads/ani-radar",
+        p115_default_target_dir="115/library/anime",
+        p115_mount_stable_checks=1,
+        p115_api_min_interval_ms=0,
+        enable_scheduler=False,
+    )
+    fake_client = FakeP115Client()
+    downloader = P115Downloader(cfg, client=fake_client)
+    renamer = BuiltinRenamerEngine(
+        cfg, meta_fetcher=fake_meta_fetcher, image_downloader=fake_image_downloader
+    )
+    app = create_app(cfg, p115_downloader=downloader, renamer_engine=renamer)
+
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            # 1) Create a task, complete download + ingest so a RenamerOperation is recorded
+            h1 = f"{101:040x}"
+            t1 = (
+                await client.post(
+                    "/api/tasks/offline",
+                    json={
+                        "url": f"magnet:?xt=urn:btih:{h1}",
+                        "bangumi_id": 400602,
+                        "season": 1,
+                        "scrape": False,
+                    },
+                )
+            ).json()
+            folder_name = "[VCB-Studio] Frieren [01-02]"
+            fake_client.tasks[h1]["status"] = 2
+            fake_client.tasks[h1]["file_id"] = 777001
+            fake_client.folders[10000] = [{"cid": 777001, "n": folder_name}]
+            src_dir = media_root / "115/downloads/ani-radar" / folder_name
+            src_dir.mkdir(parents=True, exist_ok=True)
+            (src_dir / "[VCB-Studio] Frieren - 01 [1080p].mkv").write_bytes(b"video-data")
+
+            polled = (await client.post(f"/api/tasks/{t1['id']}/poll")).json()
+            assert polled["status"] == TaskStatus.DONE.value
+            op_id = polled["renamer_operation_id"]
+            assert op_id
+
+            # 2) Create a 2nd task, force it to FAILED, then batch-retry it
+            h2 = f"{102:040x}"
+            t2 = (
+                await client.post(
+                    "/api/tasks/offline",
+                    json={"url": f"magnet:?xt=urn:btih:{h2}", "bangumi_id": 400602},
+                )
+            ).json()
+            async with app.state.db.session_factory() as s:
+                from app.models.task import DownloadTask
+
+                row2 = await s.get(DownloadTask, t2["id"])
+                assert row2 is not None
+                row2.status = TaskStatus.FAILED
+                row2.info_hash = ""
+                row2.ingest_relative_path = ""
+                await s.commit()
+
+            retry_res = (
+                await client.post(
+                    "/api/tasks/batch-retry",
+                    json={"task_ids": [t1["id"], t2["id"]]},
+                )
+            ).json()
+            assert retry_res["ok"] is True
+            assert retry_res["succeeded_count"] == 1
+            assert retry_res["skipped_count"] == 1
+
+            # 3) Batch rescrape via operations endpoint
+            rescrape_res = (
+                await client.post(
+                    "/api/renamer/operations/batch-rescrape",
+                    json={"operation_ids": [op_id], "overwrite": True},
+                )
+            ).json()
+            assert rescrape_res["ok"] is True
+            assert rescrape_res["rescraped_count"] == 1
+
+            # 4) Batch undo via operations endpoint (also marks linked DownloadTask as undone)
+            undo_res = (
+                await client.post(
+                    "/api/renamer/operations/batch-undo",
+                    json={"operation_ids": [op_id]},
+                )
+            ).json()
+            assert undo_res["ok"] is True
+            assert undo_res["undone_count"] == 1
+            t1_after_undo = (await client.get(f"/api/tasks/{t1['id']}")).json()
+            assert t1_after_undo["status"] == TaskStatus.UNDONE.value
+
+            # 5) Batch delete operations & batch delete tasks
+            del_ops = (
+                await client.post(
+                    "/api/renamer/operations/batch-delete",
+                    json={"operation_ids": [op_id]},
+                )
+            ).json()
+            assert del_ops["deleted_count"] == 1
+
+            del_tasks = (
+                await client.post(
+                    "/api/tasks/batch-delete",
+                    json={"task_ids": [t1["id"], t2["id"]]},
+                )
+            ).json()
+            assert del_tasks["deleted_count"] == 2
+            assert (await client.get("/api/tasks")).json() == []
+
+
+@pytest.mark.asyncio
+async def test_failed_task_finite_auto_retry_and_non_retryable_skip(tmp_path: Path) -> None:
+    """Verify transient failed tasks auto-retry up to `task_auto_retry_max_attempts` with backoff
+    and stop once exhausted, while permanent auth/config errors are never auto-retried."""
+    from datetime import datetime, timedelta, timezone
+
+    from app.models.task import DownloadTask
+
+    cfg = Settings(
+        database_url=f"sqlite+aiosqlite:///{tmp_path / 'auto_retry.db'}",
+        media_root=tmp_path / "media",
+        p115_staging_cid=10000,
+        p115_api_min_interval_ms=0,
+        task_auto_retry_max_attempts=2,
+        task_auto_retry_base_delay_seconds=30,
+        enable_scheduler=False,
+    )
+
+    class _FlakyClient(FakeP115Client):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fail_mode = "timeout"  # "timeout" | "auth" | "ok"
+
+        async def clouddownload_task_add_url(self, payload: dict, async_: bool = True) -> dict:
+            if self.fail_mode == "timeout":
+                raise RuntimeError("ReadTimeout: upstream network unstable")
+            if self.fail_mode == "auth":
+                raise RuntimeError("115 Cookie 未配置，请先扫码登录")
+            return await super().clouddownload_task_add_url(payload, async_=async_)
+
+    fake_client = _FlakyClient()
+    downloader = P115Downloader(cfg, client=fake_client)
+    renamer = BuiltinRenamerEngine(cfg, meta_fetcher=fake_meta_fetcher)
+    app = create_app(cfg, p115_downloader=downloader, renamer_engine=renamer)
+
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            # 1) Transient timeout -> fails but schedules auto-retry #1
+            t1 = (
+                await client.post(
+                    "/api/tasks/offline",
+                    json={"url": f"magnet:?xt=urn:btih:{201:040x}", "bangumi_id": 400602},
+                )
+            ).json()
+            assert t1["status"] == TaskStatus.FAILED.value
+            assert t1["retry_count"] == 0
+            assert t1["next_retry_at"] is not None
+
+            # Make due -> 1st auto-retry still times out -> schedules auto-retry #2
+            past = datetime.now(timezone.utc) - timedelta(seconds=5)
+            async with app.state.db.session_factory() as s:
+                row = await s.get(DownloadTask, t1["id"])
+                assert row is not None
+                row.next_retry_at = past
+                await s.commit()
+                await app.state.orchestrator.poll_all_active(s)
+
+            t1_r1 = (await client.get(f"/api/tasks/{t1['id']}")).json()
+            assert t1_r1["status"] == TaskStatus.FAILED.value
+            assert t1_r1["retry_count"] == 1
+            assert t1_r1["next_retry_at"] is not None
+
+            # Make due -> 2nd auto-retry still times out -> reaches max_attempts=2, stops scheduling
+            async with app.state.db.session_factory() as s:
+                row = await s.get(DownloadTask, t1["id"])
+                assert row is not None
+                row.next_retry_at = past
+                await s.commit()
+                await app.state.orchestrator.poll_all_active(s)
+
+            t1_r2 = (await client.get(f"/api/tasks/{t1['id']}")).json()
+            assert t1_r2["status"] == TaskStatus.FAILED.value
+            assert t1_r2["retry_count"] == 2
+            assert t1_r2["next_retry_at"] is None
+            assert "最大自动重试次数" in t1_r2["renamer_message"]
+
+            # 2) Transient failure that recovers on 1st auto-retry -> succeeds automatically
+            t2 = (
+                await client.post(
+                    "/api/tasks/offline",
+                    json={"url": f"magnet:?xt=urn:btih:{202:040x}", "bangumi_id": 400602},
+                )
+            ).json()
+            assert t2["status"] == TaskStatus.FAILED.value
+            assert t2["next_retry_at"] is not None
+
+            fake_client.fail_mode = "ok"
+            async with app.state.db.session_factory() as s:
+                row = await s.get(DownloadTask, t2["id"])
+                assert row is not None
+                row.next_retry_at = past
+                await s.commit()
+                await app.state.orchestrator.poll_all_active(s)
+
+            t2_ok = (await client.get(f"/api/tasks/{t2['id']}")).json()
+            assert t2_ok["status"] in (TaskStatus.SUBMITTED.value, TaskStatus.DOWNLOADING.value)
+            assert t2_ok["retry_count"] == 1
+            assert t2_ok["next_retry_at"] is None
+
+            # 3) Permanent auth/config error -> never schedules auto-retry
+            fake_client.fail_mode = "auth"
+            t3 = (
+                await client.post(
+                    "/api/tasks/offline",
+                    json={"url": f"magnet:?xt=urn:btih:{203:040x}", "bangumi_id": 400602},
+                )
+            ).json()
+            assert t3["status"] == TaskStatus.FAILED.value
+            assert t3["next_retry_at"] is None
+
+
 
 

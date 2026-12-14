@@ -3,18 +3,34 @@ from __future__ import annotations
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, Field
 from sqlalchemy import delete, desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import get_catalog_service, get_db_session, get_orchestrator
+from app.api.deps import (
+    get_catalog_service,
+    get_db_session,
+    get_orchestrator,
+    get_renamer_engine,
+)
 from app.models.catalog import EpisodeStatus, SeenRelease, Series, SeriesEpisode
 from app.models.task import TERMINAL_STATUSES, DownloadTask, TaskStatus
 from app.schemas.task import CreateOfflineTaskRequest, DownloadTaskResponse
 from app.services.catalog.service import CatalogService
 from app.services.ingest.orchestrator import TaskOrchestrator
 from app.services.parser.anime_parser import parse_anime_title
+from app.services.renamer_engine import BuiltinRenamerEngine
 
 router = APIRouter(prefix="/api/tasks", tags=["tasks"])
+
+
+class BatchTaskIdsRequest(BaseModel):
+    task_ids: list[str] = Field(..., min_length=1, max_length=500)
+
+
+class BatchTaskRescrapeRequest(BaseModel):
+    task_ids: list[str] = Field(..., min_length=1, max_length=500)
+    overwrite: bool = True
 
 
 @router.post("/offline", response_model=DownloadTaskResponse)
@@ -53,6 +69,192 @@ async def retry_all_failed_tasks(
         "tasks": [
             DownloadTaskResponse.model_validate(t).model_dump(mode="json") for t in res["tasks"]
         ],
+    }
+
+
+@router.post("/batch-retry")
+async def batch_retry_tasks(
+    body: BatchTaskIdsRequest,
+    session: AsyncSession = Depends(get_db_session),
+    orchestrator: TaskOrchestrator = Depends(get_orchestrator),
+) -> dict[str, Any]:
+    """Retry a selected set of tasks (skips tasks whose status is not retryable)."""
+    unique_ids = list(dict.fromkeys(x.strip() for x in body.task_ids if x and x.strip()))
+    rows = list(
+        (await session.execute(select(DownloadTask).where(DownloadTask.id.in_(unique_ids))))
+        .scalars()
+        .all()
+    )
+    row_map = {t.id: t for t in rows}
+
+    retryable = {TaskStatus.FAILED, TaskStatus.CONFLICT, TaskStatus.PARTIAL, TaskStatus.UNDONE}
+    succeeded = 0
+    queued = 0
+    skipped = 0
+    failed = 0
+    errors: list[str] = []
+
+    for tid in unique_ids:
+        task = row_map.get(tid)
+        if task is None or task.status not in retryable:
+            skipped += 1
+            continue
+        try:
+            res = await orchestrator.retry_task(session, task)
+            if res.status == TaskStatus.FAILED:
+                failed += 1
+                errors.append(f"{tid}: {res.error_message or '重试仍失败'}")
+            elif res.status == TaskStatus.PENDING:
+                queued += 1
+            else:
+                succeeded += 1
+        except Exception as exc:
+            failed += 1
+            errors.append(f"{tid}: {exc}")
+
+    return {
+        "ok": True,
+        "requested_count": len(unique_ids),
+        "succeeded_count": succeeded,
+        "queued_count": queued,
+        "skipped_count": skipped,
+        "failed_count": failed,
+        "errors": errors,
+    }
+
+
+@router.post("/batch-undo")
+async def batch_undo_tasks(
+    body: BatchTaskIdsRequest,
+    session: AsyncSession = Depends(get_db_session),
+    orchestrator: TaskOrchestrator = Depends(get_orchestrator),
+) -> dict[str, Any]:
+    """Undo ingest for selected tasks that have a non-undone renamer operation."""
+    unique_ids = list(dict.fromkeys(x.strip() for x in body.task_ids if x and x.strip()))
+    rows = list(
+        (await session.execute(select(DownloadTask).where(DownloadTask.id.in_(unique_ids))))
+        .scalars()
+        .all()
+    )
+    row_map = {t.id: t for t in rows}
+
+    undone = 0
+    skipped = 0
+    failed = 0
+    errors: list[str] = []
+
+    for tid in unique_ids:
+        task = row_map.get(tid)
+        if task is None or not task.renamer_operation_id or task.status == TaskStatus.UNDONE:
+            skipped += 1
+            continue
+        try:
+            await orchestrator.undo_task(session, task)
+            undone += 1
+        except Exception as exc:
+            failed += 1
+            errors.append(f"{tid}: {exc}")
+
+    return {
+        "ok": True,
+        "requested_count": len(unique_ids),
+        "undone_count": undone,
+        "skipped_count": skipped,
+        "failed_count": failed,
+        "errors": errors,
+    }
+
+
+@router.post("/batch-rescrape")
+async def batch_rescrape_tasks(
+    body: BatchTaskRescrapeRequest,
+    session: AsyncSession = Depends(get_db_session),
+    engine: BuiltinRenamerEngine = Depends(get_renamer_engine),
+) -> dict[str, Any]:
+    """Re-scrape NFO & artwork for selected tasks' associated renamer operations."""
+    unique_ids = list(dict.fromkeys(x.strip() for x in body.task_ids if x and x.strip()))
+    rows = list(
+        (await session.execute(select(DownloadTask).where(DownloadTask.id.in_(unique_ids))))
+        .scalars()
+        .all()
+    )
+    row_map = {t.id: t for t in rows}
+
+    seen_ops: set[str] = set()
+    rescraped = 0
+    skipped = 0
+    failed = 0
+    nfo_written = 0
+    images_downloaded = 0
+    errors: list[str] = []
+
+    for tid in unique_ids:
+        task = row_map.get(tid)
+        if (
+            task is None
+            or not task.renamer_operation_id
+            or task.status == TaskStatus.UNDONE
+        ):
+            skipped += 1
+            continue
+        op_id = task.renamer_operation_id
+        if op_id in seen_ops:
+            skipped += 1
+            continue
+        seen_ops.add(op_id)
+        try:
+            res = await engine.rescrape_operation(session, op_id, overwrite=body.overwrite)
+            rescraped += 1
+            summary = res.get("scrape_summary") or {}
+            nfo_written += int(summary.get("nfo_written", 0) or 0)
+            images_downloaded += int(summary.get("images_downloaded", 0) or 0)
+        except Exception as exc:
+            failed += 1
+            errors.append(f"{tid} ({op_id}): {exc}")
+
+    return {
+        "ok": True,
+        "requested_count": len(unique_ids),
+        "rescraped_count": rescraped,
+        "skipped_count": skipped,
+        "failed_count": failed,
+        "nfo_written": nfo_written,
+        "images_downloaded": images_downloaded,
+        "errors": errors,
+    }
+
+
+@router.post("/batch-delete")
+async def batch_delete_tasks(
+    body: BatchTaskIdsRequest,
+    session: AsyncSession = Depends(get_db_session),
+    catalog: CatalogService = Depends(get_catalog_service),
+) -> dict[str, Any]:
+    """Delete selected task records and reconcile any orphaned grabbed episodes & dedup rows."""
+    unique_ids = list(dict.fromkeys(x.strip() for x in body.task_ids if x and x.strip()))
+    target_tasks = list(
+        (await session.execute(select(DownloadTask).where(DownloadTask.id.in_(unique_ids))))
+        .scalars()
+        .all()
+    )
+    if not target_tasks:
+        return {
+            "ok": True,
+            "deleted_count": 0,
+            "reverted_episodes_count": 0,
+            "cleared_seen_count": 0,
+        }
+    target_ids = [t.id for t in target_tasks]
+    res = await session.execute(delete(DownloadTask).where(DownloadTask.id.in_(target_ids)))
+    reverted_eps, cleared_seen = await _reconcile_after_task_deletion(
+        session, target_tasks, catalog
+    )
+    await session.commit()
+    return {
+        "ok": True,
+        "deleted_count": int(res.rowcount or 0),
+        "reverted_episodes_count": reverted_eps,
+        "cleared_seen_count": cleared_seen,
     }
 
 

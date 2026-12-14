@@ -51,10 +51,18 @@ async def update_p115_config(
 
 @router.get("/quota")
 async def get_p115_monthly_quota(
+    refresh_cloud: bool = Query(default=False, description="是否强制刷新 115 云端剩余配额"),
     session: AsyncSession = Depends(get_db_session),
     settings: Settings = Depends(get_settings),
+    downloader: P115Downloader = Depends(get_p115_downloader),
 ) -> dict[str, Any]:
-    return await query_p115_monthly_quota(session, settings)
+    return await query_p115_monthly_quota(
+        session,
+        settings,
+        downloader=downloader,
+        include_cloud=True,
+        refresh_cloud=refresh_cloud,
+    )
 
 
 @router.post("/test")

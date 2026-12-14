@@ -2200,7 +2200,7 @@ async def test_library_file_verification_mount_guard_episode_reset_and_task_dele
 async def test_per_instance_bgm_user_agent_and_crawl_interval_floor(tmp_path: Path) -> None:
     """Fresh instances auto-generate a neutral per-instance Bangumi UA, migrate legacy default UA,
     regenerate when cleared, and enforce the >= 0.8s cover crawl floor."""
-    from app.core.config import LEGACY_DEFAULT_BGM_USER_AGENT
+    from app.core.config import APP_VERSION, LEGACY_DEFAULT_BGM_USER_AGENT
     from app.core.database import DatabaseManager
     from app.models.catalog import AppSetting
     from app.services.settings_store import load_persisted_settings, save_persisted_settings
@@ -2208,6 +2208,7 @@ async def test_per_instance_bgm_user_agent_and_crawl_interval_floor(tmp_path: Pa
     db_url = f"sqlite+aiosqlite:///{tmp_path / 'ua_test.db'}"
     db = DatabaseManager(db_url)
     await db.init_models()
+    expected_prefix = f"Ani-Radar/{APP_VERSION} (self-hosted; id-"
 
     try:
         # 1. Fresh startup generates neutral per-instance UA and persists it
@@ -2215,7 +2216,7 @@ async def test_per_instance_bgm_user_agent_and_crawl_interval_floor(tmp_path: Pa
         async with db.session_factory() as session:
             await load_persisted_settings(session, cfg1)
         ua1 = cfg1.bgm_user_agent
-        assert ua1.startswith("Ani-Radar/0.2.3 (self-hosted; id-")
+        assert ua1.startswith(expected_prefix)
         assert "EBShana" not in ua1
 
         # 2. Subsequent restart reloads the exact same persisted UA
@@ -2231,7 +2232,7 @@ async def test_per_instance_bgm_user_agent_and_crawl_interval_floor(tmp_path: Pa
                 cfg2,
                 {"bgm_user_agent": "   ", "bgm_cover_crawl_interval_seconds": 0.2},
             )
-        assert saved["bgm_user_agent"].startswith("Ani-Radar/0.2.3 (self-hosted; id-")
+        assert saved["bgm_user_agent"].startswith(expected_prefix)
         assert saved["bgm_cover_crawl_interval_seconds"] == pytest.approx(0.8)
 
         # 4. Legacy EBShana default UA persisted in older DBs auto-migrates on load
@@ -2243,7 +2244,7 @@ async def test_per_instance_bgm_user_agent_and_crawl_interval_floor(tmp_path: Pa
         cfg3 = Settings(database_url=db_url, media_root=tmp_path, enable_scheduler=False)
         async with db.session_factory() as session:
             await load_persisted_settings(session, cfg3)
-        assert cfg3.bgm_user_agent.startswith("Ani-Radar/0.2.3 (self-hosted; id-")
+        assert cfg3.bgm_user_agent.startswith(expected_prefix)
         assert "EBShana" not in cfg3.bgm_user_agent
     finally:
         await db.dispose()

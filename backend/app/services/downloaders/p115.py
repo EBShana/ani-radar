@@ -7,6 +7,7 @@ import random
 import re
 import time
 from collections.abc import Awaitable, Callable
+from datetime import datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import parse_qs, urlparse
@@ -174,6 +175,8 @@ def _extract_task_list(resp: dict[str, Any]) -> list[dict[str, Any]]:
 
 _P115_RATE_LIMIT_CODES = {"10021", "429", "990001"}
 _P115_RATE_LIMIT_HINTS = ("10021", "429", "too many requests", "rate limit", "过于频繁", "操作频繁", "限流")
+_P115_QUOTA_CODES = {"10004", "10014", "10015"}
+_P115_QUOTA_HINTS = ("配额", "额度", "次数已用完", "离线次数", "离线配额", "已达上限", "配额不足", "quota")
 
 
 def _is_115_rate_limit_resp(resp: Any) -> bool:
@@ -187,8 +190,39 @@ def _is_115_rate_limit_resp(resp: Any) -> bool:
     return any(hint in msg for hint in _P115_RATE_LIMIT_HINTS)
 
 
+def _is_115_quota_resp(resp: Any) -> bool:
+    if not isinstance(resp, dict):
+        return False
+    for key in ("errcode", "errno", "errNo", "code"):
+        val = resp.get(key)
+        if val is not None and str(val).strip() in _P115_QUOTA_CODES:
+            return True
+    msg = " ".join(str(resp.get(k) or "") for k in ("error_msg", "error", "message", "msg")).lower()
+    return any(hint in msg for hint in _P115_QUOTA_HINTS)
+
+
+def _parse_int_field(obj: dict[str, Any], *keys: str) -> int | None:
+    for key in keys:
+        raw = obj.get(key)
+        if raw is None or raw == "":
+            continue
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
 class P115Error(RuntimeError):
     """Raised when a 115 API call fails."""
+
+
+class P115QuotaError(P115Error):
+    """Raised when 115 cloud server rejects submission due to offline quota exhaustion."""
+
+
+class P115RateLimitError(P115Error):
+    """Raised when 115 cloud server rejects submission due to temporary rate limiting."""
 
 
 class P115Downloader(BaseDownloader):
@@ -226,6 +260,13 @@ class P115Downloader(BaseDownloader):
         self._api_lock = asyncio.Lock()
         self._last_api_at: float = 0.0
         self._cooldown_until: float = 0.0
+        # 115 cloud quota cache (5 min TTL) + pause window when server-side quota is exhausted
+        self._quota_cache_ttl: float = 0.0 if task_list_cache_ttl <= 0 else 300.0
+        self._quota_cache_at: float = 0.0
+        self._quota_cache: dict[str, Any] | None = None
+        self._cloud_quota_pause_until: float = 0.0
+        self._cloud_quota_pause_reason: str = ""
+        self._cloud_quota_pause_month: str = ""
         # Default 0ms when a mock client is injected in unit tests unless explicitly specified
         self._api_interval_override_ms: int | None = (
             api_min_interval_ms if api_min_interval_ms is not None else (0 if client is not None else None)
@@ -310,6 +351,111 @@ class P115Downloader(BaseDownloader):
 
     def reset_client(self) -> None:
         self._client = None
+        self._quota_cache_at = 0.0
+        self._quota_cache = None
+        self.clear_cloud_quota_pause()
+
+    def clear_cloud_quota_pause(self) -> None:
+        self._cloud_quota_pause_until = 0.0
+        self._cloud_quota_pause_reason = ""
+        self._cloud_quota_pause_month = ""
+
+    def mark_cloud_quota_paused(self, reason: str, pause_seconds: float = 1800.0) -> None:
+        self._cloud_quota_pause_until = time.monotonic() + max(60.0, pause_seconds)
+        self._cloud_quota_pause_reason = reason
+        self._cloud_quota_pause_month = datetime.now().astimezone().strftime("%Y-%m")
+        self._quota_cache_at = 0.0
+
+    def needs_cloud_quota_reprobe(self) -> bool:
+        """True when a previous cloud-quota pause window has expired and should be re-checked."""
+        return (
+            self._cloud_quota_pause_until > 0
+            and time.monotonic() >= self._cloud_quota_pause_until
+        )
+
+    def get_defer_state(self) -> tuple[str, str] | None:
+        """Return `(kind, reason)` if 115 cloud-side quota pause or rate-limit cooldown is active."""
+        now = time.monotonic()
+        current_month = datetime.now().astimezone().strftime("%Y-%m")
+        if self._cloud_quota_pause_until > 0:
+            if self._cloud_quota_pause_month and self._cloud_quota_pause_month != current_month:
+                # Calendar month rolled over -> immediately clear cloud quota pause so queue resumes
+                self.clear_cloud_quota_pause()
+            elif self._cloud_quota_pause_until > now:
+                return (
+                    "cloud_quota",
+                    self._cloud_quota_pause_reason
+                    or "115 云端离线配额已用完，已自动排队等待配额恢复后继续提交",
+                )
+        if self._cooldown_until > now:
+            wait_sec = max(1, int(self._cooldown_until - now) + 1)
+            return (
+                "rate_limit",
+                f"115 接口频控冷却中，约 {wait_sec} 秒后自动继续提交",
+            )
+        return None
+
+    async def get_cloud_quota(self, *, force_refresh: bool = False) -> dict[str, Any] | None:
+        """Query 115's official cloud offline quota (`get_quota_info`) with a 5-min TTL cache.
+
+        Returns `{"total": int, "used": int, "surplus": int}` when available, or `None` if
+        unauthenticated / unsupported / temporarily unreachable (graceful fallback).
+        """
+        now = time.monotonic()
+        if (
+            not force_refresh
+            and self._quota_cache is not None
+            and self._quota_cache_ttl > 0
+            and (now - self._quota_cache_at) < self._quota_cache_ttl
+        ):
+            return dict(self._quota_cache)
+
+        try:
+            client = self.get_client()
+        except Exception:
+            return None
+
+        method_name = "clouddownload_quota_info_open" if self.is_open_mode else "clouddownload_quota_info"
+        fn = getattr(client, method_name, None)
+        if fn is None:
+            return None
+
+        try:
+            resp = await self._call_115(lambda: fn(async_=True))
+        except Exception as exc:
+            logger.debug("查询 115 云端配额失败（忽略，回退本地配额统计）: %s", exc)
+            return None
+
+        if not isinstance(resp, dict) or not _is_115_ok(resp):
+            return None
+
+        payload = resp.get("data") if isinstance(resp.get("data"), dict) else resp
+        total = _parse_int_field(payload, "count", "total", "quota")
+        surplus = _parse_int_field(payload, "surplus", "left", "remain", "remaining")
+        used = _parse_int_field(payload, "used")
+        if total is None and surplus is None:
+            return None
+        if used is None and total is not None and surplus is not None:
+            used = max(0, total - surplus)
+        if surplus is None and total is not None and used is not None:
+            surplus = max(0, total - used)
+
+        info: dict[str, Any] = {
+            "total": total if total is not None else ((used or 0) + (surplus or 0)),
+            "used": used if used is not None else 0,
+            "surplus": surplus if surplus is not None else 0,
+        }
+        self._quota_cache = info
+        self._quota_cache_at = time.monotonic()
+
+        if info["total"] > 0 and info["surplus"] <= 0:
+            self.mark_cloud_quota_paused(
+                f"115 账号云端离线配额已用完（{info['used']} / {info['total']}），已自动排队等待配额恢复",
+                pause_seconds=1800.0,
+            )
+        elif info["surplus"] > 0 and self._cloud_quota_pause_until > 0:
+            self.clear_cloud_quota_pause()
+        return dict(info)
 
     async def start_qrcode_login(self, app: str = "alipaymini") -> dict[str, Any]:
         """Generate a 115 QR code for login (defaults to alipaymini to avoid web IP risk).
@@ -498,12 +644,25 @@ class P115Downloader(BaseDownloader):
         # Handle duplicate task gracefully (115 errcode/errno 10008 = task already exists)
         errcode = resp.get("errcode") or resp.get("errno") or resp.get("code")
         if not _is_115_ok(resp) and str(errcode) != "10008":
-            raise P115Error(f"提交 115 离线下载失败: {_extract_115_error(resp)}")
+            err_text = _extract_115_error(resp)
+            if _is_115_quota_resp(resp):
+                reason = f"115 云端离线配额不足（{err_text}），已自动排队等待配额恢复后继续提交"
+                self.mark_cloud_quota_paused(reason, pause_seconds=1800.0)
+                raise P115QuotaError(reason)
+            if _is_115_rate_limit_resp(resp):
+                raise P115RateLimitError(
+                    f"115 接口触发频控限流（{err_text}），冷却后将自动继续提交"
+                )
+            raise P115Error(f"提交 115 离线下载失败: {err_text}")
 
         info_hash = _extract_info_hash_from_add_resp(resp) or extract_magnet_info_hash(url)
         # Invalidate cached task list & staging dir listing so next poll sees the fresh state
         self._task_list_cache_at = 0.0
         self._dir_cache.pop(parent_cid, None)
+        if self._quota_cache is not None and str(errcode) != "10008":
+            if self._quota_cache.get("surplus", 0) > 0:
+                self._quota_cache["surplus"] = max(0, int(self._quota_cache["surplus"]) - 1)
+                self._quota_cache["used"] = int(self._quota_cache.get("used", 0)) + 1
         raw_rel = self.settings.p115_staging_relative_path.strip()
         rel_base = raw_rel.rstrip("/") if raw_rel != "/" else "/"
 

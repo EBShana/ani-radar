@@ -106,6 +106,18 @@ class DatabaseManager:
                             "ALTER TABLE download_tasks ADD COLUMN release_version INTEGER DEFAULT 1"
                         )
                     )
+                if "submitted_at" not in col_names:
+                    await conn.execute(
+                        text("ALTER TABLE download_tasks ADD COLUMN submitted_at DATETIME")
+                    )
+                if "retry_count" not in col_names:
+                    await conn.execute(
+                        text("ALTER TABLE download_tasks ADD COLUMN retry_count INTEGER DEFAULT 0")
+                    )
+                if "next_retry_at" not in col_names:
+                    await conn.execute(
+                        text("ALTER TABLE download_tasks ADD COLUMN next_retry_at DATETIME")
+                    )
 
                 bgm_cols = (await conn.execute(text("PRAGMA table_info(bgm_subjects)"))).fetchall()
                 bgm_col_names = {row[1] for row in bgm_cols}

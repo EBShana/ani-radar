@@ -136,7 +136,7 @@ export function SettingsPage({ onOpenPresets }: { onOpenPresets?: () => void }) 
 
   const p115QuotaQuery = useQuery({
     queryKey: ['p115-quota'],
-    queryFn: api.getP115Quota,
+    queryFn: () => api.getP115Quota(false),
     refetchInterval: 30000,
   })
   const p115Quota = p115QuotaQuery.data
@@ -158,6 +158,7 @@ export function SettingsPage({ onOpenPresets }: { onOpenPresets?: () => void }) 
       setSaveErr('')
       const msg = '设置已持久化保存到数据库并立即热生效'
       setSaveMsg(msg)
+      qc.invalidateQueries({ queryKey: ['p115-quota'] })
       toast.success(msg)
       qc.invalidateQueries({ queryKey: ['app-settings'] })
       qc.invalidateQueries({ queryKey: ['p115-quota'] })
@@ -570,39 +571,93 @@ export function SettingsPage({ onOpenPresets }: { onOpenPresets?: () => void }) 
           <div className="space-y-4 rounded-2xl border border-slate-800 bg-slate-900/60 p-5 lg:col-span-2">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
-                <h2 className="text-base font-semibold text-white">完成检测、月下载限额与防风控参数</h2>
+                <h2 className="text-base font-semibold text-white">完成检测、日/月下载限额与防风控参数</h2>
                 <p className="text-xs text-slate-400">
-                  115 全流程（离线提交 / 列表轮询 / 目录列举 / 清理 + 挂载盘扫描 / 重命名 / 移动 / 刮削 / 删旧）均内置串行节流与随机抖动；超月限额将自动拦截新提交。
+                  115 全流程均内置串行节流与随机抖动；超出每日/每月限额或触发 115 云端配额不足时，新任务会自动进入排队态（不标失败），跨天/跨月或调高限额后自动分批平滑续传。
                 </p>
               </div>
               {p115Quota && (
                 <div
-                  className={`rounded-xl border px-3.5 py-2 text-xs ${
+                  className={`flex flex-wrap items-center gap-x-3 gap-y-1 rounded-xl border px-3.5 py-2 text-xs ${
                     p115Quota.exceeded
-                      ? 'border-rose-500/40 bg-rose-500/15 text-rose-200'
+                      ? 'border-amber-500/40 bg-amber-500/15 text-amber-200'
                       : p115Quota.limit > 0 && p115Quota.used / p115Quota.limit >= 0.8
                         ? 'border-amber-500/40 bg-amber-500/15 text-amber-200'
                         : 'border-emerald-500/30 bg-emerald-500/10 text-emerald-200'
                   }`}
                 >
                   <span>
-                    本月（{p115Quota.month}）已提交{' '}
-                    <strong className="text-white">{p115Quota.used}</strong>
+                    今日已提交 <strong className="text-white">{p115Quota.daily_used}</strong>
+                    {p115Quota.daily_limit > 0 ? (
+                      <>
+                        {' / '}
+                        <strong className="text-white">{p115Quota.daily_limit}</strong>
+                      </>
+                    ) : (
+                      '（不限）'
+                    )}
+                  </span>
+                  <span className="text-slate-500">|</span>
+                  <span>
+                    本月（{p115Quota.month}）<strong className="text-white">{p115Quota.used}</strong>
                     {p115Quota.limit > 0 ? (
                       <>
                         {' / '}
                         <strong className="text-white">{p115Quota.limit}</strong>
-                        {' · 剩余 '}
+                        {' · 剩 '}
                         <strong>{p115Quota.remaining}</strong>
                       </>
                     ) : (
-                      ' · 不限制'
+                      '（不限）'
                     )}
                   </span>
+                  {p115Quota.cloud && (
+                    <>
+                      <span className="text-slate-500">|</span>
+                      <span>
+                        115 云端剩余{' '}
+                        <strong className="text-white">{p115Quota.cloud.surplus}</strong> /{' '}
+                        {p115Quota.cloud.total}
+                      </span>
+                    </>
+                  )}
+                  {p115Quota.queued_count > 0 && (
+                    <>
+                      <span className="text-slate-500">|</span>
+                      <span className="font-medium text-amber-300">
+                        排队等待 {p115Quota.queued_count} 条
+                      </span>
+                    </>
+                  )}
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const fresh = await api.getP115Quota(true)
+                      qc.setQueryData(['p115-quota'], fresh)
+                    }}
+                    title="刷新 115 云端剩余配额"
+                    className="ml-1 inline-flex items-center rounded p-0.5 text-slate-300 hover:bg-slate-800 hover:text-white"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" />
+                  </button>
                 </div>
               )}
             </div>
             <div className="grid grid-cols-1 gap-4 text-sm sm:grid-cols-2 lg:grid-cols-3">
+              <label className="block">
+                <span className="text-xs text-slate-400">
+                  每日离线下载限额（条/天，0 为不限制，大批量追老番建议设 50~150）
+                </span>
+                <input
+                  type="number"
+                  min={0}
+                  value={form.p115_daily_quota ?? 0}
+                  onChange={(e) =>
+                    patch('p115_daily_quota', Math.max(0, Number(e.target.value) || 0))
+                  }
+                  className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-white"
+                />
+              </label>
               <label className="block">
                 <span className="text-xs text-slate-400">每月离线下载限额（条/月，0 为不限制，默认 1500）</span>
                 <input
@@ -668,6 +723,42 @@ export function SettingsPage({ onOpenPresets }: { onOpenPresets?: () => void }) 
                   value={form.p115_download_timeout_seconds}
                   onChange={(e) =>
                     patch('p115_download_timeout_seconds', Number(e.target.value) || 86400)
+                  }
+                  className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-white"
+                />
+              </label>
+              <label className="block">
+                <span className="text-xs text-slate-400">
+                  失败任务自动重试次数（0 为关闭，默认 3 次，对网络抖动/超时等临时失败生效）
+                </span>
+                <input
+                  type="number"
+                  min={0}
+                  max={20}
+                  value={form.task_auto_retry_max_attempts ?? 3}
+                  onChange={(e) =>
+                    patch(
+                      'task_auto_retry_max_attempts',
+                      Math.min(20, Math.max(0, Number(e.target.value) || 0)),
+                    )
+                  }
+                  className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-white"
+                />
+              </label>
+              <label className="block">
+                <span className="text-xs text-slate-400">
+                  失败自动重试基础间隔（秒，默认 60 秒，每次重试按指数翻倍退避）
+                </span>
+                <input
+                  type="number"
+                  min={10}
+                  max={3600}
+                  value={form.task_auto_retry_base_delay_seconds ?? 60}
+                  onChange={(e) =>
+                    patch(
+                      'task_auto_retry_base_delay_seconds',
+                      Math.min(3600, Math.max(10, Number(e.target.value) || 60)),
+                    )
                   }
                   className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-white"
                 />

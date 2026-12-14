@@ -10,7 +10,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.catalog import BdUpgradeRule, EpisodeStatus, SeenRelease, Series, SeriesEpisode
-from app.models.task import DownloadTask
+from app.models.task import DownloadTask, TaskStatus
 from app.schemas.task import CreateOfflineTaskRequest
 from app.services.indexers.auto_grabber import (
     _build_search_queries,
@@ -456,6 +456,22 @@ class BdUpgradeScanner:
         )
         task = await self.orchestrator.create_and_submit(session, req)
 
+        if task.status == TaskStatus.FAILED:
+            logger.warning(
+                "BD 洗版任务 %s 提交失败，保持原状态以便后续重试: %s",
+                task.id,
+                task.error_message,
+            )
+            return {
+                "series_id": series.id,
+                "series_title": series.title,
+                "status": "failed",
+                "reason": f"提交 BD 洗版任务失败: {task.error_message or '未知错误'}",
+                "grabbed": None,
+                "candidates_checked": checked,
+                "errors": {**errors, "submit": task.error_message or "提交下载任务失败"},
+            }
+
         stmt = sqlite_insert(SeenRelease).values(
             {
                 "guid": winner.guid,
@@ -491,11 +507,12 @@ class BdUpgradeScanner:
             series.bd_status = "searching"
         await session.commit()
 
+        queued_hint = "（已进入配额排队等待自动续传）" if task.status == TaskStatus.PENDING else ""
         return {
             "series_id": series.id,
             "series_title": series.title,
             "status": "grabbed",
-            "reason": f"已抓取全集 BD（顺位 #{cand_rank + 1 if cand_rank < 999 else '兜底'} · {matched_grp}）",
+            "reason": f"已抓取全集 BD（顺位 #{cand_rank + 1 if cand_rank < 999 else '兜底'} · {matched_grp}）{queued_hint}",
             "grabbed": {
                 "task_id": task.id,
                 "task_status": str(task.status),

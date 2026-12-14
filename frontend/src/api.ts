@@ -308,8 +308,34 @@ export interface DownloadTask {
   renamer_message: string
   ingested_episodes: string[] | null
   error_message: string
+  retry_count?: number
+  next_retry_at?: string | null
+  submitted_at?: string | null
   created_at: string
   updated_at: string
+}
+
+export interface P115QuotaInfo {
+  month: string
+  used: number
+  limit: number
+  remaining: number | null
+  monthly_exceeded: boolean
+  daily_date: string
+  daily_used: number
+  daily_limit: number
+  daily_remaining: number | null
+  daily_exceeded: boolean
+  cloud: {
+    total: number
+    used: number
+    surplus: number
+  } | null
+  cloud_exceeded: boolean
+  exceeded: boolean
+  exceeded_reason: '' | 'daily' | 'monthly' | 'cloud' | string
+  defer_reason: string
+  queued_count: number
 }
 
 export interface AppSettingsData {
@@ -327,7 +353,10 @@ export interface AppSettingsData {
   p115_cleanup_staging_dir_on_done: boolean
   p115_cleanup_offline_record_on_done: boolean
   p115_monthly_quota: number
+  p115_daily_quota: number
   p115_api_min_interval_ms: number
+  task_auto_retry_max_attempts: number
+  task_auto_retry_base_delay_seconds: number
   qb_base_url: string
   qb_username: string
   qb_password: string
@@ -844,7 +873,7 @@ export const api = {
     }>(`/api/indexers/auto-poll?dry_run=${dryRun}`, { method: 'POST' }),
 
   // Tasks
-  listTasks: () => request<DownloadTask[]>('/api/tasks?limit=150'),
+  listTasks: () => request<DownloadTask[]>('/api/tasks?limit=200'),
   pollTask: (id: string) => request<DownloadTask>(`/api/tasks/${id}/poll`, { method: 'POST' }),
   retryTask: (id: string) => request<DownloadTask>(`/api/tasks/${id}/retry`, { method: 'POST' }),
   cleanupTasks: (scope: 'done' | 'failed' | 'terminal' = 'done') =>
@@ -870,17 +899,53 @@ export const api = {
       still_failed_count: number
       tasks: DownloadTask[]
     }>('/api/tasks/retry-failed', { method: 'POST' }),
+  batchRetryTasks: (task_ids: string[]) =>
+    request<{
+      ok: boolean
+      requested_count: number
+      succeeded_count: number
+      queued_count: number
+      skipped_count: number
+      failed_count: number
+      errors: string[]
+    }>('/api/tasks/batch-retry', { method: 'POST', body: JSON.stringify({ task_ids }) }),
+  batchUndoTasks: (task_ids: string[]) =>
+    request<{
+      ok: boolean
+      requested_count: number
+      undone_count: number
+      skipped_count: number
+      failed_count: number
+      errors: string[]
+    }>('/api/tasks/batch-undo', { method: 'POST', body: JSON.stringify({ task_ids }) }),
+  batchRescrapeTasks: (task_ids: string[], overwrite = true) =>
+    request<{
+      ok: boolean
+      requested_count: number
+      rescraped_count: number
+      skipped_count: number
+      failed_count: number
+      nfo_written: number
+      images_downloaded: number
+      errors: string[]
+    }>('/api/tasks/batch-rescrape', {
+      method: 'POST',
+      body: JSON.stringify({ task_ids, overwrite }),
+    }),
+  batchDeleteTasks: (task_ids: string[]) =>
+    request<{
+      ok: boolean
+      deleted_count: number
+      reverted_episodes_count: number
+      cleared_seen_count: number
+    }>('/api/tasks/batch-delete', { method: 'POST', body: JSON.stringify({ task_ids }) }),
   undoTask: (id: string) => request<{ ok: boolean }>(`/api/tasks/${id}/undo`, { method: 'POST' }),
 
   // 115 & Renamer
-  getP115Quota: () =>
-    request<{
-      month: string
-      used: number
-      limit: number
-      remaining: number | null
-      exceeded: boolean
-    }>('/api/p115/quota'),
+  getP115Quota: (refreshCloud = false) =>
+    request<P115QuotaInfo>(
+      refreshCloud ? '/api/p115/quota?refresh_cloud=true' : '/api/p115/quota',
+    ),
   testP115: () =>
     request<{
       ok: boolean
@@ -975,8 +1040,42 @@ export const api = {
     ),
   listOperations: (status = '') =>
     request<{ operations: RenamerOperationRecord[] }>(
-      `/api/renamer/operations${status ? `?status=${encodeURIComponent(status)}` : ''}`,
+      `/api/renamer/operations?limit=200${status ? `&status=${encodeURIComponent(status)}` : ''}`,
     ),
+  batchRescrapeOperations: (operation_ids: string[], overwrite = true) =>
+    request<{
+      ok: boolean
+      requested_count: number
+      rescraped_count: number
+      skipped_count: number
+      failed_count: number
+      nfo_written: number
+      images_downloaded: number
+      errors: string[]
+    }>('/api/renamer/operations/batch-rescrape', {
+      method: 'POST',
+      body: JSON.stringify({ operation_ids, overwrite }),
+    }),
+  batchUndoOperations: (operation_ids: string[]) =>
+    request<{
+      ok: boolean
+      requested_count: number
+      undone_count: number
+      skipped_count: number
+      failed_count: number
+      errors: string[]
+    }>('/api/renamer/operations/batch-undo', {
+      method: 'POST',
+      body: JSON.stringify({ operation_ids }),
+    }),
+  batchDeleteOperations: (operation_ids: string[]) =>
+    request<{
+      ok: boolean
+      deleted_count: number
+    }>('/api/renamer/operations/batch-delete', {
+      method: 'POST',
+      body: JSON.stringify({ operation_ids }),
+    }),
   getOperation: (id: string) =>
     request<{ operation: RenamerOperationRecord }>(
       `/api/renamer/operations/${encodeURIComponent(id)}`,

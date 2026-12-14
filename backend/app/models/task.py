@@ -95,6 +95,7 @@ class DownloadTask(Base):
     cloud_file_count: Mapped[int] = mapped_column(Integer, default=0)
     mount_stable_hits: Mapped[int] = mapped_column(Integer, default=0)
     mount_last_signature: Mapped[str] = mapped_column(String(255), default="")
+    submitted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     cloud_completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     # Anime Renamer tracking & returned standard results (Single Source of Truth)
@@ -112,6 +113,8 @@ class DownloadTask(Base):
     ingested_episodes: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
 
     error_message: Mapped[str] = mapped_column(Text, default="")
+    retry_count: Mapped[int] = mapped_column(Integer, default=0)
+    next_retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, onupdate=utcnow

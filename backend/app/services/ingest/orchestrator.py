@@ -4,7 +4,7 @@ import asyncio
 import logging
 import re
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from sqlalchemy import func, or_, select
@@ -15,12 +15,39 @@ from app.models.task import TERMINAL_STATUSES, DownloadTask, TaskStatus
 from app.schemas.task import CreateOfflineTaskRequest, IngestResultPayload
 from app.services.catalog.service import CatalogService
 from app.services.downloaders.base import BaseDownloader, CloudDownloadState
+from app.services.downloaders.p115 import P115Downloader, P115QuotaError, P115RateLimitError
 from app.services.ingest.mount_checker import MountReadinessChecker
 from app.services.renamer_engine.engine import BuiltinRenamerEngine
 
 logger = logging.getLogger(__name__)
 
 _STD_EP_RE = re.compile(r"\bS(\d{1,3})E(\d{1,4})\b", re.IGNORECASE)
+MAX_PENDING_SUBMITS_PER_POLL = 5
+MAX_AUTO_RETRIES_PER_POLL = 5
+
+# Permanent configuration / user-action errors that should NOT be auto-retried
+_NON_RETRYABLE_ERROR_HINTS = (
+    "未配置",
+    "cookie",
+    "access_token",
+    "登录失败",
+    "unauthorized",
+    "forbidden",
+    "401",
+    "403",
+    "不支持的下载器",
+    "不在同一文件系统",
+    "cross-device",
+    "可能已被手动删除",
+    "至少需要提供一个",
+)
+
+
+def _is_retryable_failure(error_message: str) -> bool:
+    text = (error_message or "").strip().lower()
+    if not text:
+        return True
+    return not any(hint in text for hint in _NON_RETRYABLE_ERROR_HINTS)
 
 
 def generate_task_id() -> str:
@@ -78,37 +105,113 @@ def _as_utc(dt: datetime) -> datetime:
 
 
 async def query_p115_monthly_quota(
-    session: AsyncSession, settings: Settings
+    session: AsyncSession,
+    settings: Settings,
+    *,
+    downloader: P115Downloader | None = None,
+    include_cloud: bool = False,
+    refresh_cloud: bool = False,
 ) -> dict[str, Any]:
-    """Return 115 offline download usage & remaining quota for the current calendar month."""
+    """Return 115 offline download usage, daily/monthly remaining quota, queued count,
+    and optionally real 115 cloud-side quota info (`get_quota_info`)."""
     now_local = datetime.now().astimezone()
     month_start_local = now_local.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-    month_start_utc = month_start_local.astimezone(timezone.utc)
-    month_start_naive = month_start_utc.replace(tzinfo=None)
+    month_start_naive = month_start_local.astimezone(timezone.utc).replace(tzinfo=None)
+    day_start_local = now_local.replace(hour=0, minute=0, second=0, microsecond=0)
+    day_start_naive = day_start_local.astimezone(timezone.utc).replace(tzinfo=None)
 
-    used = int(
+    effective_ts = func.coalesce(DownloadTask.submitted_at, DownloadTask.created_at)
+    consumed_cond = or_(
+        DownloadTask.status.notin_((TaskStatus.PENDING, TaskStatus.FAILED)),
+        DownloadTask.info_hash != "",
+    )
+
+    used_month = int(
         (
             await session.execute(
                 select(func.count(DownloadTask.id)).where(
                     DownloadTask.downloader_type == "p115",
-                    DownloadTask.created_at >= month_start_naive,
-                    or_(
-                        DownloadTask.status.notin_((TaskStatus.PENDING, TaskStatus.FAILED)),
-                        DownloadTask.info_hash != "",
-                    ),
+                    effective_ts >= month_start_naive,
+                    consumed_cond,
                 )
             )
         ).scalar_one()
     )
-    limit = max(0, int(getattr(settings, "p115_monthly_quota", 1500) or 0))
-    remaining = max(0, limit - used) if limit > 0 else None
+    used_today = int(
+        (
+            await session.execute(
+                select(func.count(DownloadTask.id)).where(
+                    DownloadTask.downloader_type == "p115",
+                    effective_ts >= day_start_naive,
+                    consumed_cond,
+                )
+            )
+        ).scalar_one()
+    )
+    queued_count = int(
+        (
+            await session.execute(
+                select(func.count(DownloadTask.id)).where(
+                    DownloadTask.downloader_type == "p115",
+                    DownloadTask.status == TaskStatus.PENDING,
+                )
+            )
+        ).scalar_one()
+    )
+
+    monthly_limit = max(0, int(getattr(settings, "p115_monthly_quota", 1500) or 0))
+    daily_limit = max(0, int(getattr(settings, "p115_daily_quota", 0) or 0))
+    monthly_remaining = max(0, monthly_limit - used_month) if monthly_limit > 0 else None
+    daily_remaining = max(0, daily_limit - used_today) if daily_limit > 0 else None
+    monthly_exceeded = monthly_limit > 0 and used_month >= monthly_limit
+    daily_exceeded = daily_limit > 0 and used_today >= daily_limit
+
+    cloud_info: dict[str, Any] | None = None
+    cloud_exceeded = False
+    defer_reason = ""
+    if downloader is not None:
+        if include_cloud:
+            cloud_info = await downloader.get_cloud_quota(force_refresh=refresh_cloud)
+        defer_state = downloader.get_defer_state()
+        if defer_state is not None:
+            defer_kind, defer_msg = defer_state
+            if defer_kind == "cloud_quota":
+                cloud_exceeded = True
+                defer_reason = defer_msg
+            elif not defer_reason:
+                defer_reason = defer_msg
+        if cloud_info and cloud_info.get("total", 0) > 0 and cloud_info.get("surplus", 0) <= 0:
+            cloud_exceeded = True
+
+    exceeded_reason = ""
+    if daily_exceeded:
+        exceeded_reason = "daily"
+    elif monthly_exceeded:
+        exceeded_reason = "monthly"
+    elif cloud_exceeded:
+        exceeded_reason = "cloud"
+
     return {
         "month": now_local.strftime("%Y-%m"),
-        "used": used,
-        "limit": limit,
-        "remaining": remaining,
-        "exceeded": limit > 0 and used >= limit,
+        "used": used_month,
+        "limit": monthly_limit,
+        "remaining": monthly_remaining,
+        "monthly_exceeded": monthly_exceeded,
+        "daily_date": now_local.strftime("%Y-%m-%d"),
+        "daily_used": used_today,
+        "daily_limit": daily_limit,
+        "daily_remaining": daily_remaining,
+        "daily_exceeded": daily_exceeded,
+        "cloud": cloud_info,
+        "cloud_exceeded": cloud_exceeded,
+        "exceeded": monthly_exceeded or daily_exceeded or cloud_exceeded,
+        "exceeded_reason": exceeded_reason,
+        "defer_reason": defer_reason,
+        "queued_count": queued_count,
     }
+
+
+query_p115_quota = query_p115_monthly_quota
 
 
 class TaskOrchestrator:
@@ -140,6 +243,133 @@ class TaskOrchestrator:
         if key in self.downloaders:
             return self.downloaders[key]
         raise ValueError(f"不支持的下载器类型: {downloader_type}")
+
+    async def _check_p115_defer_reason(
+        self, session: AsyncSession, dl: BaseDownloader
+    ) -> str | None:
+        """Check whether submitting to 115 should currently be deferred into the PENDING queue."""
+        p115_dl = dl if isinstance(dl, P115Downloader) else None
+        quota = await query_p115_monthly_quota(
+            session, self.settings, downloader=p115_dl, include_cloud=False
+        )
+        if quota["daily_exceeded"]:
+            return (
+                f"已达到 115 今日下载限额（{quota['daily_used']} / {quota['daily_limit']}，"
+                f"{quota['daily_date']}），已自动排队，明日 00:00 或调高限额后自动续传"
+            )
+        if quota["monthly_exceeded"]:
+            return (
+                f"已达到 115 本月下载限额（{quota['used']} / {quota['limit']}，"
+                f"{quota['month']}），已自动排队，次月 1 日或调高限额后自动续传"
+            )
+        if p115_dl is not None:
+            defer_state = p115_dl.get_defer_state()
+            if defer_state is not None:
+                return defer_state[1]
+        return None
+
+    def _schedule_auto_retry(self, task: DownloadTask, error_message: str) -> None:
+        """Schedule a finite exponential-backoff auto-retry if the failure looks transient."""
+        max_attempts = max(
+            0, int(getattr(self.settings, "task_auto_retry_max_attempts", 3) or 0)
+        )
+        current_retries = int(task.retry_count or 0)
+        if max_attempts <= 0 or not _is_retryable_failure(error_message):
+            task.next_retry_at = None
+            return
+        if current_retries >= max_attempts:
+            task.next_retry_at = None
+            task.renamer_message = (
+                f"已达到最大自动重试次数（{current_retries}/{max_attempts}），请排查后手动重试"
+            )
+            return
+        base_delay = max(
+            10, int(getattr(self.settings, "task_auto_retry_base_delay_seconds", 60) or 60)
+        )
+        delay_seconds = min(1800, base_delay * (2**current_retries))
+        task.next_retry_at = datetime.now(timezone.utc) + timedelta(seconds=delay_seconds)
+        task.renamer_message = (
+            f"临时异常，将在约 {delay_seconds} 秒后自动重试"
+            f"（第 {current_retries + 1}/{max_attempts} 次）"
+        )
+        logger.info(
+            "任务 %s 失败，已排期自动重试 (%d/%d, %ds 后): %s",
+            task.id,
+            current_retries + 1,
+            max_attempts,
+            delay_seconds,
+            error_message,
+        )
+
+    async def _try_submit_pending_task(
+        self, session: AsyncSession, task: DownloadTask
+    ) -> tuple[DownloadTask, bool]:
+        """Attempt to submit a PENDING task. Returns `(task, blocked_for_queue)` where
+        `blocked_for_queue=True` indicates a quota/rate-limit pause so batch draining should stop."""
+        dl_type = task.downloader_type or self.settings.default_downloader_type or "p115"
+        dl = self._get_downloader(dl_type)
+
+        if dl_type == "p115":
+            defer_reason = await self._check_p115_defer_reason(session, dl)
+            if defer_reason:
+                if task.renamer_message != defer_reason or task.error_message:
+                    task.renamer_message = defer_reason
+                    task.error_message = ""
+                    await session.commit()
+                    await session.refresh(task)
+                return task, True
+
+        try:
+            submitted = await dl.submit(task_id=task.id, url=task.source_url)
+            now_utc = datetime.now(timezone.utc)
+            task.info_hash = submitted.info_hash
+            task.staging_parent_cid = submitted.staging_parent_cid
+            task.staging_folder_cid = submitted.staging_folder_cid
+            task.staging_folder_name = submitted.staging_folder_name
+            task.ingest_relative_path = submitted.ingest_relative_path
+            task.submitted_at = now_utc
+            task.status = TaskStatus.SUBMITTED
+            task.next_retry_at = None
+            task.renamer_message = ""
+            task.error_message = ""
+            logger.info(
+                "已提交任务 %s [%s] '%s' -> staging_cid=%s, ingest_path='%s', target='%s'",
+                task.id,
+                dl_type,
+                task.source_title or task.source_url[:60],
+                task.staging_parent_cid,
+                task.ingest_relative_path,
+                task.target_dir,
+            )
+            await session.commit()
+            await session.refresh(task)
+            if (
+                isinstance(submitted.raw_response, dict)
+                and submitted.raw_response.get("adopted_existing")
+            ):
+                task = await self.poll_task(session, task)
+            return task, False
+        except (P115QuotaError, P115RateLimitError) as exc:
+            logger.warning(
+                "115 配额/频控暂缓提交任务 %s '%s': %s",
+                task.id,
+                task.source_title or task.source_url[:60],
+                exc,
+            )
+            task.status = TaskStatus.PENDING
+            task.renamer_message = str(exc)
+            task.error_message = ""
+            await session.commit()
+            await session.refresh(task)
+            return task, True
+        except Exception as exc:
+            logger.exception("Failed to submit %s download task %s", dl_type, task.id)
+            task.status = TaskStatus.FAILED
+            task.error_message = str(exc)
+            self._schedule_auto_retry(task, task.error_message)
+            await session.commit()
+            await session.refresh(task)
+            return task, False
 
     async def create_and_submit(
         self, session: AsyncSession, req: CreateOfflineTaskRequest
@@ -188,55 +418,37 @@ class TaskOrchestrator:
         session.add(task)
         await session.commit()
 
-        try:
-            if dl_type == "p115":
-                quota = await query_p115_monthly_quota(session, self.settings)
-                if quota["exceeded"]:
-                    raise RuntimeError(
-                        f"已达到 115 本月离线下载限额（{quota['used']} / {quota['limit']}，{quota['month']}），"
-                        f"已自动拦截提交以防风控，可在「设置 → 115 网盘」调整每月限额"
-                    )
-            dl = self._get_downloader(dl_type)
-            submitted = await dl.submit(task_id=task.id, url=task.source_url)
-            task.info_hash = submitted.info_hash
-            task.staging_parent_cid = submitted.staging_parent_cid
-            task.staging_folder_cid = submitted.staging_folder_cid
-            task.staging_folder_name = submitted.staging_folder_name
-            task.ingest_relative_path = submitted.ingest_relative_path
-            task.status = TaskStatus.SUBMITTED
-            task.error_message = ""
+        task, deferred = await self._try_submit_pending_task(session, task)
+        if deferred:
             logger.info(
-                "已提交任务 %s [%s] '%s' -> staging_cid=%s, ingest_path='%s', target='%s'",
+                "任务 %s [%s] '%s' 已进入配额排队等待自动续传: %s",
                 task.id,
                 dl_type,
                 task.source_title or task.source_url[:60],
-                task.staging_parent_cid,
-                task.ingest_relative_path,
-                task.target_dir,
+                task.renamer_message,
             )
-        except Exception as exc:
-            logger.exception("Failed to submit %s download task %s", dl_type, task.id)
-            task.status = TaskStatus.FAILED
-            task.error_message = str(exc)
-
-        await session.commit()
-        await session.refresh(task)
         return task
 
     async def poll_task(self, session: AsyncSession, task: DownloadTask) -> DownloadTask:
         if task.status in TERMINAL_STATUSES:
             return task
 
+        if task.status == TaskStatus.PENDING:
+            task, _ = await self._try_submit_pending_task(session, task)
+            return task
+
         now = datetime.now(timezone.utc)
 
         # Stage 1: Poll downloader status (115 offline or qBittorrent)
         if task.status in (TaskStatus.SUBMITTED, TaskStatus.DOWNLOADING):
-            elapsed = (now - _as_utc(task.created_at)).total_seconds()
+            started_at = _as_utc(task.submitted_at or task.created_at)
+            elapsed = (now - started_at).total_seconds()
             if elapsed > self.settings.p115_download_timeout_seconds:
                 task.status = TaskStatus.FAILED
                 task.error_message = (
                     f"下载超时（超过 {self.settings.p115_download_timeout_seconds} 秒）"
                 )
+                self._schedule_auto_retry(task, task.error_message)
                 await session.commit()
                 await session.refresh(task)
                 return task
@@ -264,6 +476,7 @@ class TaskOrchestrator:
                     task.source_title,
                     task.error_message,
                 )
+                self._schedule_auto_retry(task, task.error_message)
                 await session.commit()
                 await session.refresh(task)
                 return task
@@ -328,6 +541,7 @@ class TaskOrchestrator:
                         f"115 云端已下载完成，但本地挂载路径 '{task.ingest_relative_path}' "
                         f"在 {self.settings.p115_mount_wait_timeout_seconds} 秒内未就绪"
                     )
+                    self._schedule_auto_retry(task, task.error_message)
                     await session.commit()
                     await session.refresh(task)
                     return task
@@ -413,6 +627,7 @@ class TaskOrchestrator:
             task.status = TaskStatus.FAILED
             task.renamer_status = "failed"
             task.error_message = f"内置整理引擎入库失败: {exc}"
+            self._schedule_auto_retry(task, task.error_message)
             await session.commit()
             await session.refresh(task)
 
@@ -453,8 +668,10 @@ class TaskOrchestrator:
                 task.ingest_relative_path,
                 task.target_dir,
             )
+            self._schedule_auto_retry(task, task.error_message)
         else:
             task.error_message = ""
+            task.next_retry_at = None
             logger.info(
                 "整理入库完成 %s '%s': status=%s, 入库文件=%d, 集数=%s (%s)",
                 task.id,
@@ -518,11 +735,93 @@ class TaskOrchestrator:
             )
 
     async def poll_all_active(self, session: AsyncSession) -> list[DownloadTask]:
+        updated: list[DownloadTask] = []
+
+        # Stage 0: Smoothly drain queued PENDING tasks in FIFO order when quota/cooldown permits
+        pending_stmt = (
+            select(DownloadTask)
+            .where(DownloadTask.status == TaskStatus.PENDING)
+            .order_by(DownloadTask.created_at.asc())
+        )
+        pending_tasks = list((await session.execute(pending_stmt)).scalars().all())
+        if pending_tasks:
+            p115_dl = self.downloaders.get("p115")
+            if isinstance(p115_dl, P115Downloader) and p115_dl.needs_cloud_quota_reprobe():
+                # Pause window elapsed: re-probe 115 cloud quota once before attempting submit
+                await p115_dl.get_cloud_quota(force_refresh=True)
+
+            p115_submitted = 0
+            p115_blocked = False
+            for task in pending_tasks:
+                dl_type = task.downloader_type or "p115"
+                if dl_type == "p115":
+                    if p115_blocked or p115_submitted >= MAX_PENDING_SUBMITS_PER_POLL:
+                        continue
+                try:
+                    res, blocked = await self._try_submit_pending_task(session, task)
+                    updated.append(res)
+                    if dl_type == "p115":
+                        if blocked:
+                            p115_blocked = True
+                        elif res.status != TaskStatus.PENDING:
+                            p115_submitted += 1
+                            if res.status == TaskStatus.SUBMITTED:
+                                logger.info(
+                                    "配额已恢复，自动续传排队任务 %s '%s'",
+                                    res.id,
+                                    res.source_title or res.source_url[:60],
+                                )
+                except Exception as exc:
+                    logger.exception("Error draining pending task %s: %s", task.id, exc)
+
+        # Stage 0.5: Automatically retry due transient FAILED tasks (up to max attempts)
+        max_auto_attempts = max(
+            0, int(getattr(self.settings, "task_auto_retry_max_attempts", 3) or 0)
+        )
+        if max_auto_attempts > 0:
+            now_utc = datetime.now(timezone.utc)
+            retry_candidates = list(
+                (
+                    await session.execute(
+                        select(DownloadTask)
+                        .where(
+                            DownloadTask.status == TaskStatus.FAILED,
+                            DownloadTask.next_retry_at.is_not(None),
+                        )
+                        .order_by(DownloadTask.next_retry_at.asc())
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            due_retries = [
+                t
+                for t in retry_candidates
+                if t.next_retry_at is not None and _as_utc(t.next_retry_at) <= now_utc
+            ][:MAX_AUTO_RETRIES_PER_POLL]
+            for task in due_retries:
+                try:
+                    task.retry_count = int(task.retry_count or 0) + 1
+                    task.next_retry_at = None
+                    logger.info(
+                        "执行第 %d/%d 次自动重试任务 %s [%s] '%s'",
+                        task.retry_count,
+                        max_auto_attempts,
+                        task.id,
+                        task.downloader_type,
+                        task.source_title or task.source_url[:60],
+                    )
+                    updated.append(await self.retry_task(session, task, is_auto=True))
+                except Exception as exc:
+                    logger.exception("Auto-retry failed for task %s: %s", task.id, exc)
+
+        # Stage 1+: Poll active submitted / downloading / waiting_mount / ingesting tasks
         stmt = select(DownloadTask).where(
-            DownloadTask.status.notin_([s.value for s in TERMINAL_STATUSES])
+            DownloadTask.status.notin_(
+                [s.value for s in TERMINAL_STATUSES] + [TaskStatus.PENDING.value]
+            )
         )
         tasks = list((await session.execute(stmt)).scalars().all())
-        updated: list[DownloadTask] = []
         for task in tasks:
             try:
                 updated.append(await self.poll_task(session, task))
@@ -545,7 +844,9 @@ class TaskOrchestrator:
                 logger.warning("Failed to revert SeriesEpisode on undo for task %s: %s", task.id, exc)
         return resp
 
-    async def retry_task(self, session: AsyncSession, task: DownloadTask) -> DownloadTask:
+    async def retry_task(
+        self, session: AsyncSession, task: DownloadTask, *, is_auto: bool = False
+    ) -> DownloadTask:
         """Retry a failed / conflict / partial / undone task from its appropriate stage."""
         retryable = {
             TaskStatus.FAILED,
@@ -570,6 +871,9 @@ class TaskOrchestrator:
         if not task.naming_preset_id:
             task.naming_preset_id = self.settings.renamer_default_naming_preset_id
 
+        if not is_auto:
+            task.retry_count = 0
+        task.next_retry_at = None
         task.error_message = ""
         task.renamer_job_id = ""
         task.renamer_status = ""
@@ -577,38 +881,11 @@ class TaskOrchestrator:
         task.mount_stable_hits = 0
         task.mount_last_signature = ""
 
-        # Case 1: Never successfully submitted to downloader -> re-submit now
+        # Case 1: Never successfully submitted to downloader -> re-submit (or re-queue if quota full)
         if not task.info_hash and not task.ingest_relative_path:
-            try:
-                if dl_type == "p115":
-                    quota = await query_p115_monthly_quota(session, self.settings)
-                    if quota["exceeded"]:
-                        raise RuntimeError(
-                            f"已达到 115 本月离线下载限额（{quota['used']} / {quota['limit']}，{quota['month']}），"
-                            f"已自动拦截提交以防风控，可在「设置 → 115 网盘」调整每月限额"
-                        )
-                dl = self._get_downloader(dl_type)
-                submitted = await dl.submit(task_id=task.id, url=task.source_url)
-                task.info_hash = submitted.info_hash
-                task.staging_parent_cid = submitted.staging_parent_cid
-                task.staging_folder_cid = submitted.staging_folder_cid
-                task.staging_folder_name = submitted.staging_folder_name
-                task.ingest_relative_path = submitted.ingest_relative_path
-                task.created_at = datetime.now(timezone.utc)
-                task.status = TaskStatus.SUBMITTED
-                task.error_message = ""
-                await session.commit()
-                if (
-                    isinstance(submitted.raw_response, dict)
-                    and submitted.raw_response.get("adopted_existing")
-                ):
-                    return await self.poll_task(session, task)
-            except Exception as exc:
-                logger.exception("Retry submit failed for %s task %s", dl_type, task.id)
-                task.status = TaskStatus.FAILED
-                task.error_message = str(exc)
-                await session.commit()
-            await session.refresh(task)
+            task.status = TaskStatus.PENDING
+            await session.commit()
+            task, _ = await self._try_submit_pending_task(session, task)
             return task
 
         # Case 2: Already downloaded -> re-trigger mount check / built-in renamer directly
@@ -616,12 +893,13 @@ class TaskOrchestrator:
             task.cloud_completed_at is not None or task.download_progress >= 100.0
         ):
             task.status = TaskStatus.CLOUD_COMPLETED
+            task.cloud_completed_at = datetime.now(timezone.utc)
             await session.commit()
             return await self.poll_task(session, task)
 
         # Case 3: Submitted previously but failed during download polling -> resume polling
         task.status = TaskStatus.DOWNLOADING
-        task.created_at = datetime.now(timezone.utc)
+        task.submitted_at = datetime.now(timezone.utc)
         await session.commit()
         return await self.poll_task(session, task)
 

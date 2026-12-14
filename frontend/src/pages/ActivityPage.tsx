@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Activity,
+  CheckSquare,
   Copy,
   Disc3,
   ExternalLink,
@@ -13,6 +14,7 @@ import {
   ScrollText,
   Search,
   Sparkles,
+  Square,
   Trash2,
   X,
 } from 'lucide-react'
@@ -46,7 +48,8 @@ const STATUS_META: Record<string, { label: string; cls: string }> = {
 }
 
 type ViewTab = 'tasks' | 'operations' | 'logs'
-type FilterTab = 'all' | 'active' | 'failed' | 'done'
+type FilterTab = 'all' | 'active' | 'queued' | 'failed' | 'done'
+type OpFilterTab = 'all' | 'done' | 'failed' | 'undone'
 type LogLevelFilter = 'ALL' | 'INFO' | 'WARNING' | 'ERROR'
 
 export function ActivityPage({
@@ -59,6 +62,14 @@ export function ActivityPage({
   const [viewTab, setViewTab] = useState<ViewTab>('tasks')
   const [filterTab, setFilterTab] = useState<FilterTab>('all')
   const [q, setQ] = useState('')
+  const [taskSelectMode, setTaskSelectMode] = useState(false)
+  const [selectedTaskIds, setSelectedTaskIds] = useState<Set<string>>(() => new Set())
+
+  const [opFilterTab, setOpFilterTab] = useState<OpFilterTab>('all')
+  const [opQ, setOpQ] = useState('')
+  const [opSelectMode, setOpSelectMode] = useState(false)
+  const [selectedOpIds, setSelectedOpIds] = useState<Set<string>>(() => new Set())
+
   const [detailOpId, setDetailOpId] = useState<string | null>(null)
   const [logLevel, setLogLevel] = useState<LogLevelFilter>('ALL')
   const [logQ, setLogQ] = useState('')
@@ -69,6 +80,14 @@ export function ActivityPage({
     queryFn: api.listTasks,
     refetchInterval: 5000,
   })
+
+  const p115QuotaQuery = useQuery({
+    queryKey: ['p115-quota'],
+    queryFn: () => api.getP115Quota(false),
+    enabled: viewTab === 'tasks',
+    refetchInterval: viewTab === 'tasks' ? 15000 : false,
+  })
+  const p115Quota = p115QuotaQuery.data
 
   const opsQuery = useQuery({
     queryKey: ['renamer-operations'],
@@ -213,9 +232,129 @@ export function ActivityPage({
     onError: (e) => toast.error(`删除任务失败: ${e instanceof Error ? e.message : String(e)}`),
   })
 
+  const batchRetryTasksMut = useMutation({
+    mutationFn: (ids: string[]) => api.batchRetryTasks(ids),
+    onSuccess: (res) => {
+      const parts: string[] = []
+      if (res.succeeded_count > 0) parts.push(`重新提交 ${res.succeeded_count} 条`)
+      if (res.queued_count > 0) parts.push(`进入配额排队 ${res.queued_count} 条`)
+      if (res.skipped_count > 0) parts.push(`跳过 ${res.skipped_count} 条`)
+      if (res.failed_count > 0) parts.push(`失败 ${res.failed_count} 条`)
+      const msg = `批量重试完成：${parts.join('，') || '无可执行任务'}`
+      if (res.failed_count > 0) toast.error(msg)
+      else toast.success(msg)
+      setSelectedTaskIds(new Set())
+      setTaskSelectMode(false)
+      qc.invalidateQueries({ queryKey: ['tasks'] })
+      qc.invalidateQueries({ queryKey: ['series'] })
+      qc.invalidateQueries({ queryKey: ['p115-quota'] })
+    },
+    onError: (e) => toast.error(`批量重试失败: ${e instanceof Error ? e.message : String(e)}`),
+  })
+
+  const batchRescrapeTasksMut = useMutation({
+    mutationFn: (ids: string[]) => api.batchRescrapeTasks(ids, true),
+    onSuccess: (res) => {
+      const msg =
+        `批量刮削完成：成功 ${res.rescraped_count} 项（写入 NFO ${res.nfo_written} 个 · 图片 ${res.images_downloaded} 张）` +
+        (res.skipped_count > 0 ? `，跳过 ${res.skipped_count} 条` : '') +
+        (res.failed_count > 0 ? `，失败 ${res.failed_count} 条` : '')
+      if (res.failed_count > 0) toast.info(msg)
+      else toast.success(msg)
+      setSelectedTaskIds(new Set())
+      setTaskSelectMode(false)
+      qc.invalidateQueries({ queryKey: ['tasks'] })
+      qc.invalidateQueries({ queryKey: ['renamer-operations'] })
+    },
+    onError: (e) => toast.error(`批量刮削失败: ${e instanceof Error ? e.message : String(e)}`),
+  })
+
+  const batchUndoTasksMut = useMutation({
+    mutationFn: (ids: string[]) => api.batchUndoTasks(ids),
+    onSuccess: (res) => {
+      const msg =
+        `批量撤销完成：已撤销 ${res.undone_count} 条` +
+        (res.skipped_count > 0 ? `，跳过 ${res.skipped_count} 条` : '') +
+        (res.failed_count > 0 ? `，失败 ${res.failed_count} 条` : '')
+      if (res.failed_count > 0) toast.error(msg)
+      else toast.success(msg)
+      setSelectedTaskIds(new Set())
+      setTaskSelectMode(false)
+      qc.invalidateQueries({ queryKey: ['tasks'] })
+      qc.invalidateQueries({ queryKey: ['series'] })
+      qc.invalidateQueries({ queryKey: ['renamer-operations'] })
+    },
+    onError: (e) => toast.error(`批量撤销失败: ${e instanceof Error ? e.message : String(e)}`),
+  })
+
+  const batchDeleteTasksMut = useMutation({
+    mutationFn: (ids: string[]) => api.batchDeleteTasks(ids),
+    onSuccess: (res) => {
+      const extras: string[] = []
+      if (res.reverted_episodes_count) extras.push(`回退 ${res.reverted_episodes_count} 集为缺失`)
+      if (res.cleared_seen_count) extras.push(`清理 ${res.cleared_seen_count} 条去重记录`)
+      toast.success(
+        `已批量删除 ${res.deleted_count} 条任务` +
+          (extras.length > 0 ? `（${extras.join('，')}）` : ''),
+      )
+      setSelectedTaskIds(new Set())
+      setTaskSelectMode(false)
+      qc.invalidateQueries({ queryKey: ['tasks'] })
+      qc.invalidateQueries({ queryKey: ['series'] })
+      qc.invalidateQueries({ queryKey: ['p115-quota'] })
+    },
+    onError: (e) => toast.error(`批量删除任务失败: ${e instanceof Error ? e.message : String(e)}`),
+  })
+
+  const batchRescrapeOpsMut = useMutation({
+    mutationFn: (ids: string[]) => api.batchRescrapeOperations(ids, true),
+    onSuccess: (res) => {
+      const msg =
+        `批量重新刮削完成：成功 ${res.rescraped_count} 项（写入 NFO ${res.nfo_written} 个 · 图片 ${res.images_downloaded} 张）` +
+        (res.skipped_count > 0 ? `，跳过 ${res.skipped_count} 条` : '') +
+        (res.failed_count > 0 ? `，失败 ${res.failed_count} 条` : '')
+      if (res.failed_count > 0) toast.info(msg)
+      else toast.success(msg)
+      setSelectedOpIds(new Set())
+      setOpSelectMode(false)
+      qc.invalidateQueries({ queryKey: ['renamer-operations'] })
+    },
+    onError: (e) => toast.error(`批量刮削失败: ${e instanceof Error ? e.message : String(e)}`),
+  })
+
+  const batchUndoOpsMut = useMutation({
+    mutationFn: (ids: string[]) => api.batchUndoOperations(ids),
+    onSuccess: (res) => {
+      const msg =
+        `批量撤销完成：已撤销 ${res.undone_count} 条整理记录` +
+        (res.skipped_count > 0 ? `，跳过 ${res.skipped_count} 条` : '') +
+        (res.failed_count > 0 ? `，失败 ${res.failed_count} 条` : '')
+      if (res.failed_count > 0) toast.error(msg)
+      else toast.success(msg)
+      setSelectedOpIds(new Set())
+      setOpSelectMode(false)
+      qc.invalidateQueries({ queryKey: ['renamer-operations'] })
+      qc.invalidateQueries({ queryKey: ['tasks'] })
+      qc.invalidateQueries({ queryKey: ['series'] })
+    },
+    onError: (e) => toast.error(`批量撤销失败: ${e instanceof Error ? e.message : String(e)}`),
+  })
+
+  const batchDeleteOpsMut = useMutation({
+    mutationFn: (ids: string[]) => api.batchDeleteOperations(ids),
+    onSuccess: (res) => {
+      toast.success(`已批量删除 ${res.deleted_count} 条整理历史记录`)
+      setSelectedOpIds(new Set())
+      setOpSelectMode(false)
+      qc.invalidateQueries({ queryKey: ['renamer-operations'] })
+    },
+    onError: (e) => toast.error(`批量删除失败: ${e instanceof Error ? e.message : String(e)}`),
+  })
+
   const tasks = tasksQuery.data || []
   const operations = opsQuery.data?.operations || []
   const activeCount = tasks.filter((t) => ACTIVE_STATUSES.has(t.status)).length
+  const queuedCount = tasks.filter((t) => t.status === 'pending').length
   const failedCount = tasks.filter((t) => FAILED_STATUSES.has(t.status)).length
   const doneCount = tasks.filter((t) => DONE_STATUSES.has(t.status)).length
   const strictFailedCount = tasks.filter((t) => t.status === 'failed').length
@@ -224,15 +363,110 @@ export function ActivityPage({
     const kw = q.trim().toLowerCase()
     return tasks.filter((t) => {
       if (filterTab === 'active' && !ACTIVE_STATUSES.has(t.status)) return false
+      if (filterTab === 'queued' && t.status !== 'pending') return false
       if (filterTab === 'failed' && !FAILED_STATUSES.has(t.status)) return false
       if (filterTab === 'done' && !DONE_STATUSES.has(t.status)) return false
       if (kw) {
-        const hay = `${t.id} ${t.source_title} ${t.subgroup || ''} ${t.bangumi_id || ''} ${t.error_message || ''}`.toLowerCase()
+        const hay = `${t.id} ${t.source_title} ${t.subgroup || ''} ${t.bangumi_id || ''} ${t.error_message || ''} ${t.renamer_message || ''}`.toLowerCase()
         if (!hay.includes(kw)) return false
       }
       return true
     })
   }, [tasks, filterTab, q])
+
+  const selectedTasksList = useMemo(
+    () => tasks.filter((t) => selectedTaskIds.has(t.id)),
+    [tasks, selectedTaskIds],
+  )
+  const selectedRetryableTaskIds = useMemo(
+    () => selectedTasksList.filter((t) => RETRYABLE_STATUSES.has(t.status)).map((t) => t.id),
+    [selectedTasksList],
+  )
+  const selectedWithOpTaskIds = useMemo(
+    () =>
+      selectedTasksList
+        .filter((t) => Boolean(t.renamer_operation_id) && t.status !== 'undone')
+        .map((t) => t.id),
+    [selectedTasksList],
+  )
+
+  const opDoneCount = operations.filter((op) => op.status === 'done').length
+  const opFailedCount = operations.filter((op) => FAILED_STATUSES.has(op.status)).length
+  const opUndoneCount = operations.filter((op) => op.status === 'undone').length
+
+  const filteredOperations = useMemo(() => {
+    const kw = opQ.trim().toLowerCase()
+    return operations.filter((op) => {
+      if (opFilterTab === 'done' && op.status !== 'done') return false
+      if (opFilterTab === 'failed' && !FAILED_STATUSES.has(op.status)) return false
+      if (opFilterTab === 'undone' && op.status !== 'undone') return false
+      if (kw) {
+        const hay = `${op.id} ${op.task_id || ''} ${op.work_title || ''} ${op.source_path || ''} ${op.target_dir || ''} ${op.preset_name || ''} ${op.bangumi_id || ''} ${op.tmdb_id || ''} ${op.message || ''}`.toLowerCase()
+        if (!hay.includes(kw)) return false
+      }
+      return true
+    })
+  }, [operations, opFilterTab, opQ])
+
+  const selectedOpsList = useMemo(
+    () => operations.filter((op) => selectedOpIds.has(op.id)),
+    [operations, selectedOpIds],
+  )
+  const selectedActiveOpIds = useMemo(
+    () => selectedOpsList.filter((op) => op.status !== 'undone').map((op) => op.id),
+    [selectedOpsList],
+  )
+
+  function toggleTaskSelected(id: string) {
+    setSelectedTaskIds((prev) => {
+      const next = new Set(prev)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+  }
+
+  function toggleSelectAllFilteredTasks() {
+    const ids = filteredTasks.map((t) => t.id)
+    if (ids.length === 0) return
+    const allSel = ids.every((id) => selectedTaskIds.has(id))
+    setSelectedTaskIds((prev) => {
+      const next = new Set(prev)
+      if (allSel) ids.forEach((id) => next.delete(id))
+      else ids.forEach((id) => next.add(id))
+      return next
+    })
+  }
+
+  function toggleOpSelected(id: string) {
+    setSelectedOpIds((prev) => {
+      const next = new Set(prev)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+  }
+
+  function toggleSelectAllFilteredOps() {
+    const ids = filteredOperations.map((op) => op.id)
+    if (ids.length === 0) return
+    const allSel = ids.every((id) => selectedOpIds.has(id))
+    setSelectedOpIds((prev) => {
+      const next = new Set(prev)
+      if (allSel) ids.forEach((id) => next.delete(id))
+      else ids.forEach((id) => next.add(id))
+      return next
+    })
+  }
+
+  const taskBatchBusy =
+    batchRetryTasksMut.isPending ||
+    batchRescrapeTasksMut.isPending ||
+    batchUndoTasksMut.isPending ||
+    batchDeleteTasksMut.isPending
+
+  const opBatchBusy =
+    batchRescrapeOpsMut.isPending || batchUndoOpsMut.isPending || batchDeleteOpsMut.isPending
 
   async function handleCleanup(scope: 'done' | 'failed') {
     const label = scope === 'done' ? '已完成/已撤销' : '失败/异常'
@@ -291,12 +525,44 @@ export function ActivityPage({
 
       {viewTab === 'tasks' && (
         <>
+          {p115Quota && (p115Quota.queued_count > 0 || p115Quota.exceeded) && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-amber-500/35 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-100">
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                <span className="font-semibold text-amber-300">
+                  {p115Quota.exceeded ? '115 配额已达上限 · 自动排队中' : '115 配额队列自动续传中'}
+                </span>
+                <span>
+                  排队等待 <strong className="text-white">{p115Quota.queued_count}</strong> 条
+                </span>
+                {p115Quota.daily_limit > 0 && (
+                  <span>
+                    今日 {p115Quota.daily_used} / {p115Quota.daily_limit}
+                  </span>
+                )}
+                {p115Quota.limit > 0 && (
+                  <span>
+                    本月（{p115Quota.month}）{p115Quota.used} / {p115Quota.limit}
+                  </span>
+                )}
+                {p115Quota.cloud && (
+                  <span>
+                    115 云端剩余 {p115Quota.cloud.surplus} / {p115Quota.cloud.total}
+                  </span>
+                )}
+              </div>
+              <span className="text-[11px] text-amber-200/80">
+                跨天/跨月重置或调高限额后将按队列顺序自动平滑续传（每轮最多 5 条）
+              </span>
+            </div>
+          )}
+
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-800 bg-slate-900/60 p-3">
             <div className="flex flex-wrap gap-1.5 text-xs">
               {(
                 [
                   { id: 'all', label: `全部 (${tasks.length})` },
                   { id: 'active', label: `进行中 (${activeCount})` },
+                  ...(queuedCount > 0 ? [{ id: 'queued' as const, label: `排队等待 (${queuedCount})` }] : []),
                   { id: 'failed', label: `失败/异常 (${failedCount})` },
                   { id: 'done', label: `已完成 (${doneCount})` },
                 ] as const
@@ -310,7 +576,9 @@ export function ActivityPage({
                         ? 'bg-rose-600 text-white'
                         : t.id === 'done'
                           ? 'bg-emerald-600 text-white'
-                          : 'bg-indigo-600 text-white'
+                          : t.id === 'queued'
+                            ? 'bg-amber-600 text-white'
+                            : 'bg-indigo-600 text-white'
                       : 'bg-slate-800/80 text-slate-300 hover:bg-slate-700'
                   }`}
                 >
@@ -320,7 +588,18 @@ export function ActivityPage({
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
-              {strictFailedCount > 0 && (
+              {!taskSelectMode && tasks.length > 0 && (
+                <button
+                  onClick={() => {
+                    setTaskSelectMode(true)
+                    setSelectedTaskIds(new Set())
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-500/40 bg-indigo-500/10 px-3 py-1.5 text-xs font-medium text-indigo-200 hover:bg-indigo-500/20"
+                >
+                  <CheckSquare className="h-3.5 w-3.5" /> 批量选取
+                </button>
+              )}
+              {!taskSelectMode && strictFailedCount > 0 && (
                 <button
                   onClick={() => retryAllMut.mutate()}
                   disabled={retryAllMut.isPending}
@@ -330,7 +609,7 @@ export function ActivityPage({
                   {retryAllMut.isPending ? '批量重试中...' : `重试全部失败 (${strictFailedCount})`}
                 </button>
               )}
-              {doneCount > 0 && (
+              {!taskSelectMode && doneCount > 0 && (
                 <button
                   onClick={() => handleCleanup('done')}
                   disabled={cleanupMut.isPending}
@@ -339,7 +618,7 @@ export function ActivityPage({
                   <Trash2 className="h-3.5 w-3.5" /> 清理已完成 ({doneCount})
                 </button>
               )}
-              {failedCount > 0 && (
+              {!taskSelectMode && failedCount > 0 && (
                 <button
                   onClick={() => handleCleanup('failed')}
                   disabled={cleanupMut.isPending}
@@ -360,22 +639,143 @@ export function ActivityPage({
             </div>
           </div>
 
+          {taskSelectMode && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-indigo-500/40 bg-indigo-500/10 px-3.5 py-2.5 text-xs">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  onClick={toggleSelectAllFilteredTasks}
+                  className="inline-flex items-center gap-1 rounded-lg border border-indigo-500/50 bg-indigo-500/15 px-2.5 py-1.5 font-medium text-indigo-200 hover:bg-indigo-500/25"
+                >
+                  <CheckSquare className="h-3.5 w-3.5" />
+                  {filteredTasks.length > 0 &&
+                  filteredTasks.every((t) => selectedTaskIds.has(t.id))
+                    ? '取消全选'
+                    : `全选当前 (${filteredTasks.length})`}
+                </button>
+                <span className="text-slate-300">
+                  已选 <strong className="text-white">{selectedTaskIds.size}</strong> 条任务
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  onClick={() => batchRetryTasksMut.mutate(selectedRetryableTaskIds)}
+                  disabled={selectedRetryableTaskIds.length === 0 || taskBatchBusy}
+                  className="inline-flex items-center gap-1 rounded-lg bg-amber-600 px-3 py-1.5 font-medium text-white hover:bg-amber-500 disabled:opacity-40"
+                >
+                  <RotateCw className={`h-3.5 w-3.5 ${batchRetryTasksMut.isPending ? 'animate-spin' : ''}`} />
+                  批量重试 ({selectedRetryableTaskIds.length})
+                </button>
+                <button
+                  onClick={async () => {
+                    const ok = await confirmDialog({
+                      title: `批量重新刮削 ${selectedWithOpTaskIds.length} 条任务对应的入库文件？`,
+                      description: '将按当前元数据与刮削设置重新生成 NFO 与海报/剧照。',
+                      confirmText: '确认批量刮削',
+                    })
+                    if (ok) batchRescrapeTasksMut.mutate(selectedWithOpTaskIds)
+                  }}
+                  disabled={selectedWithOpTaskIds.length === 0 || taskBatchBusy}
+                  className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-3 py-1.5 font-medium text-white hover:bg-emerald-500 disabled:opacity-40"
+                >
+                  <Sparkles className="h-3.5 w-3.5" />
+                  批量刮削 ({selectedWithOpTaskIds.length})
+                </button>
+                <button
+                  onClick={async () => {
+                    const ok = await confirmDialog({
+                      title: `批量撤销 ${selectedWithOpTaskIds.length} 条任务的入库操作？`,
+                      description:
+                        '将回滚重命名/硬链接及刮削文件，并把对应分集状态回退为缺失。',
+                      confirmText: '确认批量撤销',
+                      danger: true,
+                    })
+                    if (ok) batchUndoTasksMut.mutate(selectedWithOpTaskIds)
+                  }}
+                  disabled={selectedWithOpTaskIds.length === 0 || taskBatchBusy}
+                  className="inline-flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/15 px-3 py-1.5 font-medium text-rose-200 hover:bg-rose-500/25 disabled:opacity-40"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  批量撤销 ({selectedWithOpTaskIds.length})
+                </button>
+                <button
+                  onClick={async () => {
+                    const ok = await confirmDialog({
+                      title: `批量删除已选的 ${selectedTaskIds.size} 条任务记录？`,
+                      description:
+                        '将删除所选任务记录（不删除已入库的媒体文件），并自动清理未完成任务的去重记录与孤立「已推送」状态。',
+                      confirmText: '确认批量删除',
+                      danger: true,
+                    })
+                    if (ok) batchDeleteTasksMut.mutate(Array.from(selectedTaskIds))
+                  }}
+                  disabled={selectedTaskIds.size === 0 || taskBatchBusy}
+                  className="inline-flex items-center gap-1 rounded-lg bg-rose-600 px-3 py-1.5 font-medium text-white hover:bg-rose-500 disabled:opacity-40"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  批量删除 ({selectedTaskIds.size})
+                </button>
+                <button
+                  onClick={() => {
+                    setTaskSelectMode(false)
+                    setSelectedTaskIds(new Set())
+                  }}
+                  className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 font-medium text-slate-300 hover:bg-slate-800 hover:text-white"
+                >
+                  取消
+                </button>
+              </div>
+            </div>
+          )}
+
           <div className="space-y-3">
             {filteredTasks.map((task) => {
-              const st = STATUS_META[task.status] || {
-                label: task.status,
-                cls: 'bg-slate-800 text-slate-300',
-              }
+              const isQuotaQueued = task.status === 'pending' && Boolean(task.renamer_message)
+              const isWaitingAutoRetry = task.status === 'failed' && Boolean(task.next_retry_at)
+              const st = isQuotaQueued
+                ? { label: '排队等待配额', cls: 'bg-amber-500/20 text-amber-300' }
+                : isWaitingAutoRetry
+                  ? { label: '等待自动重试', cls: 'bg-amber-500/20 text-amber-300' }
+                  : STATUS_META[task.status] || {
+                      label: task.status,
+                      cls: 'bg-slate-800 text-slate-300',
+                    }
               const isActive = ACTIVE_STATUSES.has(task.status)
               const isBdUpgrade = task.upgrade_kind === 'bd'
+              const isSelected = selectedTaskIds.has(task.id)
               return (
                 <div
                   key={task.id}
-                  className="rounded-2xl border border-slate-800 bg-slate-900/60 p-4 space-y-2.5"
+                  onClick={taskSelectMode ? () => toggleTaskSelected(task.id) : undefined}
+                  className={`rounded-2xl border p-4 space-y-2.5 transition ${
+                    taskSelectMode ? 'cursor-pointer' : ''
+                  } ${
+                    isSelected
+                      ? 'border-indigo-500 bg-indigo-500/10'
+                      : 'border-slate-800 bg-slate-900/60'
+                  }`}
                 >
                   <div className="flex flex-wrap items-start justify-between gap-2">
-                    <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-1.5">
+                    <div className="flex min-w-0 flex-1 items-start gap-2.5">
+                      {taskSelectMode && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            toggleTaskSelected(task.id)
+                          }}
+                          className={`mt-0.5 shrink-0 ${
+                            isSelected ? 'text-indigo-400' : 'text-slate-500 hover:text-slate-300'
+                          }`}
+                        >
+                          {isSelected ? (
+                            <CheckSquare className="h-4 w-4" />
+                          ) : (
+                            <Square className="h-4 w-4" />
+                          )}
+                        </button>
+                      )}
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
                         <span className="font-mono text-xs text-slate-400">{task.id}</span>
                         <span className={`rounded-full px-2.5 py-0.5 text-xs font-medium ${st.cls}`}>
                           {st.label}
@@ -440,8 +840,14 @@ export function ActivityPage({
                       <p className="mt-1 truncate text-sm font-medium text-white" title={task.source_title}>
                         {task.source_title || task.source_url}
                       </p>
+                      </div>
                     </div>
-                    <div className="flex items-center gap-2">
+                    <div
+                      className="flex items-center gap-2"
+                      onClick={(e) => {
+                        if (taskSelectMode) e.stopPropagation()
+                      }}
+                    >
                       {RETRYABLE_STATUSES.has(task.status) && (
                         <button
                           onClick={() => retryMut.mutate(task.id)}
@@ -522,7 +928,19 @@ export function ActivityPage({
                         已入库集数: {task.ingested_episodes.join(', ')}
                       </span>
                     )}
+                    {(task.retry_count ?? 0) > 0 && (
+                      <span className="text-amber-300">已自动重试 {task.retry_count} 次</span>
+                    )}
                   </div>
+
+                  {(task.status === 'pending' ||
+                    task.status === 'waiting_mount' ||
+                    task.status === 'failed') &&
+                    task.renamer_message && (
+                      <p className="rounded-lg bg-amber-500/10 px-3 py-1.5 text-xs text-amber-200">
+                        {task.renamer_message}
+                      </p>
+                    )}
 
                   {task.error_message && (
                     <p className="rounded-lg bg-rose-500/10 px-3 py-1.5 text-xs text-rose-300">
@@ -543,44 +961,210 @@ export function ActivityPage({
 
       {viewTab === 'operations' && (
         <div className="space-y-3">
-          {operations.map((op) => {
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-800 bg-slate-900/60 p-3">
+            <div className="flex flex-wrap gap-1.5 text-xs">
+              {(
+                [
+                  { id: 'all', label: `全部 (${operations.length})` },
+                  { id: 'done', label: `已完成 (${opDoneCount})` },
+                  { id: 'failed', label: `异常/冲突 (${opFailedCount})` },
+                  { id: 'undone', label: `已撤销 (${opUndoneCount})` },
+                ] as const
+              ).map((t) => (
+                <button
+                  key={t.id}
+                  onClick={() => setOpFilterTab(t.id)}
+                  className={`rounded-lg px-3 py-1.5 font-medium transition ${
+                    opFilterTab === t.id
+                      ? t.id === 'failed'
+                        ? 'bg-rose-600 text-white'
+                        : t.id === 'done'
+                          ? 'bg-emerald-600 text-white'
+                          : t.id === 'undone'
+                            ? 'bg-slate-600 text-white'
+                            : 'bg-cyan-600 text-white'
+                      : 'bg-slate-800/80 text-slate-300 hover:bg-slate-700'
+                  }`}
+                >
+                  {t.label}
+                </button>
+              ))}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {!opSelectMode && operations.length > 0 && (
+                <button
+                  onClick={() => {
+                    setOpSelectMode(true)
+                    setSelectedOpIds(new Set())
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/10 px-3 py-1.5 text-xs font-medium text-cyan-200 hover:bg-cyan-500/20"
+                >
+                  <CheckSquare className="h-3.5 w-3.5" /> 批量选取
+                </button>
+              )}
+              <div className="relative w-full sm:w-60">
+                <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-500" />
+                <input
+                  value={opQ}
+                  onChange={(e) => setOpQ(e.target.value)}
+                  placeholder="过滤作品名 / 路径 / 预设 / 记录 ID..."
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 py-1.5 pl-8 pr-3 text-xs text-white placeholder-slate-500 focus:border-cyan-500 focus:outline-none"
+                />
+              </div>
+            </div>
+          </div>
+
+          {opSelectMode && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-cyan-500/40 bg-cyan-500/10 px-3.5 py-2.5 text-xs">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  onClick={toggleSelectAllFilteredOps}
+                  className="inline-flex items-center gap-1 rounded-lg border border-cyan-500/50 bg-cyan-500/15 px-2.5 py-1.5 font-medium text-cyan-200 hover:bg-cyan-500/25"
+                >
+                  <CheckSquare className="h-3.5 w-3.5" />
+                  {filteredOperations.length > 0 &&
+                  filteredOperations.every((op) => selectedOpIds.has(op.id))
+                    ? '取消全选'
+                    : `全选当前 (${filteredOperations.length})`}
+                </button>
+                <span className="text-slate-300">
+                  已选 <strong className="text-white">{selectedOpIds.size}</strong> 条整理记录
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  onClick={async () => {
+                    const ok = await confirmDialog({
+                      title: `批量重新刮削 ${selectedActiveOpIds.length} 条整理记录？`,
+                      description: '将按当前元数据与刮削设置重新写入 NFO 及海报/剧照。',
+                      confirmText: '确认批量刮削',
+                    })
+                    if (ok) batchRescrapeOpsMut.mutate(selectedActiveOpIds)
+                  }}
+                  disabled={selectedActiveOpIds.length === 0 || opBatchBusy}
+                  className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-3 py-1.5 font-medium text-white hover:bg-emerald-500 disabled:opacity-40"
+                >
+                  <Sparkles className="h-3.5 w-3.5" />
+                  批量刮削 ({selectedActiveOpIds.length})
+                </button>
+                <button
+                  onClick={async () => {
+                    const ok = await confirmDialog({
+                      title: `批量撤销 ${selectedActiveOpIds.length} 条整理记录？`,
+                      description:
+                        '硬链接记录将删除目标硬链接并保留源文件；移动记录将把文件还原回原路径，同时清理本次写入的 NFO/图片并回退分集状态。',
+                      confirmText: '确认批量撤销',
+                      danger: true,
+                    })
+                    if (ok) batchUndoOpsMut.mutate(selectedActiveOpIds)
+                  }}
+                  disabled={selectedActiveOpIds.length === 0 || opBatchBusy}
+                  className="inline-flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/15 px-3 py-1.5 font-medium text-rose-200 hover:bg-rose-500/25 disabled:opacity-40"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  批量撤销 ({selectedActiveOpIds.length})
+                </button>
+                <button
+                  onClick={async () => {
+                    const ok = await confirmDialog({
+                      title: `批量删除 ${selectedOpIds.size} 条整理历史日志？`,
+                      description: '仅删除历史日志记录，不会改动磁盘文件。',
+                      confirmText: '确认批量删除',
+                      danger: true,
+                    })
+                    if (ok) batchDeleteOpsMut.mutate(Array.from(selectedOpIds))
+                  }}
+                  disabled={selectedOpIds.size === 0 || opBatchBusy}
+                  className="inline-flex items-center gap-1 rounded-lg bg-rose-600 px-3 py-1.5 font-medium text-white hover:bg-rose-500 disabled:opacity-40"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  批量删除 ({selectedOpIds.size})
+                </button>
+                <button
+                  onClick={() => {
+                    setOpSelectMode(false)
+                    setSelectedOpIds(new Set())
+                  }}
+                  className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 font-medium text-slate-300 hover:bg-slate-800 hover:text-white"
+                >
+                  取消
+                </button>
+              </div>
+            </div>
+          )}
+
+          {filteredOperations.map((op) => {
             const st = STATUS_META[op.status] || {
               label: op.status,
               cls: 'bg-slate-800 text-slate-300',
             }
+            const isOpSelected = selectedOpIds.has(op.id)
             return (
               <div
                 key={op.id}
-                className="rounded-2xl border border-slate-800 bg-slate-900/60 p-4 space-y-2"
+                onClick={opSelectMode ? () => toggleOpSelected(op.id) : undefined}
+                className={`rounded-2xl border p-4 space-y-2 transition ${
+                  opSelectMode ? 'cursor-pointer' : ''
+                } ${
+                  isOpSelected
+                    ? 'border-cyan-500 bg-cyan-500/10'
+                    : 'border-slate-800 bg-slate-900/60'
+                }`}
               >
                 <div className="flex flex-wrap items-start justify-between gap-2">
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="font-mono text-xs text-slate-400">{op.id}</span>
-                      <span className={`rounded-full px-2.5 py-0.5 text-xs font-medium ${st.cls}`}>
-                        {st.label}
-                      </span>
-                      <span className="rounded-full bg-slate-800 px-2 py-0.5 text-[11px] text-slate-300">
-                        {op.transfer_mode === 'hardlink' ? '硬链接' : '移动'}
-                      </span>
-                      {op.preset_name && (
-                        <span className="rounded-full bg-cyan-500/15 px-2 py-0.5 text-[11px] text-cyan-300">
-                          {op.preset_name}
+                  <div className="flex min-w-0 flex-1 items-start gap-2.5">
+                    {opSelectMode && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          toggleOpSelected(op.id)
+                        }}
+                        className={`mt-0.5 shrink-0 ${
+                          isOpSelected ? 'text-cyan-400' : 'text-slate-500 hover:text-slate-300'
+                        }`}
+                      >
+                        {isOpSelected ? (
+                          <CheckSquare className="h-4 w-4" />
+                        ) : (
+                          <Square className="h-4 w-4" />
+                        )}
+                      </button>
+                    )}
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-mono text-xs text-slate-400">{op.id}</span>
+                        <span className={`rounded-full px-2.5 py-0.5 text-xs font-medium ${st.cls}`}>
+                          {st.label}
                         </span>
-                      )}
-                      {op.bangumi_id && (
-                        <span className="text-xs text-indigo-400">BGM #{op.bangumi_id}</span>
-                      )}
-                      {op.tmdb_id && (
-                        <span className="text-xs text-sky-400">TMDB #{op.tmdb_id}</span>
-                      )}
+                        <span className="rounded-full bg-slate-800 px-2 py-0.5 text-[11px] text-slate-300">
+                          {op.transfer_mode === 'hardlink' ? '硬链接' : '移动'}
+                        </span>
+                        {op.preset_name && (
+                          <span className="rounded-full bg-cyan-500/15 px-2 py-0.5 text-[11px] text-cyan-300">
+                            {op.preset_name}
+                          </span>
+                        )}
+                        {op.bangumi_id && (
+                          <span className="text-xs text-indigo-400">BGM #{op.bangumi_id}</span>
+                        )}
+                        {op.tmdb_id && (
+                          <span className="text-xs text-sky-400">TMDB #{op.tmdb_id}</span>
+                        )}
+                      </div>
+                      <p className="mt-1 text-sm font-semibold text-white">
+                        {op.work_title || op.source_path}
+                      </p>
                     </div>
-                    <p className="mt-1 text-sm font-semibold text-white">
-                      {op.work_title || op.source_path}
-                    </p>
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-1.5">
+                  <div
+                    className="flex flex-wrap items-center gap-1.5"
+                    onClick={(e) => {
+                      if (opSelectMode) e.stopPropagation()
+                    }}
+                  >
                     <button
                       onClick={() => setDetailOpId(op.id)}
                       className="inline-flex items-center gap-1 rounded-lg border border-slate-700 px-2.5 py-1 text-xs text-slate-200 hover:bg-slate-800"
@@ -650,9 +1234,9 @@ export function ActivityPage({
               </div>
             )
           })}
-          {operations.length === 0 && (
+          {filteredOperations.length === 0 && (
             <div className="rounded-2xl border border-dashed border-slate-800 py-16 text-center text-sm text-slate-500">
-              暂无内置整理历史记录
+              {operations.length === 0 ? '暂无内置整理历史记录' : '当前筛选条件下没有匹配的整理记录'}
             </div>
           )}
         </div>

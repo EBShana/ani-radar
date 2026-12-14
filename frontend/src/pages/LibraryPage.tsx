@@ -323,6 +323,11 @@ export function LibraryPage({
   const [batchEditBdRuleId, setBatchEditBdRuleId] = useState<string>('')
   const [batchEditErr, setBatchEditErr] = useState('')
 
+  // Batch backfill / verify scope selector modal state
+  type LibraryActionScope = 'selected' | 'filtered' | 'incomplete' | 'monitored' | 'all'
+  const [scopeModalAction, setScopeModalAction] = useState<'backfill' | 'verify' | null>(null)
+  const [actionScope, setActionScope] = useState<LibraryActionScope>('selected')
+
   const [libNotice, setLibNotice] = useState('')
   const [missingGrabbedList, setMissingGrabbedList] = useState<
     Array<{ series_title: string; episode_key: number | string; title: string; indexer: string }>
@@ -371,7 +376,7 @@ export function LibraryPage({
 
   // ESC shortcut to exit detail view when no modal is open
   useEffect(() => {
-    if (selectedId === null || deleteModalOpen || batchEditModalOpen || editingSeries) return
+    if (selectedId === null || deleteModalOpen || batchEditModalOpen || scopeModalAction || editingSeries) return
     function onKey(e: KeyboardEvent) {
       if (e.key === 'Escape') {
         setSelectedId(null)
@@ -381,7 +386,7 @@ export function LibraryPage({
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [selectedId, deleteModalOpen, batchEditModalOpen, editingSeries])
+  }, [selectedId, deleteModalOpen, batchEditModalOpen, scopeModalAction, editingSeries])
 
   const batchDeleteMut = useMutation({
     mutationFn: api.batchDeleteSeries,
@@ -439,15 +444,20 @@ export function LibraryPage({
     onSuccess: (res) => {
       const errCount = Object.keys(res.errors || {}).length
       setMissingGrabbedList(res.grabbed || [])
-      setLibNotice(
+      const msg =
         `缺失剧集补全完成：检查 ${res.total_series_checked} 部（实际联网检索 ${res.searched_series_count} 部），新推送 ${res.total_grabbed} 个下载任务` +
-          (errCount > 0 ? `，${errCount} 项渠道异常` : ''),
-      )
+        (errCount > 0 ? `，${errCount} 项渠道异常` : '')
+      setLibNotice(msg)
+      setScopeModalAction(null)
+      if (errCount > 0) toast.info(msg)
+      else toast.success(msg)
       qc.invalidateQueries({ queryKey: ['series'] })
       qc.invalidateQueries({ queryKey: ['tasks'] })
     },
     onError: (e) => {
-      setLibNotice(`搜索补全失败: ${e instanceof Error ? e.message : String(e)}`)
+      const msg = `搜索补全失败: ${e instanceof Error ? e.message : String(e)}`
+      setLibNotice(msg)
+      toast.error(msg)
     },
   })
 
@@ -480,6 +490,7 @@ export function LibraryPage({
     onSuccess: (res) => {
       const skippedCount = Object.keys(res.skipped_roots || {}).length
       setLibNotice(res.message)
+      setScopeModalAction(null)
       if (skippedCount > 0) {
         toast.info(res.message)
       } else {
@@ -856,6 +867,51 @@ export function LibraryPage({
       payload.bd_upgrade_rule_id = Number(batchEditBdRuleId)
     }
     batchUpdateMut.mutate(payload)
+  }
+
+  const monitoredSeriesList = useMemo(() => list.filter((s) => s.monitored), [list])
+  const incompleteSeriesList = useMemo(
+    () =>
+      list.filter((s) => {
+        const st = s.episode_stats
+        return !st || st.total === 0 || st.available < st.total
+      }),
+    [list],
+  )
+  const selectedSeriesList = useMemo(
+    () => list.filter((s) => selectedSeriesIds.has(s.id)),
+    [list, selectedSeriesIds],
+  )
+
+  const scopeTargetSeries = useMemo(() => {
+    if (actionScope === 'selected') return selectedSeriesList
+    if (actionScope === 'filtered') return filteredList
+    if (actionScope === 'incomplete') return incompleteSeriesList
+    if (actionScope === 'monitored') return monitoredSeriesList
+    return list
+  }, [actionScope, selectedSeriesList, filteredList, incompleteSeriesList, monitoredSeriesList, list])
+
+  function openScopeModal(action: 'backfill' | 'verify') {
+    if (batchDeleteMode && selectedSeriesIds.size > 0) {
+      setActionScope('selected')
+    } else if (activeFilterChips.length > 0) {
+      setActionScope('filtered')
+    } else if (action === 'backfill') {
+      setActionScope(incompleteSeriesList.length > 0 ? 'incomplete' : 'monitored')
+    } else {
+      setActionScope('all')
+    }
+    setScopeModalAction(action)
+  }
+
+  function handleConfirmScopeAction() {
+    if (!scopeModalAction || scopeTargetSeries.length === 0) return
+    const ids = scopeTargetSeries.map((s) => s.id)
+    if (scopeModalAction === 'backfill') {
+      searchMissingAllMut.mutate(ids)
+    } else {
+      verifyAllFilesMut.mutate(ids)
+    }
   }
 
   const deleteTargetItems = useMemo(() => {
@@ -1671,14 +1727,10 @@ export function LibraryPage({
         <div className="flex flex-wrap items-center gap-2">
           {list.length > 0 && !batchDeleteMode && (
             <button
-              onClick={() => {
-                const targetIds =
-                  activeFilterChips.length > 0 ? filteredList.map((s) => s.id) : undefined
-                verifyAllFilesMut.mutate(targetIds)
-              }}
-              disabled={verifyAllFilesMut.isPending || filteredList.length === 0}
+              onClick={() => openScopeModal('verify')}
+              disabled={verifyAllFilesMut.isPending}
               className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/10 px-3.5 py-2 text-xs font-medium text-cyan-200 hover:bg-cyan-500/20 disabled:opacity-50"
-              title="按目录聚合低 IO 校验库内已入库文件是否完好（带 115 掉挂载保护），丢失则自动重置为缺失并清理去重记录"
+              title="按指定范围低 IO 校验库内已入库文件是否完好（带 115 掉挂载保护），丢失则自动重置为缺失并清理去重记录"
             >
               <FileCheck2 className="h-3.5 w-3.5" />
               {verifyAllFilesMut.isPending ? '正在校验文件...' : '校验库内文件'}
@@ -1686,21 +1738,13 @@ export function LibraryPage({
           )}
           {list.length > 0 && !batchDeleteMode && (
             <button
-              onClick={() => {
-                const targetIds =
-                  activeFilterChips.length > 0 ? filteredList.map((s) => s.id) : undefined
-                searchMissingAllMut.mutate(targetIds)
-              }}
-              disabled={searchMissingAllMut.isPending || filteredList.length === 0}
+              onClick={() => openScopeModal('backfill')}
+              disabled={searchMissingAllMut.isPending}
               className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
-              title="按番剧关键词主动搜索 Mikan / DMHY / Nyaa，自动下载已播出但尚未入库的缺失剧集"
+              title="按指定范围主动搜索 Mikan / DMHY / Nyaa，自动下载已播出但尚未入库的缺失剧集"
             >
               <CloudDownload className="h-3.5 w-3.5" />
-              {searchMissingAllMut.isPending
-                ? '正在搜索补全...'
-                : activeFilterChips.length > 0
-                  ? `搜索补全缺失剧集 (当前 ${filteredList.length} 部)`
-                  : '搜索补全缺失剧集'}
+              {searchMissingAllMut.isPending ? '正在搜索补全...' : '搜索补全缺失剧集'}
             </button>
           )}
           {list.length > 0 && (
@@ -1717,14 +1761,37 @@ export function LibraryPage({
                   onClick={handleSelectAllFilteredSeries}
                   className="inline-flex items-center gap-1 rounded-lg border border-indigo-500/50 bg-indigo-500/15 px-3 py-2 text-xs font-medium text-indigo-200 hover:bg-indigo-500/25"
                 >
-                  <CheckSquare className="h-3.5 w-3.5" /> 全选
+                  <CheckSquare className="h-3.5 w-3.5" />
+                  {filteredList.length > 0 && filteredList.every((s) => selectedSeriesIds.has(s.id))
+                    ? '取消全选'
+                    : `全选 (${filteredList.length})`}
+                </button>
+                <button
+                  onClick={() => openScopeModal('backfill')}
+                  disabled={searchMissingAllMut.isPending}
+                  className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-3 py-2 text-xs font-medium text-white hover:bg-emerald-500 disabled:opacity-40"
+                >
+                  <CloudDownload className="h-3.5 w-3.5" />
+                  {searchMissingAllMut.isPending
+                    ? '补全中...'
+                    : `搜索补全${selectedSeriesIds.size > 0 ? ` (${selectedSeriesIds.size})` : ''}`}
+                </button>
+                <button
+                  onClick={() => openScopeModal('verify')}
+                  disabled={verifyAllFilesMut.isPending}
+                  className="inline-flex items-center gap-1 rounded-lg border border-cyan-500/50 bg-cyan-500/15 px-3 py-2 text-xs font-medium text-cyan-200 hover:bg-cyan-500/25 disabled:opacity-40"
+                >
+                  <FileCheck2 className="h-3.5 w-3.5" />
+                  {verifyAllFilesMut.isPending
+                    ? '校验中...'
+                    : `校验文件${selectedSeriesIds.size > 0 ? ` (${selectedSeriesIds.size})` : ''}`}
                 </button>
                 <button
                   onClick={openBatchEditModal}
                   disabled={selectedSeriesIds.size === 0 || batchUpdateMut.isPending}
                   className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-3 py-2 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-40"
                 >
-                  <Edit3 className="h-3.5 w-3.5" /> 批量修改配置
+                  <Edit3 className="h-3.5 w-3.5" /> 修改配置
                   {selectedSeriesIds.size > 0 ? ` (${selectedSeriesIds.size})` : ''}
                 </button>
                 <button
@@ -2417,6 +2484,163 @@ export function LibraryPage({
                 {batchUpdateMut.isPending
                   ? '应用中...'
                   : `应用到已选 (${selectedSeriesIds.size})`}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Batch Backfill / Verify Scope Selection Modal */}
+      {scopeModalAction && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-lg space-y-4 rounded-2xl border border-slate-700 bg-slate-900 p-6">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-start gap-3">
+                <div
+                  className={`rounded-xl p-2.5 ${
+                    scopeModalAction === 'backfill'
+                      ? 'bg-emerald-500/15 text-emerald-400'
+                      : 'bg-cyan-500/15 text-cyan-400'
+                  }`}
+                >
+                  {scopeModalAction === 'backfill' ? (
+                    <CloudDownload className="h-5 w-5" />
+                  ) : (
+                    <FileCheck2 className="h-5 w-5" />
+                  )}
+                </div>
+                <div>
+                  <h3 className="text-lg font-bold text-white">
+                    {scopeModalAction === 'backfill' ? '批量搜索补全缺失剧集' : '批量校验库内文件'}
+                  </h3>
+                  <p className="mt-0.5 text-xs text-slate-400">
+                    {scopeModalAction === 'backfill'
+                      ? '选择需要联网检索资源站并自动推送缺失剧集的动画范围'
+                      : '按目录聚合低 IO 校验本地/挂载盘已入库文件是否完好（带掉挂载保护）'}
+                  </p>
+                </div>
+              </div>
+              <button
+                onClick={() => setScopeModalAction(null)}
+                disabled={searchMissingAllMut.isPending || verifyAllFilesMut.isPending}
+                className="text-slate-400 hover:text-white disabled:opacity-40"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <div className="space-y-2 text-sm">
+              {(
+                [
+                  ...(batchDeleteMode || selectedSeriesIds.size > 0
+                    ? [
+                        {
+                          id: 'selected' as const,
+                          label: `已勾选的动画 (${selectedSeriesList.length} 部)`,
+                          desc: '仅处理你在批量管理中手动勾选的条目',
+                          count: selectedSeriesList.length,
+                        },
+                      ]
+                    : []),
+                  {
+                    id: 'filtered' as const,
+                    label: `当前筛选结果 (${filteredList.length} 部)`,
+                    desc:
+                      activeFilterChips.length > 0
+                        ? `命中当前筛选：${activeFilterChips.map((c) => c.label).slice(0, 3).join(' · ')}`
+                        : '当前未设置额外筛选，等同于全部列表',
+                    count: filteredList.length,
+                  },
+                  {
+                    id: 'incomplete' as const,
+                    label: `尚未入库完的动画 (${incompleteSeriesList.length} 部)`,
+                    desc: '仅包含存在缺失剧集或尚未入库的作品',
+                    count: incompleteSeriesList.length,
+                  },
+                  {
+                    id: 'monitored' as const,
+                    label: `全部追更中的动画 (${monitoredSeriesList.length} 部)`,
+                    desc: '包含所有开启了自动追更监控的作品（跳过已暂停）',
+                    count: monitoredSeriesList.length,
+                  },
+                  {
+                    id: 'all' as const,
+                    label: `全库所有动画 (${list.length} 部)`,
+                    desc: '对动画库内全部订阅条目执行操作（含已暂停追更）',
+                    count: list.length,
+                  },
+                ] as const
+              ).map((opt) => {
+                const disabledOpt = opt.count === 0
+                return (
+                  <label
+                    key={opt.id}
+                    className={`flex cursor-pointer items-start gap-3 rounded-xl border p-3 transition ${
+                      disabledOpt
+                        ? 'cursor-not-allowed border-slate-800/60 bg-slate-950/30 opacity-50'
+                        : actionScope === opt.id
+                          ? scopeModalAction === 'backfill'
+                            ? 'border-emerald-500 bg-emerald-500/10'
+                            : 'border-cyan-500 bg-cyan-500/10'
+                          : 'border-slate-800 bg-slate-950/60 hover:border-slate-700'
+                    }`}
+                  >
+                    <input
+                      type="radio"
+                      name="library_action_scope"
+                      checked={actionScope === opt.id}
+                      disabled={disabledOpt}
+                      onChange={() => setActionScope(opt.id)}
+                      className="mt-0.5 accent-indigo-500"
+                    />
+                    <div className="min-w-0 flex-1">
+                      <p className="font-medium text-white">{opt.label}</p>
+                      <p className="mt-0.5 text-xs text-slate-400">{opt.desc}</p>
+                    </div>
+                  </label>
+                )
+              })}
+            </div>
+
+            {scopeTargetSeries.length > 0 && (
+              <div className="max-h-24 overflow-y-auto rounded-xl border border-slate-800 bg-slate-950/60 px-3 py-2 text-xs text-slate-300">
+                <span className="text-slate-500">将处理：</span>
+                {scopeTargetSeries
+                  .slice(0, 10)
+                  .map((s) => s.title)
+                  .join('、')}
+                {scopeTargetSeries.length > 10 && ` … 等共 ${scopeTargetSeries.length} 部`}
+              </div>
+            )}
+
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                onClick={() => setScopeModalAction(null)}
+                disabled={searchMissingAllMut.isPending || verifyAllFilesMut.isPending}
+                className="rounded-lg border border-slate-700 px-4 py-1.5 text-sm text-slate-300 hover:bg-slate-800 disabled:opacity-50"
+              >
+                取消
+              </button>
+              <button
+                onClick={handleConfirmScopeAction}
+                disabled={
+                  scopeTargetSeries.length === 0 ||
+                  searchMissingAllMut.isPending ||
+                  verifyAllFilesMut.isPending
+                }
+                className={`rounded-lg px-4 py-1.5 text-sm font-medium text-white disabled:opacity-50 ${
+                  scopeModalAction === 'backfill'
+                    ? 'bg-emerald-600 hover:bg-emerald-500'
+                    : 'bg-cyan-600 hover:bg-cyan-500'
+                }`}
+              >
+                {scopeModalAction === 'backfill'
+                  ? searchMissingAllMut.isPending
+                    ? '正在搜索补全...'
+                    : `开始搜索补全 (${scopeTargetSeries.length} 部)`
+                  : verifyAllFilesMut.isPending
+                    ? '正在校验文件...'
+                    : `开始校验文件 (${scopeTargetSeries.length} 部)`}
               </button>
             </div>
           </div>

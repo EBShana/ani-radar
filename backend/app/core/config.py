@@ -8,7 +8,7 @@ from typing import Any, Literal
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-APP_VERSION = "0.2.3"
+APP_VERSION = "0.2.4"
 DEFAULT_BGM_USER_AGENT = f"Ani-Radar/{APP_VERSION} (self-hosted)"
 LEGACY_DEFAULT_BGM_USER_AGENT = "ani-radar/0.2.0 (https://github.com/EBShana/ani-radar)"
 MIN_BGM_COVER_CRAWL_INTERVAL_SECONDS = 0.8
@@ -92,10 +92,15 @@ class Settings(BaseSettings):
     p115_cleanup_staging_dir_on_done: bool = True
     # Whether to delete the 115 offline task record (flag=0, keeping files) after ingest finishes
     p115_cleanup_offline_record_on_done: bool = False
-    # Monthly 115 offline download quota (0 = unlimited, default 1500/month)
+    # Monthly & daily 115 offline download quotas (0 = unlimited)
     p115_monthly_quota: int = Field(default=1500, ge=0)
+    p115_daily_quota: int = Field(default=0, ge=0)
     # Minimum interval (ms) between any two 115 cloud API calls (with ±20% jitter)
     p115_api_min_interval_ms: int = Field(default=800, ge=0, le=10000)
+    # Automatic finite retries for transient failed tasks (0 = disabled, default 3 attempts)
+    task_auto_retry_max_attempts: int = Field(default=3, ge=0, le=20)
+    # Base backoff delay (seconds) before the first auto-retry (doubles each attempt, capped at 1800s)
+    task_auto_retry_base_delay_seconds: int = Field(default=60, ge=10, le=3600)
 
     # qBittorrent BT Downloader settings
     qb_base_url: str = "http://qbittorrent:8080"

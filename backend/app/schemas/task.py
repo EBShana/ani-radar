@@ -92,6 +92,7 @@ class DownloadTaskResponse(BaseModel):
     download_progress: float
     cloud_file_count: int
     mount_stable_hits: int
+    submitted_at: datetime | None = None
     cloud_completed_at: datetime | None
     renamer_job_id: str
     renamer_operation_id: str
@@ -104,6 +105,8 @@ class DownloadTaskResponse(BaseModel):
     ingested_targets: list[dict[str, Any]] | None
     ingested_episodes: list[str] | None
     error_message: str
+    retry_count: int = 0
+    next_retry_at: datetime | None = None
     created_at: datetime
     updated_at: datetime
 
