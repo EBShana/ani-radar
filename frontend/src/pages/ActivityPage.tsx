@@ -730,7 +730,9 @@ export function ActivityPage({
           <div className="space-y-3">
             {filteredTasks.map((task) => {
               const isQuotaQueued = task.status === 'pending' && Boolean(task.renamer_message)
-              const isWaitingAutoRetry = task.status === 'failed' && Boolean(task.next_retry_at)
+              const isWaitingAutoRetry =
+                (task.status === 'failed' || task.status === 'partial') &&
+                Boolean(task.next_retry_at)
               const st = isQuotaQueued
                 ? { label: '排队等待配额', cls: 'bg-amber-500/20 text-amber-300' }
                 : isWaitingAutoRetry
@@ -935,7 +937,8 @@ export function ActivityPage({
 
                   {(task.status === 'pending' ||
                     task.status === 'waiting_mount' ||
-                    task.status === 'failed') &&
+                    task.status === 'failed' ||
+                    task.status === 'partial') &&
                     task.renamer_message && (
                       <p className="rounded-lg bg-amber-500/10 px-3 py-1.5 text-xs text-amber-200">
                         {task.renamer_message}

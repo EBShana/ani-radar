@@ -62,6 +62,86 @@ def _build_search_queries(series: Series) -> list[str]:
     return queries[:4]
 
 
+_SINGLE_ASCII_WORD_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
+_ASCII_WORD_RE = re.compile(r"[A-Za-z0-9]+")
+_LEADING_GROUP_TAG_RE = re.compile(r"^(?:\s*[\[\(【][^\]\)】]{1,48}[\]\)】])+")
+_TECH_OR_EP_STOP_WORDS = {
+    "bd", "bdrip", "bdbox", "blu", "ray", "bluray", "web", "webrip", "webdl",
+    "dvd", "dvdrip", "1080p", "720p", "2160p", "4k", "hevc", "x265", "x264",
+    "10bit", "ma10p", "hi10p", "aac", "flac", "chs", "cht", "gb", "big5",
+    "srt", "ass", "mkv", "mp4", "fin", "end", "complete", "season", "s01",
+    "s02", "s03", "s1", "s2", "s3", "ova", "oad", "sp", "tv", "v2", "v3",
+}
+
+
+def _extract_release_title_segments(title: str) -> list[str]:
+    """Split a release title into candidate work-title segments (excluding subgroup/tech tags)."""
+    raw = (title or "").strip()
+    if not raw:
+        return []
+    # Strip the leading [Subgroup] tag if followed by more content
+    no_head = re.sub(r"^\s*[\[\(【][^\]\)】]{1,48}[\]\)】]\s*", "", raw, count=1)
+    work = no_head if no_head else raw
+    parts = re.split(r"[\[\]【】\(\)/|]|(?:\s+-\s+)", work)
+    segments: list[str] = []
+    for part in parts:
+        cleaned = part.strip(" -_.·:：~")
+        if not cleaned:
+            continue
+        # Strip trailing episode numbers / season suffixes for comparison
+        cleaned = re.sub(r"(?i)\s+(?:ep?\s*)?\d{1,3}(?:\s*[-~]\s*\d{1,3})?(?:v\d)?$", "", cleaned).strip()
+        if cleaned:
+            segments.append(cleaned)
+    return segments or [raw]
+
+
+def _matches_single_ascii_keyword(title: str, kw: str) -> bool:
+    """Strict word-boundary + title-dominance matcher for single ASCII word titles
+    (e.g. `BREAKERS`, `AIR`, `K`) so unrelated titles like `PERSONA5 the Animation -THE DAY BREAKERS-`
+    or `Fairy Tail` are never falsely matched."""
+    kw_lower = kw.lower()
+    boundary_re = re.compile(rf"(?<![a-z0-9]){re.escape(kw_lower)}(?![a-z0-9])", re.IGNORECASE)
+    if not boundary_re.search(title):
+        return False
+
+    kw_words = {w.lower() for w in _ASCII_WORD_RE.findall(kw_lower)}
+    kw_len = sum(len(w) for w in kw_words)
+
+    for seg in _extract_release_title_segments(title):
+        m = boundary_re.search(seg)
+        if not m:
+            continue
+        seg_words = [
+            w.lower()
+            for w in _ASCII_WORD_RE.findall(seg)
+            if w.lower() not in _TECH_OR_EP_STOP_WORDS and not w.isdigit()
+        ]
+        if not seg_words:
+            continue
+        extra_words = [w for w in seg_words if w not in kw_words]
+        # Ultra-short ASCII title (<= 3 chars like "K", "AIR", "ONE"): must match the title segment cleanly
+        if kw_len <= 3:
+            if not extra_words:
+                return True
+            continue
+        # If kw only appears after an inline `-` / `:` subtitle marker with another ASCII title before it
+        # (e.g. "PERSONA5 the Animation -THE DAY BREAKERS-"), reject unless it dominates the segment
+        prefix = seg[: m.start()]
+        prefix_words = [
+            w.lower()
+            for w in _ASCII_WORD_RE.findall(prefix)
+            if w.lower() not in _TECH_OR_EP_STOP_WORDS and not w.isdigit()
+        ]
+        if any(sep in prefix for sep in ("-", ":", "：", "~")) and len(prefix_words) >= 2:
+            continue
+        total_ascii_len = sum(len(w) for w in seg_words)
+        ratio = kw_len / max(1, total_ascii_len)
+        if len(extra_words) >= 3 and ratio < 0.35:
+            continue
+        return True
+    return False
+
+
 def _release_matches_series_keywords(title: str, series: Series) -> bool:
     lower_title = title.lower()
     norm_title = _norm_match_text(title)
@@ -69,6 +149,10 @@ def _release_matches_series_keywords(title: str, series: Series) -> bool:
     if not keywords:
         keywords = [k for k in (series.title, series.original_title) if k]
     for kw in keywords:
+        if _SINGLE_ASCII_WORD_RE.fullmatch(kw):
+            if _matches_single_ascii_keyword(title, kw):
+                return True
+            continue
         if kw.lower() in lower_title:
             return True
         norm_kw = _norm_match_text(kw)

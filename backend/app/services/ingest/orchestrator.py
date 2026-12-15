@@ -669,6 +669,26 @@ class TaskOrchestrator:
                 task.target_dir,
             )
             self._schedule_auto_retry(task, task.error_message)
+        elif task.status == TaskStatus.PARTIAL:
+            failed_msgs = [
+                str(it.get("message") or "").strip()
+                for it in (raw_targets or [])
+                if str(it.get("status") or "").lower() == "failed" and it.get("message")
+            ]
+            task.error_message = (
+                "；".join(dict.fromkeys(failed_msgs[:3]))
+                if failed_msgs
+                else (payload.message or "部分文件整理入库失败")
+            )
+            logger.warning(
+                "整理部分失败 %s '%s': %s (src='%s' -> target='%s')",
+                task.id,
+                task.source_title,
+                task.error_message,
+                task.ingest_relative_path,
+                task.target_dir,
+            )
+            self._schedule_auto_retry(task, task.error_message)
         else:
             task.error_message = ""
             task.next_retry_at = None
@@ -774,7 +794,7 @@ class TaskOrchestrator:
                 except Exception as exc:
                     logger.exception("Error draining pending task %s: %s", task.id, exc)
 
-        # Stage 0.5: Automatically retry due transient FAILED tasks (up to max attempts)
+        # Stage 0.5: Automatically retry due transient FAILED / PARTIAL tasks (up to max attempts)
         max_auto_attempts = max(
             0, int(getattr(self.settings, "task_auto_retry_max_attempts", 3) or 0)
         )
@@ -785,7 +805,7 @@ class TaskOrchestrator:
                     await session.execute(
                         select(DownloadTask)
                         .where(
-                            DownloadTask.status == TaskStatus.FAILED,
+                            DownloadTask.status.in_((TaskStatus.FAILED, TaskStatus.PARTIAL)),
                             DownloadTask.next_retry_at.is_not(None),
                         )
                         .order_by(DownloadTask.next_retry_at.asc())

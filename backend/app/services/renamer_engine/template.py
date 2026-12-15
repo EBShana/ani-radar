@@ -77,7 +77,9 @@ def _format_value(
 
 
 def _cleanup(text: str) -> str:
-    value = text.replace(EMPTY, "")
+    # Fold dangling `E` in `S01E<EMPTY>` when {episode} is blank so we never emit `S01E `
+    value = re.sub(r"(?i)(S\d{1,3})E(?=\x00)", r"\1", text)
+    value = value.replace(EMPTY, "")
     value = re.sub(r"[\[\(【]\s*[\]\)】]", "", value)
     # 变量为空后残留的 [v] / [Ver.] / [version] 这类版本壳子，一并折掉
     value = re.sub(r"(?i)[\[\(【]\s*(?:v|ver|version)\.?\s*[\]\)】]", "", value)

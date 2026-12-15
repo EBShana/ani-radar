@@ -1191,8 +1191,109 @@ async def test_renamer_decimal_episode_multi_season_and_bonus_subfolders(tmp_pat
             assert len(s01_files) == 4
             assert len(s00_files) == 6
             assert len(set(t3_paths)) == 10
+
+            # --- Case 4: Single unnumbered TV Special defaults cleanly to S01E01 (never `S01E `) ---
+            c4_dir = dl_root / "[Airota&Haretahoo][PERSONA5 the Animation -THE DAY BREAKERS-][BD][GB][1080P]"
+            c4_dir.mkdir(parents=True)
+            (
+                c4_dir
+                / "[Airota&Haretahoo][PERSONA5 the Animation -THE DAY BREAKERS-][BD][GB][1080P].MP4"
+            ).write_bytes(b"p5-special")
+
+            res4 = await engine.ingest(
+                session,
+                path="115/downloads/[Airota&Haretahoo][PERSONA5 the Animation -THE DAY BREAKERS-][BD][GB][1080P]",
+                target_dir="115/library",
+                bangumi_id=1004,
+                media_type="tv",
+                season=1,
+                scrape=False,
+            )
+            assert res4.status == "done"
+            assert res4.targets and len(res4.targets) == 1
+            t4_name = Path(res4.targets[0].target_path).name
+            assert "S01E01" in t4_name
+            assert "S01E " not in t4_name
     finally:
         await db.dispose()
+
+
+def test_eio_move_retry_and_short_ascii_keyword_matching(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify FUSE Errno 5 (EIO) transient retry in `move_one`, template dangling `S01E` folding,
+    and strict single-ASCII-word title matching (rejecting `BREAKERS` in `THE DAY BREAKERS`)."""
+    import errno as errno_mod
+    import shutil as shutil_mod
+
+    from app.models.catalog import Series
+    from app.services.indexers.auto_grabber import _release_matches_series_keywords
+    from app.services.renamer_engine import executor as executor_mod
+    from app.services.renamer_engine.template import render_pattern
+
+    # 1. Transient EIO on 1st shutil.move call succeeds on 2nd attempt
+    monkeypatch.setattr(executor_mod, "_TRANSIENT_IO_RETRY_DELAYS_MS", (0, 0))
+    src = tmp_path / "src" / "ep01.mkv"
+    dst = tmp_path / "dst" / "Season 01" / "ep01.mkv"
+    src.parent.mkdir(parents=True)
+    src.write_bytes(b"payload")
+
+    real_move = shutil_mod.move
+    attempts = {"n": 0}
+
+    def _flaky_move(s: str, d: str):
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise OSError(errno_mod.EIO, "Input/output error")
+        return real_move(s, d)
+
+    monkeypatch.setattr(executor_mod.shutil, "move", _flaky_move)
+    status, final_target, msg = executor_mod.move_one(
+        src, dst, policy="skip", source_root=tmp_path, target_root=tmp_path
+    )
+    assert status == "done"
+    assert attempts["n"] == 2
+    assert final_target == dst
+    assert dst.exists() and not src.exists()
+
+    # 2. Dangling `S01E` when episode is blank folds cleanly to `S01`
+    rendered, errs = render_pattern(
+        "{series} - S{season:02}E{episode:02} [{group}].{ext}",
+        {"series": "Test", "season": 1, "episode": "", "group": "Sub", "ext": "mp4"},
+        {},
+    )
+    assert errs == []
+    assert rendered == "Test - S01 [Sub].mp4"
+    assert "S01E " not in rendered
+
+    # 3. Single ASCII word title matching prevents false positives
+    s_breakers = Series(bangumi_id=1, title="BREAKERS", search_keywords=["BREAKERS"])
+    assert (
+        _release_matches_series_keywords(
+            "[Airota&Haretahoo][PERSONA5 the Animation -THE DAY BREAKERS-][BD][GB][1080P].MP4",
+            s_breakers,
+        )
+        is False
+    )
+    assert (
+        _release_matches_series_keywords("[LoliHouse] BREAKERS - 01 [WebRip 1080p].mkv", s_breakers)
+        is True
+    )
+    assert (
+        _release_matches_series_keywords("[DBD-Raws][BREAKERS][01][BDRip].mkv", s_breakers)
+        is True
+    )
+
+    s_frieren = Series(bangumi_id=2, title="葬送的芙莉莲", search_keywords=["Frieren"])
+    assert (
+        _release_matches_series_keywords(
+            "[VCB-Studio] Sousou no Frieren [01-28][Ma10p_1080p].mkv", s_frieren
+        )
+        is True
+    )
+
+    s_air = Series(bangumi_id=3, title="AIR", search_keywords=["AIR"])
+    assert _release_matches_series_keywords("[LoliHouse] Fairy Tail - 01 [1080p].mkv", s_air) is False
+    assert _release_matches_series_keywords("[VCB-Studio] AIR [01-12][BDRip].mkv", s_air) is True
+
 
 
 

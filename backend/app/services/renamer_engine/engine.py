@@ -298,6 +298,16 @@ def _bind_scan_to_metadata(
         "poster": str(meta.get("poster") or ""),
     }
 
+    non_special_videos = [
+        r
+        for r in (scan.get("files") or [])
+        if isinstance(r, dict)
+        and r.get("category") == "video"
+        and r.get("kind") != "special"
+        and not r.get("collection")
+    ]
+    single_tv_video = media_type != "movie" and len(non_special_videos) == 1
+
     for row in scan.get("files") or []:
         if not isinstance(row, dict):
             continue
@@ -345,6 +355,14 @@ def _bind_scan_to_metadata(
                 row["season"] = int(forced_season) if forced_season is not None else 1
             else:
                 row["season"] = _to_int(fields.get("season"))
+            # Single-episode TV Special / OVA without an explicit episode number in filename -> default E01
+            if (
+                single_tv_video
+                and row.get("episode") is None
+                and not str(fields.get("episode") or "").strip()
+            ):
+                row["episode"] = 1
+                fields["episode"] = 1
         elif row.get("kind") == "special" and _to_int(fields.get("season")) is None:
             fields["season"] = 0
             row["season"] = 0

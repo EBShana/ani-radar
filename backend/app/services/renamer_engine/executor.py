@@ -7,12 +7,29 @@ v3 起每个动作都带 group_id；源路径必须属于该组的源目录，�
 from __future__ import annotations
 
 import errno
+import logging
 import os
 import shutil
 from pathlib import Path
 from typing import Callable
 
 from .throttle import sleep_jitter_ms
+
+logger = logging.getLogger(__name__)
+
+# Transient FUSE / CloudDrive2 / network-mount I/O errors worth short local retry
+_TRANSIENT_IO_ERRNOS = tuple(
+    code
+    for code in (
+        getattr(errno, "EIO", None),
+        getattr(errno, "EAGAIN", None),
+        getattr(errno, "EBUSY", None),
+        getattr(errno, "ETIMEDOUT", None),
+        getattr(errno, "ESTALE", None),
+    )
+    if code is not None
+)
+_TRANSIENT_IO_RETRY_DELAYS_MS: tuple[int, ...] = (1500, 3000)
 
 POLICIES = ("skip", "overwrite", "suffix")
 TRANSFER_MODES = ("move", "hardlink")
@@ -363,28 +380,59 @@ def move_one(
         else:
             target = _suffix_target(target, index)
 
-    try:
-        if index is not None:
-            index.ensure_dir(target.parent)
-        else:
-            target.parent.mkdir(parents=True, exist_ok=True)
-        if mode == "hardlink":
-            if source.is_dir():
-                _hardlink_dir(source, target, index, exclude=exclude)
+    max_attempts = 1 + len(_TRANSIENT_IO_RETRY_DELAYS_MS)
+    for attempt in range(max_attempts):
+        try:
+            if index is not None:
+                index.ensure_dir(target.parent)
             else:
-                os.link(str(source), str(target))
-        else:
-            shutil.move(str(source), str(target))
-    except OSError as exc:
-        if mode == "hardlink":
-            if exc.errno == errno.EXDEV:
-                return (
-                    "failed",
+                target.parent.mkdir(parents=True, exist_ok=True)
+            if mode == "hardlink":
+                if source.is_dir():
+                    _hardlink_dir(source, target, index, exclude=exclude)
+                else:
+                    os.link(str(source), str(target))
+            else:
+                shutil.move(str(source), str(target))
+            break
+        except OSError as exc:
+            # On 115/CD2 FUSE mounts, rename can occasionally succeed remotely while returning EIO
+            if (
+                mode != "hardlink"
+                and exc.errno in _TRANSIENT_IO_ERRNOS
+                and not source.exists()
+                and target.exists()
+            ):
+                logger.info(
+                    "挂载盘移动返回 %s，但目标文件已落盘且源文件已移走，判定移动成功: %s",
+                    exc,
                     target,
-                    "硬链接失败：源目录和目标目录不在同一文件系统/挂载点，无法创建硬链接（请改用移动模式或确保在同一卷内）",
                 )
-            return "failed", target, f"硬链接失败：{exc}"
-        return "failed", target, f"移动失败：{exc}"
+                break
+            if exc.errno in _TRANSIENT_IO_ERRNOS and attempt < len(_TRANSIENT_IO_RETRY_DELAYS_MS):
+                delay_ms = _TRANSIENT_IO_RETRY_DELAYS_MS[attempt]
+                logger.warning(
+                    "文件%s遇到瞬时挂载盘 I/O 异常 (%s)，%.1fs 后进行第 %d/%d 次重试: %s -> %s",
+                    "硬链接" if mode == "hardlink" else "移动",
+                    exc,
+                    delay_ms / 1000.0,
+                    attempt + 1,
+                    len(_TRANSIENT_IO_RETRY_DELAYS_MS),
+                    source.name,
+                    target.name,
+                )
+                if delay_ms > 0:
+                    sleep_jitter_ms(delay_ms)
+                continue
+            if mode == "hardlink":
+                if exc.errno == errno.EXDEV:
+                    return (
+                        "failed",
+                        target,
+                        "硬链接失败：源目录和目标目录不在同一文件系统/挂载点，无法创建硬链接（请改用移动模式或确保在同一卷内）",
+                    )
+                return "failed", target, f"硬链接失败：{exc}"
+            return "failed", target, f"移动失败：{exc}"
     if index is not None:
         if mode != "hardlink":
             index.forget(source)
