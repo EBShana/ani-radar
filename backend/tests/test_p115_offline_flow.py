@@ -663,7 +663,8 @@ async def test_p115_daily_quota_and_cloud_quota_queue_resume(tmp_path: Path) -> 
             self.fail_with_cloud_quota = False
 
         async def clouddownload_quota_info(self, async_: bool = True) -> dict:
-            return {"state": True, "count": 1500, "surplus": 1200, "used": 300}
+            # Match real 115 Cookie API (`?ac=get_quota_info`) schema: `total` (总数) + `quota` (剩余)
+            return {"state": True, "total": 1500, "quota": 1200}
 
         async def clouddownload_task_add_url(self, payload: dict, async_: bool = True) -> dict:
             if self.fail_with_cloud_quota:

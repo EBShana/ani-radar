@@ -430,20 +430,39 @@ class P115Downloader(BaseDownloader):
             return None
 
         payload = resp.get("data") if isinstance(resp.get("data"), dict) else resp
-        total = _parse_int_field(payload, "count", "total", "quota")
-        surplus = _parse_int_field(payload, "surplus", "left", "remain", "remaining")
+        total = _parse_int_field(payload, "total", "count")
+        # 115 Cookie API (`?ac=get_quota_info`) returns `total` (总数) & `quota` (剩余);
+        # 115 Open API (`/open/offline/get_quota_info`) returns `count` (总数), `surplus` (剩余), `used` (已用).
+        surplus = _parse_int_field(payload, "surplus", "quota", "left", "remain", "remaining")
         used = _parse_int_field(payload, "used")
-        if total is None and surplus is None:
-            return None
-        if used is None and total is not None and surplus is not None:
-            used = max(0, total - surplus)
+
+        if (total is None or surplus is None) and isinstance(payload.get("package"), list):
+            pkg_list = [p for p in payload["package"] if isinstance(p, dict)]
+            if pkg_list:
+                pkg_total = sum(_parse_int_field(p, "count", "total") or 0 for p in pkg_list)
+                pkg_surplus = sum(_parse_int_field(p, "surplus", "quota", "left") or 0 for p in pkg_list)
+                pkg_used = sum(_parse_int_field(p, "used") or 0 for p in pkg_list)
+                if total is None and pkg_total > 0:
+                    total = pkg_total
+                if surplus is None and (pkg_surplus > 0 or pkg_total > 0):
+                    surplus = pkg_surplus
+                if used is None and pkg_used > 0:
+                    used = pkg_used
+
         if surplus is None and total is not None and used is not None:
             surplus = max(0, total - used)
+        if used is None and total is not None and surplus is not None:
+            used = max(0, total - surplus)
+
+        # Never fabricate surplus=0 when the response lacks a valid remaining quota field
+        if surplus is None:
+            logger.debug("115 云端配额响应缺少剩余字段，忽略: keys=%s", list(payload.keys()))
+            return None
 
         info: dict[str, Any] = {
-            "total": total if total is not None else ((used or 0) + (surplus or 0)),
+            "total": total if total is not None else ((used or 0) + surplus),
             "used": used if used is not None else 0,
-            "surplus": surplus if surplus is not None else 0,
+            "surplus": surplus,
         }
         self._quota_cache = info
         self._quota_cache_at = time.monotonic()
