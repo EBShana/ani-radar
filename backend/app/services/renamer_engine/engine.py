@@ -20,6 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import Settings
 from app.models.renamer import RenamerOperation, RenamerOperationItem
 from app.schemas.task import IngestResultPayload, IngestTargetItem
+from app.services.renamer_engine.duplicates import collect_groups
 from app.services.renamer_engine.executor import (
     DirIndex,
     build_group_map,
@@ -111,12 +112,173 @@ def _resolve_target_dir(raw: str, media_root: Path) -> Path:
     return resolved
 
 
+def _resolve_multi_season_pack(scan: dict[str, Any]) -> bool:
+    """Detect multi-season BD/batch packs (e.g. S1 + 2nd SEASON + Final SEASON inside one folder).
+
+    Resolves `Final Season` against sibling seasons present in the same scan and returns `True`
+    when episode videos span >= 2 distinct seasons so `_bind_scan_to_metadata` preserves each
+    file's season instead of flattening the whole pack into `forced_season`.
+    """
+    ep_rows = [
+        r
+        for r in (scan.get("files") or [])
+        if isinstance(r, dict)
+        and r.get("category") == "video"
+        and r.get("kind") in ("episode", "unknown")
+        and not r.get("collection")
+    ]
+    if len(ep_rows) < 2:
+        return False
+
+    explicit_seasons: set[int] = set()
+    has_unmarked = False
+    has_final = False
+    for r in ep_rows:
+        exp = _to_int(r.get("explicit_season"))
+        if exp is not None and exp > 0:
+            explicit_seasons.add(exp)
+        elif r.get("is_final_season"):
+            has_final = True
+        else:
+            has_unmarked = True
+
+    if not explicit_seasons and not has_final:
+        return False
+
+    final_season_num: int | None = None
+    if has_final:
+        known = set(explicit_seasons)
+        if has_unmarked:
+            known.add(1)
+        final_season_num = (max(known) + 1) if known else 2
+
+    resolved_seasons: set[int] = set()
+    for r in ep_rows:
+        exp = _to_int(r.get("explicit_season"))
+        if exp is not None and exp > 0:
+            resolved_seasons.add(exp)
+        elif r.get("is_final_season") and final_season_num is not None:
+            resolved_seasons.add(final_season_num)
+        else:
+            resolved_seasons.add(1)
+
+    if len(resolved_seasons) < 2:
+        return False
+
+    for r in ep_rows:
+        fields = r.setdefault("fields", {})
+        exp = _to_int(r.get("explicit_season"))
+        if exp is not None and exp > 0:
+            target_s = exp
+        elif r.get("is_final_season") and final_season_num is not None:
+            target_s = final_season_num
+        else:
+            target_s = 1
+        r["season"] = target_s
+        fields["season"] = target_s
+
+    logger.info(
+        "检测到多季合集包（含 %s 季），已保留各季独立目录与季号",
+        sorted(resolved_seasons),
+    )
+    return True
+
+
+def _reclassify_colliding_bonus_subfolders(scan: dict[str, Any]) -> None:
+    """Safety net for BD packs containing unrecognized bonus/extra subfolders (e.g. [变身&技能集],
+    [舞蹈], [小剧场]) whose internal 01/02 numbering collides with the main episodes.
+
+    When multiple folders inside the SAME pack collide on `(work_id, season, episode)`, pick the
+    main episode folder (most episodes, tie-break shallowest path) and cleanly reclassify the
+    secondary colliding bonus subfolder(s) as `special` (`Season 00`).
+    """
+    files = scan.get("files") or []
+    dup_groups = collect_groups(files)
+    if not dup_groups:
+        return
+
+    def _parent_key(row: dict[str, Any]) -> str:
+        rel = str(row.get("rel_path") or "").replace("\\", "/")
+        parts = [p for p in rel.split("/") if p not in ("", ".")]
+        return "/".join(parts[:-1])
+
+    # Count distinct episode numbers per (season, parent_dir)
+    folder_ep_sets: dict[tuple[int, str], set[str]] = {}
+    folder_rows: dict[tuple[int, str], list[dict[str, Any]]] = {}
+    for row in files:
+        if (
+            not isinstance(row, dict)
+            or row.get("category") != "video"
+            or row.get("kind") != "episode"
+            or row.get("collection")
+        ):
+            continue
+        s_val = _to_int(row.get("season")) or 1
+        pkey = _parent_key(row)
+        ep_key = str(row.get("episode_exact") or row.get("episode") or "")
+        folder_ep_sets.setdefault((s_val, pkey), set()).add(ep_key)
+        folder_rows.setdefault((s_val, pkey), []).append(row)
+
+    secondary_folders: set[tuple[int, str]] = set()
+    for rows in dup_groups.values():
+        parents = {_parent_key(r) for r in rows}
+        if len(parents) < 2:
+            continue
+        s_val = _to_int(rows[0].get("season")) or 1
+        # Choose main episode folder: highest episode count, then shallowest folder depth
+        ranked = sorted(
+            parents,
+            key=lambda p: (
+                -len(folder_ep_sets.get((s_val, p), set())),
+                len([x for x in p.split("/") if x]),
+                len(p),
+                p,
+            ),
+        )
+        primary = ranked[0]
+        primary_count = len(folder_ep_sets.get((s_val, primary), set()))
+        primary_depth = len([x for x in primary.split("/") if x])
+        for other in ranked[1:]:
+            other_count = len(folder_ep_sets.get((s_val, other), set()))
+            other_depth = len([x for x in other.split("/") if x])
+            # Reclassify when strictly fewer episodes OR deeper subfolder under the pack
+            if other_count < primary_count or other_depth > primary_depth:
+                secondary_folders.add((s_val, other))
+
+    if not secondary_folders:
+        return
+
+    for s_val, pkey in sorted(secondary_folders):
+        folder_label = (pkey.split("/")[-1] if pkey else "SP").strip() or "SP"
+        reclassified = folder_rows.get((s_val, pkey)) or []
+        for row in reclassified:
+            fields = row.setdefault("fields", {})
+            ep_val = row.get("episode_exact") or row.get("episode")
+            row["kind"] = "special"
+            row["season"] = 0
+            row["special_type"] = folder_label
+            if row.get("special_no") is None and ep_val is not None:
+                row["special_no"] = row.get("episode")
+                row["special_no_raw"] = ep_val
+            fields["season"] = 0
+            fields["special_type"] = folder_label
+            if ep_val is not None and not str(fields.get("special_no") or "").strip():
+                fields["special_no"] = ep_val
+                fields["special_no_raw"] = ep_val
+        logger.info(
+            "检测到子目录「%s」内 %d 个视频与正片集号冲突，已自动归类为特典（Season 00）",
+            folder_label,
+            len(reclassified),
+        )
+
+
 def _bind_scan_to_metadata(
     scan: dict[str, Any],
     meta: dict[str, Any],
     *,
     work_key: str,
     forced_season: int | None = None,
+    preserve_detected_seasons: bool = False,
 ) -> None:
     title = str(meta.get("name") or meta.get("original_name") or "").strip()
     year = meta.get("year")
@@ -175,12 +337,12 @@ def _bind_scan_to_metadata(
         if row.get("kind") == "unknown":
             row["kind"] = "episode"
         if row.get("kind") == "episode":
-            if forced_season is not None:
+            if forced_season is not None and not preserve_detected_seasons:
                 fields["season"] = int(forced_season)
                 row["season"] = int(forced_season)
             elif _to_int(fields.get("season")) is None:
-                fields["season"] = 1
-                row["season"] = 1
+                fields["season"] = int(forced_season) if forced_season is not None else 1
+                row["season"] = int(forced_season) if forced_season is not None else 1
             else:
                 row["season"] = _to_int(fields.get("season"))
         elif row.get("kind") == "special" and _to_int(fields.get("season")) is None:
@@ -540,6 +702,8 @@ class BuiltinRenamerEngine:
         if not videos:
             raise BuiltinRenamerError(f"指定路径下没有找到视频文件：{path}")
 
+        is_multi_season_pack = _resolve_multi_season_pack(scan)
+
         seasons_set: set[int] = set()
         if season is not None:
             seasons_set.add(int(season))
@@ -576,7 +740,14 @@ class BuiltinRenamerEngine:
             meta = {**meta, "name": work_title}
 
         work_key = f"builtin-{final_media_type}-{final_tmdb_id or final_bgm_id}"
-        _bind_scan_to_metadata(scan, meta, work_key=work_key, forced_season=season)
+        _bind_scan_to_metadata(
+            scan,
+            meta,
+            work_key=work_key,
+            forced_season=season,
+            preserve_detected_seasons=is_multi_season_pack,
+        )
+        _reclassify_colliding_bonus_subfolders(scan)
         files_by_id = {str(r.get("id") or ""): r for r in scan.get("files") or []}
 
         preview_data = build_preview(scan, preset, engine_settings)

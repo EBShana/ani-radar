@@ -165,6 +165,59 @@ def _digital(value: str | None) -> int | None:
         return None
 
 
+def _parse_episode_token(value: str | None) -> tuple[int | float | None, str]:
+    """Parse an episode token supporting both integer ('05' -> (5, '')) and decimal ('12.5' -> (12.5, '12.5'))."""
+    if value is None:
+        return None, ""
+    cleaned = value.strip()
+    if not cleaned:
+        return None, ""
+    if "." in cleaned:
+        m = re.fullmatch(r"0*(\d+)\.(\d{1,2})", cleaned)
+        if m:
+            whole = int(m.group(1))
+            frac = m.group(2)
+            num = float(f"{whole}.{frac}")
+            if num.is_integer():
+                return int(num), ""
+            exact = f"{whole}.{frac.rstrip('0')}"
+            return num, exact
+    num_int = _digital(cleaned)
+    return num_int, ""
+
+
+_INLINE_SEASON_ORDINAL_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9])(\d{1,2})(?:st|nd|rd|th)\s*season(?![A-Za-z0-9])"
+)
+_INLINE_SEASON_WORD_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9])season[\s._-]*(\d{1,2})(?![0-9A-Za-z])"
+)
+_INLINE_SEASON_CN_RE = re.compile(r"第\s*([0-9一二三四五六七八九十百零两]+)\s*季")
+_INLINE_SEASON_SHORT_RE = re.compile(r"(?i)(?<![A-Za-z0-9])s(\d{1,2})(?![0-9A-Za-z])")
+_INLINE_FINAL_SEASON_RE = re.compile(r"(?i)(?<![A-Za-z0-9])final\s+season(?![A-Za-z0-9])")
+
+
+def _extract_inline_season(text: str) -> tuple[int | None, bool]:
+    """Extract an explicit season number or Final Season flag from a directory name or filename."""
+    s = (text or "").strip()
+    if not s:
+        return None, False
+    for rx in (_INLINE_SEASON_ORDINAL_RE, _INLINE_SEASON_WORD_RE, _INLINE_SEASON_SHORT_RE):
+        m = rx.search(s)
+        if m:
+            val = int(m.group(1))
+            if 0 <= val <= 50:
+                return val, False
+    m_cn = _INLINE_SEASON_CN_RE.search(s)
+    if m_cn:
+        val_cn = chinese_to_int(m_cn.group(1))
+        if val_cn is not None and 0 <= val_cn <= 50:
+            return val_cn, False
+    if _INLINE_FINAL_SEASON_RE.search(s):
+        return None, True
+    return None, False
+
+
 def clean_dir_title(name: str) -> str:
     """清洗目录名：去掉发布组、技术标签、季标记与年份。"""
     text = strip_group_prefix(name.strip())
@@ -274,6 +327,7 @@ def parse_file(
     special_dir: str | None = None
     ova_dir = False
     dir_season: int | None = None
+    dir_is_final_season = False
     ova_policy = str(settings.get("parse.ova_policy", "move"))
     for part, result in zip(dirs, dir_results):
         is_ova = part.strip().lower() in OVA_DIR_NAMES
@@ -286,10 +340,19 @@ def parse_file(
         season_value = _digital(result.get("season"))
         if season_value is not None:
             dir_season = season_value
+            dir_is_final_season = False
         elif result.get("season_cn"):
             cn_value = chinese_to_int(result["season_cn"])
             if cn_value is not None:
                 dir_season = cn_value
+                dir_is_final_season = False
+        else:
+            inline_s, inline_final = _extract_inline_season(part)
+            if inline_s is not None:
+                dir_season = inline_s
+                dir_is_final_season = False
+            elif inline_final:
+                dir_is_final_season = True
 
     movie_hint = bool(MOVIE_RE.search(stem)) or any(MOVIE_RE.search(part) for part in dirs)
     special_hint = bool(special_dir) or file_result.get("kind") == "special"
@@ -303,18 +366,29 @@ def parse_file(
     else:
         kind = "unknown"
 
-    episode = _digital(file_result.get("episode"))
+    episode, episode_exact = _parse_episode_token(file_result.get("episode"))
     if kind == "unknown" and episode is None and year is not None and not special_hint:
         kind = "movie"
     if kind == "special" and episode is None:
-        episode = _digital(file_result.get("special_no"))
+        episode, episode_exact = _parse_episode_token(file_result.get("special_no"))
 
+    file_inline_season, file_is_final_season = _extract_inline_season(stem)
+    explicit_season: int | None = None
+    is_final_season = False
     season: int | None = None
     if kind != "movie":
         if file_result.get("season"):
-            season = _digital(file_result["season"])
-        if season is None and dir_season is not None:
-            season = dir_season
+            explicit_season = _digital(file_result["season"])
+        elif file_inline_season is not None:
+            explicit_season = file_inline_season
+        elif file_is_final_season:
+            is_final_season = True
+        elif dir_season is not None:
+            explicit_season = dir_season
+        elif dir_is_final_season:
+            is_final_season = True
+
+        season = explicit_season
         if kind == "special" and ova_dir:
             season = 0
         elif kind == "special" and settings.get("parse.special_season_zero", True):
@@ -329,13 +403,18 @@ def parse_file(
     elif special_dir:
         special_type = SPECIAL_DIR_TYPES.get(special_dir.strip().lower(), "SP")
 
-    special_no = _digital(file_result.get("special_no"))
+    special_no, special_no_exact = _parse_episode_token(file_result.get("special_no"))
     if kind == "special" and special_no is None and episode is not None:
         special_no = episode
+        special_no_exact = episode_exact
     # 特典自己的序号（Menu - 01 / OVA - 24.5）：只给模板变量用，
     # special_no 仍保留原来的碟片盒号逻辑，保证默认命名不变
     typed_no = typed_special_number(stem) if kind == "special" else None
-    special_no_raw = typed_no if typed_no is not None else special_no
+    special_no_raw = (
+        typed_no
+        if typed_no is not None
+        else (special_no_exact or special_no)
+    )
 
     version = _digital(file_result.get("version")) or _digital(tech.get("version"))
 
@@ -378,7 +457,7 @@ def parse_file(
         "original_title": "",
         "year": year or "",
         "season": season if season is not None else "",
-        "episode": episode if episode is not None else "",
+        "episode": episode_exact or (episode if episode is not None else ""),
         "ep_title": "",
         "air_date": "",
         "group": group or "",
@@ -417,7 +496,10 @@ def parse_file(
         "title": title,
         "year": year,
         "season": season,
+        "explicit_season": explicit_season,
+        "is_final_season": is_final_season,
         "episode": episode,
+        "episode_exact": episode_exact,
         "special_type": special_type,
         "special_no": special_no,
         "special_no_raw": special_no_raw,

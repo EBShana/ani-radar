@@ -1045,5 +1045,156 @@ async def test_failed_task_finite_auto_retry_and_non_retryable_skip(tmp_path: Pa
             assert t3["next_retry_at"] is None
 
 
+@pytest.mark.asyncio
+async def test_renamer_decimal_episode_multi_season_and_bonus_subfolders(tmp_path: Path) -> None:
+    """Reproduce and verify fixes for all 3 real-world BD pack target-path conflict classes:
+    1. Decimal/half-episode (`12.5` must NOT collide with `05`).
+    2. Multi-season BD pack (`Magia Record` S1 + `2nd SEASON` + `Final SEASON` -> S01/S02/S03).
+    3. Bonus/extras subfolders (`[变身&技能集]`, `[舞蹈]`, plus arbitrary unrecognized subfolder)
+       reclassified cleanly into Season 00 without colliding with main episodes."""
+    from app.core.database import DatabaseManager
+
+    media_root = tmp_path / "media"
+    dl_root = media_root / "115/downloads"
+    lib_root = media_root / "115/library"
+    dl_root.mkdir(parents=True)
+    lib_root.mkdir(parents=True)
+
+    cfg = Settings(
+        database_url=f"sqlite+aiosqlite:///{tmp_path / 'renamer_cases.db'}",
+        media_root=media_root,
+        p115_default_target_dir="115/library",
+        renamer_scraper_enabled=False,
+        enable_scheduler=False,
+    )
+    db = DatabaseManager(cfg.database_url)
+    await db.init_models()
+
+    def _mock_meta(**kwargs) -> dict[str, Any]:
+        bgm_id = kwargs.get("bangumi_id")
+        names = {
+            1001: "Hentatsu",
+            1002: "Magia Record",
+            1003: "Healin Good Precure",
+        }
+        title = names.get(bgm_id, "Test Anime")
+        return {
+            "source": "tmdb",
+            "tmdb_id": bgm_id or 1,
+            "bangumi_id": bgm_id,
+            "media_type": "tv",
+            "name": title,
+            "original_name": title,
+            "year": 2020,
+            "seasons": [],
+            "episodes": {},
+        }
+
+    engine = BuiltinRenamerEngine(cfg, meta_fetcher=_mock_meta)
+
+    try:
+        async with db.session_factory() as session:
+            # --- Case 1: Decimal episode 12.5 vs 05 ---
+            c1_dir = dl_root / "[ReinForce] Hentatsu"
+            c1_dir.mkdir(parents=True)
+            (c1_dir / "[ReinForce] Hentatsu 05 (BDRip 1920x1080 x264 FLAC).mkv").write_bytes(b"ep05")
+            (c1_dir / "[ReinForce] Hentatsu 12.5 (BDRip 1920x1080 x264 FLAC).mkv").write_bytes(b"ep12.5")
+
+            res1 = await engine.ingest(
+                session,
+                path="115/downloads/[ReinForce] Hentatsu",
+                target_dir="115/library",
+                bangumi_id=1001,
+                media_type="tv",
+                season=1,
+                scrape=False,
+            )
+            assert res1.status == "done"
+            targets1 = sorted(Path(t.target_path).name for t in (res1.targets or []))
+            assert len(targets1) == 2
+            assert any("S01E05" in name for name in targets1)
+            assert any("S01E12.5" in name for name in targets1)
+
+            # --- Case 2: Multi-season BD pack (S1 + 2nd SEASON + Final SEASON) ---
+            c2_dir = dl_root / "[VCB-Studio] Magia Record Complete"
+            for sub, fname in (
+                ("Season 1", "[SweetSub&EnkanRec&VCB-Studio] Magia Record [01][Ma10p_1080p][x265_flac_aac].mkv"),
+                ("Season 1", "[SweetSub&EnkanRec&VCB-Studio] Magia Record [02][Ma10p_1080p][x265_flac_aac].mkv"),
+                ("2nd SEASON", "[SweetSub&EnkanRec&VCB-Studio] Magia Record 2nd SEASON [01][Ma10p_1080p][x265_flac_aac].mkv"),
+                ("2nd SEASON", "[SweetSub&EnkanRec&VCB-Studio] Magia Record 2nd SEASON [02][Ma10p_1080p][x265_flac_aac].mkv"),
+                ("Final SEASON", "[SweetSub&EnkanRec&VCB-Studio] Magia Record Final SEASON [01][Ma10p_1080p][x265_flac_aac].mkv"),
+            ):
+                p = c2_dir / sub
+                p.mkdir(parents=True, exist_ok=True)
+                (p / fname).write_bytes(b"magia")
+
+            res2 = await engine.ingest(
+                session,
+                path="115/downloads/[VCB-Studio] Magia Record Complete",
+                target_dir="115/library",
+                bangumi_id=1002,
+                media_type="tv",
+                season=1,
+                scrape=False,
+            )
+            assert res2.status == "done"
+            t2_paths = [t.target_path for t in (res2.targets or [])]
+            assert len(t2_paths) == 5
+            assert any("S01E01" in p for p in t2_paths)
+            assert any("S02E01" in p for p in t2_paths)
+            assert any("S03E01" in p for p in t2_paths)
+
+            # --- Case 3: BD pack with Chinese bonus subfolders ([变身&技能集], [舞蹈], and arbitrary unknown folder) ---
+            c3_dir = dl_root / "[DBD-Raws] Healin Good Precure"
+            (c3_dir / "正片").mkdir(parents=True)
+            (c3_dir / "变身&技能集").mkdir(parents=True)
+            (c3_dir / "舞蹈").mkdir(parents=True)
+            (c3_dir / "角色动作展示").mkdir(parents=True)  # Arbitrary non-keyword bonus subfolder!
+
+            for i in range(1, 5):
+                (
+                    c3_dir
+                    / "正片"
+                    / f"[DBD-Raws][Healin' Good 光之美少女][{i:02d}][1080P][BDRip][HEVC-10bit][FLAC].mkv"
+                ).write_bytes(b"main")
+            for i in range(1, 3):
+                (
+                    c3_dir
+                    / "变身&技能集"
+                    / f"[DBD-Raws][Healin' Good 光之美少女][变身&技能集][{i:02d}][1080P][BDRip][HEVC-10bit][FLAC].mkv"
+                ).write_bytes(b"henshin")
+                (
+                    c3_dir
+                    / "舞蹈"
+                    / f"[DBD-Raws][Healin' Good 光之美少女][舞蹈][{i:02d}][1080P][BDRip][HEVC-10bit][FLAC].mkv"
+                ).write_bytes(b"dance")
+                (
+                    c3_dir
+                    / "角色动作展示"
+                    / f"[DBD-Raws][Healin' Good 光之美少女][{i:02d}][1080P][BDRip].mkv"
+                ).write_bytes(b"unknown-bonus")
+
+            res3 = await engine.ingest(
+                session,
+                path="115/downloads/[DBD-Raws] Healin Good Precure",
+                target_dir="115/library",
+                bangumi_id=1003,
+                media_type="tv",
+                season=1,
+                scrape=False,
+            )
+            assert res3.status == "done"
+            t3_paths = [t.target_path for t in (res3.targets or [])]
+            # 4 main episodes -> Season 01; 6 bonus videos -> Season 00 (no target-path conflicts!)
+            s01_files = [p for p in t3_paths if "Season 01" in p]
+            s00_files = [p for p in t3_paths if "Season 00" in p]
+            assert len(s01_files) == 4
+            assert len(s00_files) == 6
+            assert len(set(t3_paths)) == 10
+    finally:
+        await db.dispose()
+
+
+
 
 
