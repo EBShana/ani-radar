@@ -301,7 +301,15 @@ def parse_file(
     ext = ext.lstrip(".").lower()
 
     dir_results = [match_rules(part, "dirname", rules) for part in dirs]
-    file_result = match_rules(stem, "filename", rules)
+    # Strip trailing 8-hex CRC32 hash tags like [065DE8E6] / [7E1CB320] before matching
+    # so hash digits/letters (e.g. `E1` inside `[7E1CB320]`) can never be mis-parsed as episodes.
+    stem_for_rules = re.sub(r"[\[\(]\s*[0-9A-Fa-f]{8}\s*[\]\)]", " ", stem)
+    file_result = match_rules(stem_for_rules, "filename", rules)
+    # Normalize alternate capture group names (`special_type2` / `special_no2`) from fn-cn-op-ed
+    if not file_result.get("special_type") and file_result.get("special_type2"):
+        file_result["special_type"] = file_result["special_type2"]
+    if not file_result.get("special_no") and file_result.get("special_no2"):
+        file_result["special_no"] = file_result["special_no2"]
 
     file_tech = extract_tech(stem)
     dir_tech: dict[str, str] = {}
@@ -354,17 +362,22 @@ def parse_file(
             elif inline_final:
                 dir_is_final_season = True
 
-    movie_hint = bool(MOVIE_RE.search(stem)) or any(MOVIE_RE.search(part) for part in dirs)
     special_hint = bool(special_dir) or file_result.get("kind") == "special"
-
-    if movie_hint:
-        kind = "movie"
-    elif special_hint:
+    stem_movie_hint = bool(MOVIE_RE.search(stem))
+    dir_movie_hint = any(MOVIE_RE.search(part) for part in dirs)
+    # Explicit bonus/special tags ([图集], [特典映像], [Summary], [NC.Ver], OP/ED, etc.)
+    # ALWAYS classify as `special`, even when the filename also mentions `[剧场版]`!
+    if special_hint:
         kind = "special"
-    elif file_result.get("episode"):
-        kind = "episode"
+        movie_hint = False
     else:
-        kind = "unknown"
+        movie_hint = stem_movie_hint or (dir_movie_hint and not file_result.get("episode"))
+        if movie_hint:
+            kind = "movie"
+        elif file_result.get("episode"):
+            kind = "episode"
+        else:
+            kind = "unknown"
 
     episode, episode_exact = _parse_episode_token(file_result.get("episode"))
     if kind == "unknown" and episode is None and year is not None and not special_hint:

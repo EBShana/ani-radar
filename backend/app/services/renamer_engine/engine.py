@@ -6,6 +6,7 @@ import asyncio
 import errno
 import logging
 import os
+import re
 import threading
 import time
 import uuid
@@ -113,7 +114,8 @@ def _resolve_target_dir(raw: str, media_root: Path) -> Path:
 
 
 def _resolve_multi_season_pack(scan: dict[str, Any]) -> bool:
-    """Detect multi-season BD/batch packs (e.g. S1 + 2nd SEASON + Final SEASON inside one folder).
+    """Detect multi-season BD/batch packs (e.g. S1 + 2nd SEASON + Final SEASON inside one folder,
+    or sequel title suffixes like `Dekinai` / `Dekinai!` and `Shiteshimatta...` / `Shiteshimatta...X`).
 
     Resolves `Final Season` against sibling seasons present in the same scan and returns `True`
     when episode videos span >= 2 distinct seasons so `_bind_scan_to_metadata` preserves each
@@ -129,6 +131,39 @@ def _resolve_multi_season_pack(scan: dict[str, Any]) -> bool:
     ]
     if len(ep_rows) < 2:
         return False
+
+    # Check if two distinct episode prefixes inside the same folder/pack only differ by a sequel
+    # marker (`!` like Bokuben S2 `Dekinai!` or trailing `X` like Hamefura S2 `Shiteshimatta...X`).
+    prefix_by_row: dict[int, str] = {}
+    ep_rows_by_num: dict[str, list[dict[str, Any]]] = {}
+    for r in ep_rows:
+        fname = str(r.get("filename") or "")
+        # Strip leading [Group] and take title text before episode marker
+        no_grp = re.sub(r"^\s*\[[^\]]{1,48}\]\s*", "", fname)
+        prefix = re.split(r"\s*[\[\(]\s*\d{1,3}|\s+\d{1,3}\s*[\(\[]|\s+-\s+\d{1,3}", no_grp, maxsplit=1)[0].strip()
+        prefix_by_row[id(r)] = prefix
+        ep_key = str(r.get("episode_exact") or r.get("episode") or "")
+        if ep_key:
+            ep_rows_by_num.setdefault(ep_key, []).append(r)
+
+    # Identify sequel suffix pairs only when there are actually colliding episode numbers
+    has_prefix_collision = any(
+        len({prefix_by_row.get(id(r), "") for r in grp}) >= 2
+        for grp in ep_rows_by_num.values()
+        if len(grp) >= 2
+    )
+    if has_prefix_collision:
+        unique_prefixes = sorted({p for p in prefix_by_row.values() if p}, key=len)
+        for base in unique_prefixes:
+            for cand in unique_prefixes:
+                if cand == base:
+                    continue
+                if cand == f"{base}!" or cand == f"{base}X" or cand == f"{base} x":
+                    for r in ep_rows:
+                        if prefix_by_row.get(id(r)) == cand and _to_int(r.get("explicit_season")) is None:
+                            r["explicit_season"] = 2
+                            r["season"] = 2
+                            r.setdefault("fields", {})["season"] = 2
 
     explicit_seasons: set[int] = set()
     has_unmarked = False
@@ -270,6 +305,113 @@ def _reclassify_colliding_bonus_subfolders(scan: dict[str, Any]) -> None:
             folder_label,
             len(reclassified),
         )
+
+
+def _disambiguate_movie_pack_collisions(
+    preview_rows: list[dict[str, Any]],
+    files_by_id: dict[str, dict[str, Any]],
+) -> int:
+    """When multiple distinct files in a movie/multi-cut pack (e.g. Promare + SIDE Galo,
+    HELLO WORLD + ANOTHER WORLD [Record 2027/2032], Pokémon 13-movie pack) collide on the
+    exact same `new_path`, append a short readable disambiguator from each original filename
+    and update companion subtitles together so zero files are falsely blocked."""
+    # Group video error rows by their colliding target path
+    vid_by_target: dict[str, list[dict[str, Any]]] = {}
+    for row in preview_rows:
+        if row.get("status") != "error" or row.get("action") != "rename":
+            continue
+        if row.get("category") != "video":
+            continue
+        new_p = str(row.get("new_path") or "")
+        if new_p:
+            vid_by_target.setdefault(new_p, []).append(row)
+
+    if not vid_by_target:
+        return 0
+
+    def _clean_tag_suffix(orig_name: str) -> str:
+        stem = Path(orig_name).stem
+        # Drop leading [Subgroup] and common codec/resolution tags to leave the distinguishing title/part
+        s = re.sub(r"^\s*\[[^\]]{1,48}\]\s*", "", stem)
+        s = re.sub(
+            r"(?i)\[(?:ma10p|hi10p|10bit|8bit|1080p|720p|2160p|4k|bdrip|bd|webrip|web-?dl|dvdrip|hevc|avc|x264|x265|flac|aac|ac3|gb|big5|chs|cht|sc|tc|eng|jpn|arabic|movie|fin|end|tv|yuv\w+|[^\]]*(?:x264|x265|flac|aac|1080p|720p|2160p|bdrip)[^\]]*)\]",
+            " ",
+            s,
+        )
+        s = re.sub(r"[\[\]\(\)（）【】/\\:*?\"<>|]", " ", s)
+        s = re.sub(r"\s+", " ", s).strip(" -_.·")
+        return s[:64].strip()
+
+    video_new_path_by_orig_stem: dict[str, Path] = {}
+    used_paths: set[str] = {
+        str(r.get("new_path") or "")
+        for r in preview_rows
+        if r.get("status") != "error" and r.get("new_path")
+    }
+    resolved_count = 0
+
+    for old_target_str, rows in vid_by_target.items():
+        if len(rows) < 2:
+            continue
+        # Only auto-disambiguate when the collision is NOT a true multi-version/duplicate TV episode
+        # (i.e., movies, or specials, or rows whose `messages` lack a duplicate-episode parse_error)
+        if not all(
+            r.get("kind") in ("movie", "special")
+            or not any("重复集" in str(m) for m in (r.get("messages") or []))
+            for r in rows
+        ):
+            continue
+
+        old_target = Path(old_target_str)
+        # Try keeping shortest/cleanest base name unchanged if it matches the movie pack main feature
+        sorted_rows = sorted(rows, key=lambda r: (len(Path(str(r.get("original_path") or "")).name), str(r.get("original_path") or "")))
+        for idx, r in enumerate(sorted_rows):
+            orig_path = Path(str(r.get("original_path") or ""))
+            suffix_label = _clean_tag_suffix(orig_path.name)
+            if idx == 0 and old_target_str not in used_paths and all(r.get("kind") == "movie" for r in sorted_rows):
+                candidate = old_target
+            else:
+                tag = f" - {suffix_label}" if suffix_label else f" ({idx + 1})"
+                candidate = old_target.with_name(f"{old_target.stem}{tag}{old_target.suffix}")
+                seq = 2
+                while str(candidate) in used_paths:
+                    candidate = old_target.with_name(f"{old_target.stem}{tag} ({seq}){old_target.suffix}")
+                    seq += 1
+
+            used_paths.add(str(candidate))
+            r["new_path"] = str(candidate)
+            r["new_name"] = candidate.name
+            r["status"] = "ok"
+            r["messages"] = ["已自动区分同包多视频文件避免撞名"]
+            video_new_path_by_orig_stem[orig_path.stem.lower()] = candidate
+            resolved_count += 1
+
+    # Repath companion subtitles (e.g. `.chs.ass`, `.cht.ass`, `.sc.ass`, `.tc.ass`) to follow their video
+    if video_new_path_by_orig_stem:
+        for row in preview_rows:
+            if row.get("category") != "subtitle" or row.get("action") != "rename":
+                continue
+            orig_name = Path(str(row.get("original_path") or "")).name
+            # Match `<video_stem>.<lang>.<ext>` or `<video_stem>.<ext>`
+            matched_video_stem = ""
+            for v_stem in video_new_path_by_orig_stem:
+                if orig_name.lower().startswith(v_stem + "."):
+                    if len(v_stem) > len(matched_video_stem):
+                        matched_video_stem = v_stem
+            if not matched_video_stem:
+                continue
+            new_vid = video_new_path_by_orig_stem[matched_video_stem]
+            sub_tail = orig_name[len(matched_video_stem) :]  # e.g. ".chs.ass"
+            new_sub = new_vid.with_name(f"{new_vid.stem}{sub_tail}")
+            if str(new_sub) not in used_paths:
+                used_paths.add(str(new_sub))
+                row["new_path"] = str(new_sub)
+                row["new_name"] = new_sub.name
+                row["status"] = "ok"
+                row["messages"] = ["已自动跟随视频区分字幕文件名"]
+                resolved_count += 1
+
+    return resolved_count
 
 
 def _bind_scan_to_metadata(
@@ -771,6 +913,13 @@ class BuiltinRenamerEngine:
         preview_data = build_preview(scan, preset, engine_settings)
         preview_summary = preview_data.get("summary") or {}
         preview_rows = preview_data.get("rows") or []
+
+        if int(preview_summary.get("error") or 0) > 0:
+            disamb_n = _disambiguate_movie_pack_collisions(preview_rows, files_by_id)
+            if disamb_n > 0:
+                logger.info("已自动区分同包 %d 个撞名视频/字幕文件（避免整包拦截）", disamb_n)
+                remaining_errs = sum(1 for r in preview_rows if r.get("status") == "error")
+                preview_summary = {**preview_summary, "error": remaining_errs}
 
         work_info = {
             "title": work_title,

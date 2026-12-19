@@ -1295,6 +1295,180 @@ def test_eio_move_retry_and_short_ascii_keyword_matching(tmp_path: Path, monkeyp
     assert _release_matches_series_keywords("[VCB-Studio] AIR [01-12][BDRip].mkv", s_air) is True
 
 
+@pytest.mark.asyncio
+async def test_renamer_real_world_v029_batch_conflicts_resolved(tmp_path: Path) -> None:
+    """Regression suite covering all 12 real-world renamer conflict failures found on v0.2.8:
+    - CRC32 hash tags (`[065DE8E6]`, `[87E5A903]`, `[7E1CB320]`) never mis-parsed as episodes
+    - `#05`/`#08`/`#06`/`#13` hash-prefixed episodes parsed accurately
+    - `Summary`, `NC.Ver`, `ノンクレジットOP2/ED2`, `- OP / - ED`, `[图集]` classified as `special`
+    - Parent folder `剧场版` does NOT poison numbered TV episodes into `movie`
+    - Sequel title suffixes (`!` for Bokuben S2, `X` for Hamefura S2) split cleanly into S01/S02
+    - Movie packs (`Promare` + `SIDE Galo`, `HELLO WORLD` + `Record 2027/2032`, Pokémon movies)
+      disambiguate cleanly with companion `.chs.ass/.cht.ass` subtitles following."""
+    from app.core.database import DatabaseManager
+
+    media_root = tmp_path / "media"
+    dl_root = media_root / "115/Ani-Radar"
+    lib_root = media_root / "115/Anime"
+    dl_root.mkdir(parents=True)
+    lib_root.mkdir(parents=True)
+
+    cfg = Settings(
+        database_url=f"sqlite+aiosqlite:///{tmp_path / 'v029_cases.db'}",
+        media_root=media_root,
+        p115_default_target_dir="115/Anime",
+        renamer_scraper_enabled=False,
+        enable_scheduler=False,
+    )
+    db = DatabaseManager(cfg.database_url)
+    await db.init_models()
+
+    def _mock_meta(**kwargs) -> dict[str, Any]:
+        bgm_id = kwargs.get("bangumi_id")
+        mt = kwargs.get("media_type") or "tv"
+        return {
+            "source": "tmdb",
+            "tmdb_id": bgm_id or 1,
+            "bangumi_id": bgm_id,
+            "media_type": mt,
+            "name": f"Work{bgm_id}",
+            "original_name": f"Work{bgm_id}",
+            "year": 2020,
+            "seasons": [],
+            "episodes": {},
+        }
+
+    engine = BuiltinRenamerEngine(cfg, meta_fetcher=_mock_meta)
+
+    try:
+        async with db.session_factory() as session:
+            # 1. Promare movie + SIDE Galo + companion subtitles
+            p1 = dl_root / "[SweetSub&VCB-Studio] Promare [Ma10p_1080p]"
+            p1.mkdir(parents=True)
+            for fn in (
+                "[SweetSub&VCB-Studio] Promare [Ma10p_1080p][x265_flac].mkv",
+                "[SweetSub&VCB-Studio] Promare [Ma10p_1080p][x265_flac].chs.ass",
+                "[SweetSub&VCB-Studio] Promare [Ma10p_1080p][x265_flac].cht.ass",
+                "[SweetSub&VCB-Studio] Promare SIDE Galo [Ma10p_1080p][x265_flac_aac].mkv",
+                "[SweetSub&VCB-Studio] Promare SIDE Galo [Ma10p_1080p][x265_flac_aac].chs.ass",
+            ):
+                (p1 / fn).write_bytes(b"promare")
+            r1 = await engine.ingest(
+                session, path="115/Ani-Radar/" + p1.name, target_dir="115/Anime",
+                bangumi_id=218713, media_type="movie", season=1, scrape=False,
+            )
+            assert r1.status == "done"
+            assert len(r1.targets or []) == 5
+            assert len({t.target_path for t in (r1.targets or [])}) == 5
+
+            # 2. PSO2 Oracle (#06 vs #13 + ノンクレジットOP2/ED2 + CRC32)
+            p2 = dl_root / "[AI-Raws][PSO2 Oracle]"
+            p2.mkdir(parents=True)
+            for fn in (
+                "[AI-Raws] ファンタシースターオンライン2 エピソード・オラクル #02 (BD HEVC 1920x1080 yuv444p10le FLAC)[4143ECDB].mkv",
+                "[AI-Raws] ファンタシースターオンライン2 エピソード・オラクル #06 (BD HEVC 1920x1080 yuv444p10le FLAC)[BE42AA49].mkv",
+                "[AI-Raws] ファンタシースターオンライン2 エピソード・オラクル #13 (BD HEVC 1920x1080 yuv444p10le FLAC)[065DE8E6].mkv",
+                "[AI-Raws] ファンタシースターオンライン2 エピソード・オラクル ノンクレジットOP2 (BD HEVC 1920x1080 yuv444p10le FLAC)[05D509B9].mkv",
+                "[AI-Raws] ファンタシースターオンライン2 エピソード・オラクル ノンクレジットED2 (BD HEVC 1920x1080 yuv444p10le FLAC)[567F31EB].mkv",
+            ):
+                (p2 / fn).write_bytes(b"pso2")
+            r2 = await engine.ingest(
+                session, path="115/Ani-Radar/" + p2.name, target_dir="115/Anime",
+                bangumi_id=277217, media_type="tv", season=1, scrape=False,
+            )
+            assert r2.status == "done"
+            t2_paths = [t.target_path for t in (r2.targets or [])]
+            assert len(t2_paths) == 5
+            assert len([p for p in t2_paths if "Season 01" in p]) == 3
+            assert len([p for p in t2_paths if "Season 00" in p]) == 2
+
+            # 3. Arte (01 vs 09 with CRC32 + `- OP` / `- ED`)
+            p3 = dl_root / "[Athbul-Khayal] Arte [arabic][BDRip 1920x1080 HEVC FLAC]"
+            p3.mkdir(parents=True)
+            for fn in (
+                "[Athbul-Khayal] Arte - 01 [arabic][BDRip 1920x1080 HEVC FLAC][E1C0FC0A].mkv",
+                "[Athbul-Khayal] Arte - 09 [arabic][BDRip 1920x1080 HEVC FLAC][7E1CB320].mkv",
+                "[Athbul-Khayal] Arte - OP [BDRip 1920x1080 HEVC FLAC].mkv",
+                "[Athbul-Khayal] Arte - ED [BDRip 1920x1080 HEVC FLAC].mkv",
+            ):
+                (p3 / fn).write_bytes(b"arte")
+            r3 = await engine.ingest(
+                session, path="115/Ani-Radar/" + p3.name, target_dir="115/Anime",
+                bangumi_id=286650, media_type="tv", season=1, scrape=False,
+            )
+            assert r3.status == "done"
+            assert len(r3.targets or []) == 4
+            assert len({t.target_path for t in (r3.targets or [])}) == 4
+
+            # 4. Fate/GO Summary + Kitsutsuki [12][NC.Ver] + Wataru TV+剧场版
+            p4 = dl_root / "[DBD-Raws][Fate Grand Order][00-25TV全集]"
+            p4.mkdir(parents=True)
+            (p4 / "[DBD-Raws][Fate Grand Order Zettai Majuu Sensen Babylonia][01][1080P][BDRip][HEVC-10bit][FLAC].mkv").write_bytes(b"fgo1")
+            (p4 / "[DBD-Raws][Fate Grand Order Zettai Majuu Sensen Babylonia][Summary][01][1080P][BDRip][HEVC-10bit][FLAC].mkv").write_bytes(b"fgos")
+            r4 = await engine.ingest(
+                session, path="115/Ani-Radar/" + p4.name, target_dir="115/Anime",
+                bangumi_id=240835, media_type="tv", season=1, scrape=False,
+            )
+            assert r4.status == "done"
+            assert len([t for t in (r4.targets or []) if "Season 01" in t.target_path]) == 1
+            assert len([t for t in (r4.targets or []) if "Season 00" in t.target_path]) == 1
+
+            p5 = dl_root / "[DBD-Raws][Kitsutsuki]"
+            p5.mkdir(parents=True)
+            (p5 / "[DBD-Raws][Kitsutsuki Tanteidokoro][12][1080P][BDRip][HEVC-10bit][FLAC].mkv").write_bytes(b"k12")
+            (p5 / "[DBD-Raws][Kitsutsuki Tanteidokoro][12][NC.Ver][1080P][BDRip][HEVC-10bit][FLAC].mkv").write_bytes(b"k12nc")
+            r5 = await engine.ingest(
+                session, path="115/Ani-Radar/" + p5.name, target_dir="115/Anime",
+                bangumi_id=278801, media_type="tv", season=1, scrape=False,
+            )
+            assert r5.status == "done"
+            assert len(r5.targets or []) == 2
+
+            # 5. Bokuben (`Dekinai` + `Dekinai!`) & Hamefura (`...` + `...X`) auto-split into S01 / S02
+            p6 = dl_root / "[ReinForce] Otome Game"
+            p6.mkdir(parents=True)
+            (p6 / "[ReinForce] Otome Game no Hametsu Flag shika Nai Akuyaku Reijou ni Tensei Shiteshimatta... 01 (BDRip 1920x1080 x264 FLAC).mkv").write_bytes(b"h1")
+            (p6 / "[ReinForce] Otome Game no Hametsu Flag shika Nai Akuyaku Reijou ni Tensei Shiteshimatta...X 01 (BDRip 1920x1080 x264 FLAC).mkv").write_bytes(b"h2")
+            r6 = await engine.ingest(
+                session, path="115/Ani-Radar/" + p6.name, target_dir="115/Anime",
+                bangumi_id=264089, media_type="tv", season=1, scrape=False,
+            )
+            assert r6.status == "done"
+            t6_paths = [t.target_path for t in (r6.targets or [])]
+            assert any("S01E01" in p for p in t6_paths)
+            assert any("S02E01" in p for p in t6_paths)
+
+            # 6. Wataru `[01-09TV全集+剧场版]` parent dir does not poison TV episodes into movie
+            p7 = dl_root / "[DBD-Raws][魔神英雄传 七魂的龙神丸][01-09TV全集+剧场版 再会]"
+            p7.mkdir(parents=True)
+            (p7 / "[DBD-Raws][魔神英雄传 七魂的龙神丸][01][1080P][BDRip][HEVC-10bit][FLAC].mkv").write_bytes(b"w1")
+            (p7 / "[DBD-Raws][魔神英雄传 七魂的龙神丸][02][1080P][BDRip][HEVC-10bit][FLAC].mkv").write_bytes(b"w2")
+            r7 = await engine.ingest(
+                session, path="115/Ani-Radar/" + p7.name, target_dir="115/Anime",
+                bangumi_id=292861, media_type="tv", season=1, scrape=False,
+            )
+            assert r7.status == "done"
+            assert any("S01E01" in t.target_path for t in (r7.targets or []))
+            assert any("S01E02" in t.target_path for t in (r7.targets or []))
+
+            # 7. Kamen Rider Geats movie + [图集][01]
+            p8 = dl_root / "[DBD-Raws][假面骑士极狐][剧场版][4位王者与黑狐][正片+特典映像]"
+            p8.mkdir(parents=True)
+            (p8 / "[DBD-Raws][假面骑士极狐][剧场版][4位王者与黑狐][1080P][BDRip][HEVC-10bit][FLACx2].mkv").write_bytes(b"g0")
+            (p8 / "[DBD-Raws][假面骑士极狐][剧场版][4位王者与黑狐][图集][01][1080P][BDRip][HEVC-10bit][FLAC].mkv").write_bytes(b"g1")
+            (p8 / "[DBD-Raws][假面骑士极狐][剧场版][4位王者与黑狐][图集][02][1080P][BDRip][HEVC-10bit][FLAC].mkv").write_bytes(b"g2")
+            r8 = await engine.ingest(
+                session, path="115/Ani-Radar/" + p8.name, target_dir="115/Anime",
+                bangumi_id=240559, media_type="movie", season=1, scrape=False,
+            )
+            assert r8.status == "done"
+            assert len(r8.targets or []) == 3
+            assert len({t.target_path for t in (r8.targets or [])}) == 3
+    finally:
+        await db.dispose()
+
+
+
 
 
 

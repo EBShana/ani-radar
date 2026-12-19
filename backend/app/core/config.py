@@ -8,7 +8,7 @@ from typing import Any, Literal
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-APP_VERSION = "0.2.8"
+APP_VERSION = "0.2.9"
 DEFAULT_BGM_USER_AGENT = f"Ani-Radar/{APP_VERSION} (self-hosted)"
 LEGACY_DEFAULT_BGM_USER_AGENT = "ani-radar/0.2.0 (https://github.com/EBShana/ani-radar)"
 MIN_BGM_COVER_CRAWL_INTERVAL_SECONDS = 0.8
