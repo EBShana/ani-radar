@@ -346,7 +346,7 @@ class BdUpgradeScanner:
                 "preferred_subgroups": [],
                 "allow_any_fallback": False,
                 "include_keywords": [],
-                "exclude_keywords": ["720p", "web", "webrip"],
+                "exclude_keywords": ["720p", "web", "webrip", "bdmv", "iso"],
                 "preferred_resolutions": ["1080p", "2160p"],
                 "preferred_languages": [],
                 "min_size_mb": None,

@@ -1468,6 +1468,152 @@ async def test_renamer_real_world_v029_batch_conflicts_resolved(tmp_path: Path) 
         await db.dispose()
 
 
+@pytest.mark.asyncio
+async def test_v0210_folder_merge_multipart_duallang_spinoff_and_bdmv(tmp_path: Path) -> None:
+    """Regression suite for the 6 fixes in v0.2.10:
+    1. Existing bonus folder (SPs/CDs/Scans) merges files instead of failing with conflict.
+    2. Multi-season pack with trailing digit (`Isekai Quartet` + `Isekai Quartet 2`) splits S01/S02.
+    3. Same-episode `Part A` / `Part B` splits to `-part1` / `-part2`.
+    4. Dual-language `[CHS]` + `[CHT]` pack keeps CHS and skips CHT.
+    5. Same-folder main show + spin-off (`Toji No Miko` + `Mini Toji`) moves spin-off to Season 00.
+    6. `BDMV` / `ISO` disc images are rejected by `match_bd_release` and `evaluate_release`.
+    """
+    from app.core.database import DatabaseManager
+    from app.services.parser.anime_parser import evaluate_release, match_bd_release, parse_anime_title
+    from app.services.renamer_engine.engine import BuiltinRenamerEngine
+
+    # 6. BDMV / ISO rejection
+    bdmv_title = "[BDMV] Doraemon The Movie (2020) 映画ドラえもん のび太の新恐竜 (ISO)"
+    parsed_bdmv = parse_anime_title(bdmv_title)
+    ok_bd, _, _, _, reasons_bd = match_bd_release(
+        bdmv_title, parsed_bdmv, {"preferred_subgroups": [], "allow_any_fallback": True}, media_type="movie"
+    )
+    assert ok_bd is False
+    assert any("BDMV/ISO" in r for r in reasons_bd)
+    ok_ev, _, reasons_ev = evaluate_release(bdmv_title, parsed_bdmv, {})
+    assert ok_ev is False
+    assert any("BDMV/ISO" in r for r in reasons_ev)
+
+    media_root = tmp_path / "media"
+    dl_root = media_root / "115" / "Ani-Radar"
+    lib_root = media_root / "115" / "Anime"
+    dl_root.mkdir(parents=True)
+    lib_root.mkdir(parents=True)
+
+    settings = Settings(
+        database_url=f"sqlite+aiosqlite:///{tmp_path / 'v0210.db'}",
+        media_root=media_root,
+        p115_default_target_dir="115/Anime",
+        p115_default_transfer_mode="move",
+        renamer_scraper_enabled=False,
+        enable_scheduler=False,
+    )
+    db = DatabaseManager(settings.database_url)
+    await db.init_models()
+
+    def fake_meta(tmdb_id=None, bangumi_id=None, media_type="tv", seasons=None, **_kwargs):
+        names = {
+            277727: "Fragtime",
+            262865: "Isekai Quartet",
+            269534: "Virtual-san wa Miteiru",
+            255980: "MIX Meisei Story",
+            267018: "Toji No Miko",
+        }
+        return {
+            "tmdb_id": tmdb_id or bangumi_id,
+            "bangumi_id": bangumi_id,
+            "media_type": media_type or "tv",
+            "name": names.get(bangumi_id, f"Show-{bangumi_id}"),
+            "original_name": names.get(bangumi_id, f"Show-{bangumi_id}"),
+            "year": "2020",
+            "seasons": {},
+        }
+
+    engine = BuiltinRenamerEngine(settings, meta_fetcher=fake_meta)
+    try:
+        async with db.session_factory() as session:
+            # 1. Existing SPs folder merges instead of conflict
+            existing_sps = lib_root / "Fragtime (2020)" / "SPs"
+            existing_sps.mkdir(parents=True)
+            (existing_sps / "already_here.txt").write_text("keep")
+
+            p1 = dl_root / "[Beatrice-Raws] Fragtime [BDRip 1920x1080 HEVC FLAC]"
+            (p1 / "SPs").mkdir(parents=True)
+            (p1 / "[Beatrice-Raws] Fragtime [BDRip 1920x1080 HEVC FLAC].mkv").write_bytes(b"frag")
+            (p1 / "SPs" / "new_booklet.txt").write_text("new")
+            r1 = await engine.ingest(
+                session, path="115/Ani-Radar/" + p1.name, target_dir="115/Anime",
+                bangumi_id=277727, media_type="movie", season=1, scrape=False,
+            )
+            assert r1.status == "done"
+            assert (existing_sps / "already_here.txt").exists()
+            assert (existing_sps / "new_booklet.txt").exists()
+
+            # 2. Trailing season digit: Isekai Quartet + Isekai Quartet 2
+            p2 = dl_root / "[VCB-Studio] Isekai Quartet"
+            (p2 / "S1").mkdir(parents=True)
+            (p2 / "S2").mkdir(parents=True)
+            (p2 / "S1" / "[Airota&VCB-Studio] Isekai Quartet [01][Ma10p_1080p][x265_flac].mkv").write_bytes(b"iq1")
+            (p2 / "S2" / "[VCB-Studio] Isekai Quartet 2 [01][Ma10p_1080p][x265_flac].mkv").write_bytes(b"iq2")
+            r2 = await engine.ingest(
+                session, path="115/Ani-Radar/" + p2.name, target_dir="115/Anime",
+                bangumi_id=262865, media_type="tv", season=1, scrape=False,
+            )
+            assert r2.status == "done"
+            t2 = [t.target_path for t in (r2.targets or [])]
+            assert any("S01E01" in p for p in t2)
+            assert any("S02E01" in p for p in t2)
+
+            # 3. Part A / Part B same-episode split
+            p3 = dl_root / "[LowPower-Raws] Virtual-san (BD 1080P x265 Ma10p FLAC)"
+            p3.mkdir(parents=True)
+            (p3 / "[LowPower-Raws] バーチャルさんはみている - 13 Part A (BD 1080P x265 Ma10p FLAC).mkv").write_bytes(b"pa")
+            (p3 / "[LowPower-Raws] バーチャルさんはみている - 13 Part B (BD 1080P x265 Ma10p FLAC).mkv").write_bytes(b"pb")
+            r3 = await engine.ingest(
+                session, path="115/Ani-Radar/" + p3.name, target_dir="115/Anime",
+                bangumi_id=269534, media_type="tv", season=1, scrape=False,
+            )
+            assert r3.status == "done"
+            t3 = [t.target_path for t in (r3.targets or [])]
+            assert any("-part1.mkv" in p for p in t3)
+            assert any("-part2.mkv" in p for p in t3)
+
+            # 4. Dual-language CHS + CHT pack keeps CHS and skips CHT
+            p4 = dl_root / "[orion origin] Mix Meisei Story S2"
+            (p4 / "CHS").mkdir(parents=True)
+            (p4 / "CHT").mkdir(parents=True)
+            (p4 / "CHS" / "[orion origin] Mix：Meisei Story S2 [01] [BDRip] [1080p] [CHS].mkv").write_bytes(b"chs1")
+            (p4 / "CHT" / "[orion origin] Mix：Meisei Story S2 [01] [BDRip] [1080p] [CHT].mkv").write_bytes(b"cht1")
+            (p4 / "CHS" / "[orion origin] Mix：Meisei Story S2 [02] [BDRip] [1080p] [CHS].mkv").write_bytes(b"chs2")
+            (p4 / "CHT" / "[orion origin] Mix：Meisei Story S2 [02] [BDRip] [1080p] [CHT].mkv").write_bytes(b"cht2")
+            r4 = await engine.ingest(
+                session, path="115/Ani-Radar/" + p4.name, target_dir="115/Anime",
+                bangumi_id=255980, media_type="tv", season=2, scrape=False,
+            )
+            assert r4.status == "done"
+            assert len(r4.targets or []) == 2
+            assert all("[CHS]" in t.original_path for t in (r4.targets or []))
+
+            # 5. Same-folder main show + spin-off (`Toji No Miko` + `Mini Toji`)
+            p5 = dl_root / "[ReinForce] Toji No Miko (BDRip 1920x1080 x264 FLAC)"
+            p5.mkdir(parents=True)
+            for ep in ("01", "02", "03"):
+                (p5 / f"[ReinForce] Toji No Miko - {ep} (BDRip 1920x1080 x264 FLAC).mkv").write_bytes(b"main")
+            for ep in ("01", "02"):
+                (p5 / f"[ReinForce] Mini Toji - {ep} (BDRip 1920x1080 x264 FLAC).mkv").write_bytes(b"mini")
+            r5 = await engine.ingest(
+                session, path="115/Ani-Radar/" + p5.name, target_dir="115/Anime",
+                bangumi_id=267018, media_type="tv", season=1, scrape=False,
+            )
+            assert r5.status == "done"
+            t5 = [t.target_path for t in (r5.targets or [])]
+            assert len([p for p in t5 if "Season 01" in p]) == 3
+            assert len([p for p in t5 if "Season 00" in p]) == 2
+    finally:
+        await db.dispose()
+
+
+
 
 
 

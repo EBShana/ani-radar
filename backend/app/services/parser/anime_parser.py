@@ -38,6 +38,11 @@ _FULL_BATCH_RE = re.compile(
 _SINGLE_VOL_RE = re.compile(
     r"\bVol\.?\s*\d{1,2}\b(?!\s*[-~～]\s*\d)", re.IGNORECASE
 )
+# Raw Blu-ray disc images (BDMV / ISO) cannot be ingested as video files by the renamer
+_DISC_IMAGE_RE = re.compile(
+    r"(?:\bBDMV\b|\bISO\b|\.iso\b|蓝光原盘|BD原盘)",
+    re.IGNORECASE,
+)
 
 # Single episode patterns (ordered from most explicit to general)
 _EP_PATTERNS = [
@@ -281,6 +286,12 @@ def evaluate_release(
             return False, -100, [f"命中排除分辨率: {kw_str} ({parsed.resolution})"]
 
     include_kws = [str(kw) for kw in (cfg.get("include_keywords") or []) if kw]
+    explicit_disc_wanted = any(
+        kw.lower() in ("bdmv", "iso", "原盘", "蓝光原盘") for kw in include_kws
+    )
+    if not explicit_disc_wanted and _DISC_IMAGE_RE.search(title or ""):
+        return False, -100, ["跳过蓝光原盘镜像（BDMV/ISO）"]
+
     if include_kws:
         if not any(kw.lower() in lower_title for kw in include_kws):
             return False, -50, [f"未命中必须关键词: {include_kws}"]
@@ -406,6 +417,11 @@ def match_bd_release(
 
     if parsed.source != "BDRip":
         return False, 999, "", -100, ["非 BD 片源"]
+
+    inc_kws_bd = [str(kw).strip().lower() for kw in (rule.get("include_keywords") or []) if str(kw).strip()]
+    if not any(kw in ("bdmv", "iso", "原盘", "蓝光原盘") for kw in inc_kws_bd):
+        if _DISC_IMAGE_RE.search(title or ""):
+            return False, 999, "", -100, ["跳过蓝光原盘镜像（BDMV/ISO）"]
 
     is_movie_or_single = media_type == "movie" or total_episodes == 1
     if not is_movie_or_single:

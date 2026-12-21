@@ -35,7 +35,7 @@ async def ensure_default_bd_rules(session: AsyncSession) -> None:
             ],
             allow_any_fallback=False,
             include_keywords=[],
-            exclude_keywords=["生肉", "720p", "RAW"],
+            exclude_keywords=["生肉", "720p", "RAW", "BDMV", "ISO", "原盘"],
             preferred_resolutions=["1080p", "2160p"],
             channels=["mikan", "dmhy", "nyaa"],
             downloader_type="",

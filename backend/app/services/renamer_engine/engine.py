@@ -113,9 +113,27 @@ def _resolve_target_dir(raw: str, media_root: Path) -> Path:
     return resolved
 
 
+def _extract_episode_title_prefix(filename: str) -> str:
+    """Extract the title prefix before the episode number token (e.g. `[VCB-Studio] Isekai Quartet 2 [01]` -> `Isekai Quartet 2`)."""
+    no_grp = re.sub(r"^\s*\[[^\]]{1,48}\]\s*", "", str(filename or ""))
+    # Split on:
+    # 1) bracketed episode number like `[01]`, `(01)`, `[12.5]`
+    # 2) dash episode number like ` - 01`
+    # 3) bare episode number followed by a non-numeric bracketed tag like ` 05 (BDRip...)`
+    parts = re.split(
+        r"\s*[\[\(]\s*\d{1,3}(?:\.\d+)?\s*[\]\)]"
+        r"|\s+-\s+\d{1,3}(?:\.\d+)?\b"
+        r"|\s+\d{1,3}(?:\.\d+)?\s*[\(\[](?!\d{1,3}(?:\.\d+)?\s*[\)\]])",
+        no_grp,
+        maxsplit=1,
+    )
+    return parts[0].strip()
+
+
 def _resolve_multi_season_pack(scan: dict[str, Any]) -> bool:
     """Detect multi-season BD/batch packs (e.g. S1 + 2nd SEASON + Final SEASON inside one folder,
-    or sequel title suffixes like `Dekinai` / `Dekinai!` and `Shiteshimatta...` / `Shiteshimatta...X`).
+    or sequel title suffixes like `Dekinai` / `Dekinai!`, `Shiteshimatta...` / `Shiteshimatta...X`,
+    and trailing season digits like `Isekai Quartet` / `Isekai Quartet 2`).
 
     Resolves `Final Season` against sibling seasons present in the same scan and returns `True`
     when episode videos span >= 2 distinct seasons so `_bind_scan_to_metadata` preserves each
@@ -133,14 +151,11 @@ def _resolve_multi_season_pack(scan: dict[str, Any]) -> bool:
         return False
 
     # Check if two distinct episode prefixes inside the same folder/pack only differ by a sequel
-    # marker (`!` like Bokuben S2 `Dekinai!` or trailing `X` like Hamefura S2 `Shiteshimatta...X`).
+    # marker (`!`, trailing `X`, or trailing season number `2`..`9` / Roman numeral `II`..`IV`).
     prefix_by_row: dict[int, str] = {}
     ep_rows_by_num: dict[str, list[dict[str, Any]]] = {}
     for r in ep_rows:
-        fname = str(r.get("filename") or "")
-        # Strip leading [Group] and take title text before episode marker
-        no_grp = re.sub(r"^\s*\[[^\]]{1,48}\]\s*", "", fname)
-        prefix = re.split(r"\s*[\[\(]\s*\d{1,3}|\s+\d{1,3}\s*[\(\[]|\s+-\s+\d{1,3}", no_grp, maxsplit=1)[0].strip()
+        prefix = _extract_episode_title_prefix(str(r.get("filename") or ""))
         prefix_by_row[id(r)] = prefix
         ep_key = str(r.get("episode_exact") or r.get("episode") or "")
         if ep_key:
@@ -153,17 +168,29 @@ def _resolve_multi_season_pack(scan: dict[str, Any]) -> bool:
         if len(grp) >= 2
     )
     if has_prefix_collision:
+        _ROMAN_SEASON = {"II": 2, "III": 3, "IV": 4}
         unique_prefixes = sorted({p for p in prefix_by_row.values() if p}, key=len)
         for base in unique_prefixes:
             for cand in unique_prefixes:
                 if cand == base:
                     continue
+                inferred_season: int | None = None
                 if cand == f"{base}!" or cand == f"{base}X" or cand == f"{base} x":
+                    inferred_season = 2
+                else:
+                    m_num = re.fullmatch(re.escape(base) + r"\s+([2-9])", cand)
+                    if m_num:
+                        inferred_season = int(m_num.group(1))
+                    else:
+                        m_rom = re.fullmatch(re.escape(base) + r"\s+(II|III|IV)", cand)
+                        if m_rom:
+                            inferred_season = _ROMAN_SEASON[m_rom.group(1)]
+                if inferred_season is not None:
                     for r in ep_rows:
                         if prefix_by_row.get(id(r)) == cand and _to_int(r.get("explicit_season")) is None:
-                            r["explicit_season"] = 2
-                            r["season"] = 2
-                            r.setdefault("fields", {})["season"] = 2
+                            r["explicit_season"] = inferred_season
+                            r["season"] = inferred_season
+                            r.setdefault("fields", {})["season"] = inferred_season
 
     explicit_seasons: set[int] = set()
     has_unmarked = False
@@ -307,6 +334,206 @@ def _reclassify_colliding_bonus_subfolders(scan: dict[str, Any]) -> None:
         )
 
 
+_CHS_LANG_RE = re.compile(
+    r"(?:[\[\(\s._-](?:chs|sc|gb|hans)[\]\)\s._-]|简中|简体|简日)",
+    re.IGNORECASE,
+)
+_CHT_LANG_RE = re.compile(
+    r"(?:[\[\(\s._-](?:cht|tc|big5|hant)[\]\)\s._-]|繁中|繁体|繁日)",
+    re.IGNORECASE,
+)
+
+
+def _resolve_dual_language_duplicates(scan: dict[str, Any]) -> int:
+    """When a BD/batch pack bundles both Simplified Chinese (CHS) and Traditional Chinese (CHT)
+    hardsubbed video copies of the exact same episode (e.g. `[CHS].mkv` vs `[CHT].mkv`),
+    automatically keep the CHS copy and drop the CHT duplicate (along with its companion
+    subtitles) so the pack ingests cleanly instead of being blocked as a duplicate conflict."""
+    files = scan.get("files") or []
+    dup_groups = collect_groups(files)
+    if not dup_groups:
+        return 0
+
+    def _lang_bucket(row: dict[str, Any]) -> str:
+        probe = f" {row.get('rel_path') or ''} {row.get('filename') or ''} "
+        has_chs = bool(_CHS_LANG_RE.search(probe))
+        has_cht = bool(_CHT_LANG_RE.search(probe))
+        if has_chs and not has_cht:
+            return "chs"
+        if has_cht and not has_chs:
+            return "cht"
+        return ""
+
+    drop_ids: set[str] = set()
+    drop_video_stems: set[tuple[str, str]] = set()
+    resolved_eps = 0
+
+    for rows in dup_groups.values():
+        chs_rows = [r for r in rows if _lang_bucket(r) == "chs"]
+        cht_rows = [r for r in rows if _lang_bucket(r) == "cht"]
+        if chs_rows and cht_rows and len(chs_rows) + len(cht_rows) == len(rows):
+            resolved_eps += 1
+            for r in cht_rows:
+                rid = str(r.get("id") or "")
+                if rid:
+                    drop_ids.add(rid)
+                orig = Path(str(r.get("path") or r.get("rel_path") or ""))
+                drop_video_stems.add((str(orig.parent), orig.stem.lower()))
+
+    if not drop_ids:
+        return 0
+
+    kept: list[dict[str, Any]] = []
+    for row in files:
+        rid = str(row.get("id") or "")
+        if rid in drop_ids:
+            continue
+        if row.get("category") == "subtitle":
+            orig = Path(str(row.get("path") or row.get("rel_path") or ""))
+            stem_low = orig.stem.lower()
+            parent_str = str(orig.parent)
+            if any(
+                p == parent_str and (stem_low == vstem or stem_low.startswith(vstem + "."))
+                for p, vstem in drop_video_stems
+            ):
+                continue
+        kept.append(row)
+
+    scan["files"] = kept
+    logger.info(
+        "检测到同包简繁双版本冲突（%d 集），已自动优先保留简体版本并跳过 %d 个繁体重复文件",
+        resolved_eps,
+        len(drop_ids),
+    )
+    return len(drop_ids)
+
+
+def _reclassify_colliding_spinoff_prefixes(scan: dict[str, Any], meta: dict[str, Any]) -> int:
+    """When a pack bundles both the main series and a spin-off short in the SAME folder with
+    colliding episode numbers (e.g. `Toji No Miko - 01..24` + `Mini Toji - 01..10`),
+    keep the main series prefix as episodes and reclassify the secondary spin-off prefix
+    into `Season 00` (`special`) with its prefix preserved as `special_type`."""
+    files = scan.get("files") or []
+    dup_groups = collect_groups(files)
+    if not dup_groups:
+        return 0
+
+    def _parent_key(row: dict[str, Any]) -> str:
+        rel = str(row.get("rel_path") or "").replace("\\", "/")
+        parts = [p for p in rel.split("/") if p not in ("", ".")]
+        return "/".join(parts[:-1])
+
+    # Collect all episode rows grouped by (season, parent_dir, prefix)
+    prefix_rows: dict[tuple[int, str, str], list[dict[str, Any]]] = {}
+    prefix_ep_sets: dict[tuple[int, str, str], set[str]] = {}
+    for row in files:
+        if (
+            not isinstance(row, dict)
+            or row.get("category") != "video"
+            or row.get("kind") != "episode"
+            or row.get("collection")
+        ):
+            continue
+        s_val = _to_int(row.get("season")) or 1
+        pkey = _parent_key(row)
+        prefix = _extract_episode_title_prefix(str(row.get("filename") or ""))
+        if not prefix:
+            continue
+        ep_key = str(row.get("episode_exact") or row.get("episode") or "")
+        prefix_rows.setdefault((s_val, pkey, prefix), []).append(row)
+        prefix_ep_sets.setdefault((s_val, pkey, prefix), set()).add(ep_key)
+
+    meta_hints = " ".join(
+        str(meta.get(k) or "") for k in ("name", "original_name")
+    ).lower()
+    spinoff_hints = ("mini", "chibi", "petit", "short", "special", "ova", "oad", "sp", "小剧场", "迷你")
+
+    secondary_prefixes: set[tuple[int, str, str]] = set()
+    for rows in dup_groups.values():
+        parents = {_parent_key(r) for r in rows}
+        if len(parents) != 1:
+            continue
+        pkey = next(iter(parents))
+        s_val = _to_int(rows[0].get("season")) or 1
+        prefixes = sorted(
+            {
+                _extract_episode_title_prefix(str(r.get("filename") or ""))
+                for r in rows
+                if _extract_episode_title_prefix(str(r.get("filename") or ""))
+            }
+        )
+        if len(prefixes) < 2:
+            continue
+
+        def _prefix_rank(p: str) -> tuple[int, int, int, int, str]:
+            ep_cnt = len(prefix_ep_sets.get((s_val, pkey, p), set()))
+            p_low = p.lower()
+            in_meta = 1 if (p_low and (p_low in meta_hints or p_low in pkey.lower())) else 0
+            looks_spinoff = 1 if any(h in p_low for h in spinoff_hints) else 0
+            return (-ep_cnt, -in_meta, looks_spinoff, len(p), p)
+
+        ranked = sorted(prefixes, key=_prefix_rank)
+        primary = ranked[0]
+        for other in ranked[1:]:
+            if other != primary:
+                secondary_prefixes.add((s_val, pkey, other))
+
+    if not secondary_prefixes:
+        return 0
+
+    total_reclassified = 0
+    for s_val, pkey, prefix in sorted(secondary_prefixes):
+        rows_to_move = prefix_rows.get((s_val, pkey, prefix)) or []
+        for row in rows_to_move:
+            fields = row.setdefault("fields", {})
+            ep_val = row.get("episode_exact") or row.get("episode")
+            row["kind"] = "special"
+            row["season"] = 0
+            row["special_type"] = prefix
+            if row.get("special_no") is None and ep_val is not None:
+                row["special_no"] = row.get("episode")
+                row["special_no_raw"] = ep_val
+            fields["season"] = 0
+            fields["special_type"] = prefix
+            if ep_val is not None and not str(fields.get("special_no") or "").strip():
+                fields["special_no"] = ep_val
+                fields["special_no_raw"] = ep_val
+        total_reclassified += len(rows_to_move)
+        logger.info(
+            "检测到同目录衍生短篇「%s」（%d 个视频）与正片集号冲突，已自动归类为特典（Season 00）",
+            prefix,
+            len(rows_to_move),
+        )
+    return total_reclassified
+
+
+_MULTIPART_EP_RE = re.compile(
+    r"(?i)(?:[\s._\-\[\(]|^)(?:(?:part|pt)\.?\s*([A-D]|[1-4]|III|II|I)|cd\s*([1-4]))(?:[\s._\-\]\)]|$)"
+)
+_PART_LABEL_MAP = {
+    "a": "1",
+    "b": "2",
+    "c": "3",
+    "d": "4",
+    "1": "1",
+    "2": "2",
+    "3": "3",
+    "4": "4",
+    "i": "1",
+    "ii": "2",
+    "iii": "3",
+}
+
+
+def _extract_multipart_index(filename: str) -> str:
+    stem = Path(filename).stem
+    m = _MULTIPART_EP_RE.search(stem)
+    if not m:
+        return ""
+    raw = (m.group(1) or m.group(2) or "").strip().lower()
+    return _PART_LABEL_MAP.get(raw, "")
+
+
 def _disambiguate_movie_pack_collisions(
     preview_rows: list[dict[str, Any]],
     files_by_id: dict[str, dict[str, Any]],
@@ -353,8 +580,31 @@ def _disambiguate_movie_pack_collisions(
     for old_target_str, rows in vid_by_target.items():
         if len(rows) < 2:
             continue
-        # Only auto-disambiguate when the collision is NOT a true multi-version/duplicate TV episode
-        # (i.e., movies, or specials, or rows whose `messages` lack a duplicate-episode parse_error)
+        old_target = Path(old_target_str)
+
+        # Case A: Same-episode multi-part split (e.g. `- 13 Part A` & `- 13 Part B` -> `-part1` / `-part2`)
+        part_indices = [
+            _extract_multipart_index(Path(str(r.get("original_path") or "")).name)
+            for r in rows
+        ]
+        if all(part_indices) and len(set(part_indices)) == len(rows):
+            for r, part_num in sorted(zip(rows, part_indices), key=lambda pair: int(pair[1])):
+                orig_path = Path(str(r.get("original_path") or ""))
+                candidate = old_target.with_name(f"{old_target.stem}-part{part_num}{old_target.suffix}")
+                seq = 2
+                while str(candidate) in used_paths:
+                    candidate = old_target.with_name(f"{old_target.stem}-part{part_num} ({seq}){old_target.suffix}")
+                    seq += 1
+                used_paths.add(str(candidate))
+                r["new_path"] = str(candidate)
+                r["new_name"] = candidate.name
+                r["status"] = "ok"
+                r["messages"] = [f"已自动保留同集分片后缀（-part{part_num}）"]
+                video_new_path_by_orig_stem[orig_path.stem.lower()] = candidate
+                resolved_count += 1
+            continue
+
+        # Case B: Movie / special / multi-cut packs without duplicate-episode parse_error
         if not all(
             r.get("kind") in ("movie", "special")
             or not any("重复集" in str(m) for m in (r.get("messages") or []))
@@ -362,7 +612,6 @@ def _disambiguate_movie_pack_collisions(
         ):
             continue
 
-        old_target = Path(old_target_str)
         # Try keeping shortest/cleanest base name unchanged if it matches the movie pack main feature
         sorted_rows = sorted(rows, key=lambda r: (len(Path(str(r.get("original_path") or "")).name), str(r.get("original_path") or "")))
         for idx, r in enumerate(sorted_rows):
@@ -562,7 +811,8 @@ def _build_plan(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         source = Path(str(row.get("original_path") or ""))
         target = Path(target_text)
         if row.get("category") == "folder" and source.is_dir():
-            if find_existing(target) is not None:
+            existing_target = find_existing(target)
+            if existing_target is not None and not existing_target.is_dir():
                 items.append(
                     {
                         "group_id": row.get("group_id"),
@@ -571,7 +821,7 @@ def _build_plan(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
                         "original_path": str(source),
                         "target_path": str(target),
                         "status": "conflict",
-                        "message": "目标文件夹已存在",
+                        "message": "目标路径已存在同名文件",
                     }
                 )
                 continue
@@ -907,7 +1157,9 @@ class BuiltinRenamerEngine:
             forced_season=season,
             preserve_detected_seasons=is_multi_season_pack,
         )
+        _resolve_dual_language_duplicates(scan)
         _reclassify_colliding_bonus_subfolders(scan)
+        _reclassify_colliding_spinoff_prefixes(scan, meta)
         files_by_id = {str(r.get("id") or ""): r for r in scan.get("files") or []}
 
         preview_data = build_preview(scan, preset, engine_settings)
