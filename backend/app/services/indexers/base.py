@@ -71,6 +71,7 @@ class ReleaseItem:
     accepted: bool = True
     score: int = 0
     match_reasons: list[str] = field(default_factory=list)
+    verified_series: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {

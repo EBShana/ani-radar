@@ -136,6 +136,8 @@ class Series(Base):
 
     # Resource search & filtering hints
     mikan_bangumi_id: Mapped[str] = mapped_column(String(64), default="")
+    mikan_subgroup_id: Mapped[str] = mapped_column(String(64), default="")
+    mikan_subgroups: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list)
     search_keywords: Mapped[list[str]] = mapped_column(JSON, default=list)
     filter_rules: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
     # Locked preferred subgroup chosen from the first-found top-priority preferred subgroup

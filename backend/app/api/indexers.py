@@ -18,6 +18,7 @@ from app.schemas.catalog import CreateIndexerConfigRequest, GrabReleaseRequest
 from app.schemas.task import CreateOfflineTaskRequest, DownloadTaskResponse
 from app.services.indexers.auto_grabber import AutoRssPoller
 from app.services.indexers.manager import IndexerManager
+from app.services.indexers.providers import MikanIndexer
 from app.services.ingest.orchestrator import TaskOrchestrator
 from app.services.parser.anime_parser import match_subgroup_tier, parse_anime_title
 from app.services.parser.subgroups import (
@@ -33,15 +34,46 @@ router = APIRouter(prefix="/api/indexers", tags=["indexers"])
 
 @router.get("/search")
 async def search_releases(
-    q: str = Query(..., min_length=1, description="搜索关键词"),
+    q: str = Query(default="", description="搜索关键词（若指定 mikan_bangumi_id 可留空）"),
     channels: str = Query(default="mikan,dmhy,nyaa", description="逗号分隔: mikan,dmhy,nyaa"),
+    mikan_bangumi_id: str = Query(default="", description="可选：直接拉取 Mikan 番剧专属 RSS"),
+    mikan_subgroup_id: str = Query(default="", description="可选：配合 mikan_bangumi_id 筛选字幕组"),
     limit_per_channel: int = Query(default=20, ge=1, le=100),
     session: AsyncSession = Depends(get_db_session),
     indexers: IndexerManager = Depends(get_indexer_manager),
 ) -> dict[str, Any]:
+    mid = mikan_bangumi_id.strip()
+    if mid:
+        mikan = indexers.builtin.get("mikan")
+        if not isinstance(mikan, MikanIndexer):
+            raise HTTPException(status_code=503, detail="Mikan 索引器未初始化")
+        try:
+            items = await mikan.fetch_bangumi(
+                mid, subgroup_id=mikan_subgroup_id.strip(), limit=max(limit_per_channel, 50)
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"拉取 Mikan 专属 RSS 失败: {exc}") from exc
+        kw_low = q.strip().lower()
+        if kw_low:
+            items = [it for it in items if kw_low in it.title.lower()]
+        for it in items:
+            it.parsed = parse_anime_title(it.title)
+        indexers.record_subgroups_from_items(items)
+        await indexers.flush_discovered_subgroups(session)
+        return {
+            "keyword": q.strip() or f"mikan:{mid}",
+            "channels": ["mikan"],
+            "total": len(items),
+            "errors": {},
+            "items": [it.to_dict() for it in items],
+        }
+
+    if not q.strip():
+        raise HTTPException(status_code=400, detail="请输入搜索关键词或选择已绑定 Mikan 的动画")
+
     channel_list = [c.strip().lower() for c in channels.split(",") if c.strip()]
     res = await indexers.search_all(
-        q, channels=channel_list, limit_per_channel=limit_per_channel
+        q.strip(), channels=channel_list, limit_per_channel=limit_per_channel
     )
     await indexers.flush_discovered_subgroups(session)
     return {

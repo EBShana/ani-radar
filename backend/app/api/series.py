@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timezone
 from typing import Any, Literal
 
@@ -39,6 +40,7 @@ from app.services.catalog.service import CatalogService
 from app.services.indexers.auto_grabber import AutoRssPoller
 from app.services.indexers.bd_scanner import BdUpgradeScanner, is_series_finished_airing
 from app.services.indexers.manager import IndexerManager
+from app.services.indexers.providers import MikanIndexer
 from app.services.parser.subgroups import subgroup_matches_configured
 
 router = APIRouter(prefix="/api/series", tags=["series"])
@@ -49,7 +51,71 @@ class SwitchSeriesSourceRequest(BaseModel):
     source_type: Literal["web", "bd"] = Field(
         default="web", description="换源类型：web=常规追更/老番WEB换源；bd=BD全集换源"
     )
+    mikan_subgroup_id: str = Field(
+        default="", max_length=64, description="可选：Mikan 专属字幕组 ID（留空时自动按名称匹配）"
+    )
     search_now: bool = Field(default=True, description="是否立即搜索并触发换源下载")
+
+
+def _match_mikan_subgroup_id(
+    subgroups: list[dict[str, Any]] | None, target_name: str
+) -> str:
+    target = (target_name or "").strip()
+    if not target or not subgroups:
+        return ""
+    for sg in subgroups:
+        sg_name = str(sg.get("name") or "").strip()
+        sg_id = str(sg.get("id") or "").strip()
+        if sg_id and sg_name and subgroup_matches_configured(sg_name, target):
+            return sg_id
+    return ""
+
+
+async def _resolve_mikan_for_series(
+    mikan: MikanIndexer,
+    series: Series,
+    *,
+    force_rebind: bool = False,
+) -> dict[str, Any]:
+    """Bind/refresh `mikan_bangumi_id` and `mikan_subgroups` for a single Series."""
+    if series.mikan_bangumi_id and not force_rebind:
+        info = await mikan.fetch_bangumi_page_info(series.mikan_bangumi_id)
+        sgs = list(info.get("subgroups") or [])
+        if sgs:
+            series.mikan_subgroups = sgs
+            if series.locked_subgroup and not series.mikan_subgroup_id:
+                series.mikan_subgroup_id = _match_mikan_subgroup_id(sgs, series.locked_subgroup)
+        return {
+            "status": "already_bound",
+            "mikan_bangumi_id": series.mikan_bangumi_id,
+            "subgroups": list(series.mikan_subgroups or []),
+        }
+
+    titles: list[str] = []
+    for t in (series.title, series.original_title, *(series.search_keywords or [])):
+        s = str(t or "").strip()
+        if s and s not in titles:
+            titles.append(s)
+
+    info = await mikan.resolve_mikan_bangumi_id(series.bangumi_id, titles)
+    if not info or not info.get("mikan_bangumi_id"):
+        return {
+            "status": "not_found",
+            "mikan_bangumi_id": series.mikan_bangumi_id or "",
+            "subgroups": list(series.mikan_subgroups or []),
+        }
+
+    series.mikan_bangumi_id = str(info["mikan_bangumi_id"])
+    series.mikan_subgroups = list(info.get("subgroups") or [])
+    if series.locked_subgroup:
+        matched_sg = _match_mikan_subgroup_id(series.mikan_subgroups, series.locked_subgroup)
+        if matched_sg:
+            series.mikan_subgroup_id = matched_sg
+    return {
+        "status": "bound",
+        "mikan_bangumi_id": series.mikan_bangumi_id,
+        "subgroups": list(series.mikan_subgroups or []),
+    }
 
 
 @router.post("", response_model=SeriesResponse)
@@ -57,6 +123,7 @@ async def subscribe_series(
     body: SubscribeSeriesRequest,
     session: AsyncSession = Depends(get_db_session),
     catalog: CatalogService = Depends(get_catalog_service),
+    indexer_manager: IndexerManager = Depends(get_indexer_manager),
 ) -> dict[str, Any]:
     try:
         series = await catalog.subscribe_series(
@@ -78,6 +145,16 @@ async def subscribe_series(
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # Best-effort auto-bind Mikan bangumi ID + subgroup list on subscribe
+    mikan = indexer_manager.builtin.get("mikan")
+    if isinstance(mikan, MikanIndexer) and not series.mikan_subgroups:
+        try:
+            await _resolve_mikan_for_series(mikan, series, force_rebind=False)
+            await session.commit()
+            await session.refresh(series)
+        except Exception:
+            pass
 
     stats = await catalog.get_series_episode_stats(session, series.id)
     data = SeriesResponse.model_validate(series).model_dump()
@@ -289,6 +366,90 @@ async def verify_all_series_files(
     )
 
 
+@router.post("/batch-resolve-mikan")
+async def batch_resolve_mikan_ids(
+    body: dict[str, Any] | None = None,
+    session: AsyncSession = Depends(get_db_session),
+    indexer_manager: IndexerManager = Depends(get_indexer_manager),
+) -> dict[str, Any]:
+    """Batch auto-resolve and verify `mikan_bangumi_id` (plus subgroup list) for subscribed series."""
+    mikan = indexer_manager.builtin.get("mikan")
+    if not isinstance(mikan, MikanIndexer):
+        raise HTTPException(status_code=503, detail="Mikan 索引器未初始化")
+
+    series_ids: list[int] | None = None
+    force_rebind = False
+    if body and isinstance(body.get("series_ids"), list) and body["series_ids"]:
+        series_ids = [int(x) for x in body["series_ids"]]
+    if body and bool(body.get("force")):
+        force_rebind = True
+
+    stmt = select(Series).order_by(Series.id.asc())
+    if series_ids:
+        stmt = stmt.where(Series.id.in_(series_ids))
+    series_list = list((await session.execute(stmt)).scalars().all())
+
+    bound = 0
+    already_bound = 0
+    not_found = 0
+    failed = 0
+    results: list[dict[str, Any]] = []
+
+    for idx, s in enumerate(series_list):
+        if s.mikan_bangumi_id and not force_rebind and s.mikan_subgroups:
+            already_bound += 1
+            results.append(
+                {
+                    "series_id": s.id,
+                    "title": s.title,
+                    "status": "already_bound",
+                    "mikan_bangumi_id": s.mikan_bangumi_id,
+                    "subgroup_count": len(s.mikan_subgroups or []),
+                }
+            )
+            continue
+        try:
+            res = await _resolve_mikan_for_series(mikan, s, force_rebind=force_rebind)
+            st = res["status"]
+            if st == "bound":
+                bound += 1
+            elif st == "already_bound":
+                already_bound += 1
+            else:
+                not_found += 1
+            results.append(
+                {
+                    "series_id": s.id,
+                    "title": s.title,
+                    "status": st,
+                    "mikan_bangumi_id": res["mikan_bangumi_id"],
+                    "subgroup_count": len(res.get("subgroups") or []),
+                }
+            )
+        except Exception as exc:
+            failed += 1
+            results.append(
+                {
+                    "series_id": s.id,
+                    "title": s.title,
+                    "status": "failed",
+                    "error": str(exc),
+                }
+            )
+        if idx + 1 < len(series_list):
+            await asyncio.sleep(0.25)
+
+    await session.commit()
+    return {
+        "total": len(series_list),
+        "bound": bound,
+        "already_bound": already_bound,
+        "not_found": not_found,
+        "failed": failed,
+        "items": results,
+    }
+
+
 def _attach_bgm_meta(data: dict[str, Any], bgm: BgmSubject | None) -> dict[str, Any]:
     if bgm is not None:
         if not data.get("cover_url") and bgm.cover_url and bgm.cover_url != "__none__":
@@ -383,8 +544,13 @@ async def update_series(
         or "subscribe_mode" in updates
         or "bd_upgrade_rule_id" in updates
     )
+    old_mikan_id = series.mikan_bangumi_id
     for field_name, value in updates.items():
         setattr(series, field_name, value)
+    if "mikan_bangumi_id" in updates and series.mikan_bangumi_id != old_mikan_id:
+        series.mikan_subgroups = []
+        if "mikan_subgroup_id" not in updates:
+            series.mikan_subgroup_id = ""
     if clear_bd_rule:
         series.bd_upgrade_rule_id = None
 
@@ -596,6 +762,12 @@ async def switch_series_source(
         rules.pop("bd_target_subgroup", None)
         series.filter_rules = rules
         series.locked_subgroup = target_grp
+        if body.mikan_subgroup_id.strip():
+            series.mikan_subgroup_id = body.mikan_subgroup_id.strip()
+        else:
+            series.mikan_subgroup_id = _match_mikan_subgroup_id(
+                series.mikan_subgroups, target_grp
+            )
         if series.subscribe_mode == "bd_only":
             series.subscribe_mode = "web_only"
 
@@ -653,6 +825,12 @@ async def switch_series_source(
         rules["bd_target_subgroup"] = target_grp
         series.filter_rules = rules
         series.locked_subgroup = target_grp
+        if body.mikan_subgroup_id.strip():
+            series.mikan_subgroup_id = body.mikan_subgroup_id.strip()
+        else:
+            matched_bd_sg = _match_mikan_subgroup_id(series.mikan_subgroups, target_grp)
+            if matched_bd_sg:
+                series.mikan_subgroup_id = matched_bd_sg
         if series.subscribe_mode == "web_only":
             series.subscribe_mode = "web_and_bd"
         if series.bd_upgrade_rule_id is None:
@@ -707,4 +885,70 @@ async def switch_series_source(
         "message": msg,
         "search_result": search_res,
         "series": data,
+    }
+
+
+@router.post("/{series_id}/resolve-mikan")
+async def resolve_series_mikan(
+    series_id: int,
+    force: bool = Query(default=False, description="true 时忽略已有 Mikan ID 重新搜索匹配"),
+    session: AsyncSession = Depends(get_db_session),
+    catalog: CatalogService = Depends(get_catalog_service),
+    indexer_manager: IndexerManager = Depends(get_indexer_manager),
+) -> dict[str, Any]:
+    """Auto-resolve & verify Mikan bangumi ID and subgroup list for a single series."""
+    series = await session.get(Series, series_id)
+    if series is None:
+        raise HTTPException(status_code=404, detail=f"未找到订阅动画 {series_id}")
+    mikan = indexer_manager.builtin.get("mikan")
+    if not isinstance(mikan, MikanIndexer):
+        raise HTTPException(status_code=503, detail="Mikan 索引器未初始化")
+
+    res = await _resolve_mikan_for_series(mikan, series, force_rebind=force)
+    await session.commit()
+    await session.refresh(series)
+
+    data = SeriesResponse.model_validate(series).model_dump(mode="json")
+    data["episode_stats"] = await catalog.get_series_episode_stats(session, series.id)
+    bgm = await session.get(BgmSubject, series.bangumi_id) if series.bangumi_id else None
+    _attach_bgm_meta(data, bgm)
+    return {
+        "ok": True,
+        "status": res["status"],
+        "mikan_bangumi_id": series.mikan_bangumi_id,
+        "mikan_subgroup_id": series.mikan_subgroup_id,
+        "subgroups": list(series.mikan_subgroups or []),
+        "series": data,
+    }
+
+
+@router.get("/{series_id}/mikan-subgroups")
+async def get_series_mikan_subgroups(
+    series_id: int,
+    refresh: bool = Query(default=False, description="true 时强制向 Mikan 重新拉取最新字幕组列表"),
+    session: AsyncSession = Depends(get_db_session),
+    indexer_manager: IndexerManager = Depends(get_indexer_manager),
+) -> dict[str, Any]:
+    """Return available Mikan subgroups for a subscribed series."""
+    series = await session.get(Series, series_id)
+    if series is None:
+        raise HTTPException(status_code=404, detail=f"未找到订阅动画 {series_id}")
+
+    mikan = indexer_manager.builtin.get("mikan")
+    if isinstance(mikan, MikanIndexer) and series.mikan_bangumi_id:
+        if refresh or not series.mikan_subgroups:
+            try:
+                info = await mikan.fetch_bangumi_page_info(series.mikan_bangumi_id)
+                sgs = list(info.get("subgroups") or [])
+                if sgs:
+                    series.mikan_subgroups = sgs
+                    await session.commit()
+            except Exception:
+                pass
+
+    return {
+        "series_id": series.id,
+        "mikan_bangumi_id": series.mikan_bangumi_id,
+        "mikan_subgroup_id": series.mikan_subgroup_id,
+        "subgroups": list(series.mikan_subgroups or []),
     }

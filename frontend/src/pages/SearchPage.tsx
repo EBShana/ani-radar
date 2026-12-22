@@ -111,6 +111,7 @@ export function SearchPage() {
   const [selectedChannels, setSelectedChannels] = useState<string[]>(['mikan', 'dmhy', 'nyaa'])
   const [activeTypeTags, setActiveTypeTags] = useState<TypeTagId[]>([])
   const [targetSeriesId, setTargetSeriesId] = useState<string>('')
+  const [mikanSubgroupId, setMikanSubgroupId] = useState<string>('')
   const [targetDownloader, setTargetDownloader] = useState<'' | 'p115' | 'qbittorrent'>('')
   const [items, setItems] = useState<ReleaseItem[]>([])
   const [loading, setLoading] = useState(false)
@@ -243,6 +244,25 @@ export function SearchPage() {
     }
   }
 
+  async function handleMikanBangumiFeed(sgId = mikanSubgroupId) {
+    if (!selectedSeries?.mikan_bangumi_id) return
+    setLoading(true)
+    try {
+      const res = await api.searchIndexers(keyword.trim(), 'mikan', {
+        mikan_bangumi_id: selectedSeries.mikan_bangumi_id,
+        mikan_subgroup_id: sgId,
+      })
+      setItems(res.items)
+      toast.info(
+        `已拉取「${selectedSeries.title}」Mikan 专属 RSS（${res.items.length} 条）`,
+      )
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err))
+    } finally {
+      setLoading(false)
+    }
+  }
+
   async function handleLatest(ch: string) {
     setLoading(true)
     try {
@@ -362,13 +382,47 @@ export function SearchPage() {
             <span className="whitespace-nowrap text-slate-400">归属动画：</span>
             <SearchableSelect
               value={targetSeriesId}
-              onChange={setTargetSeriesId}
+              onChange={(val) => {
+                setTargetSeriesId(val)
+                setMikanSubgroupId('')
+              }}
               options={seriesOptions}
               emptyOptionLabel="-- 不指定归属动画 --"
               placeholder="点击选择或输入动画名联想..."
               emptyResultText="动画库中无匹配作品"
               className="w-64"
             />
+            {selectedSeries?.mikan_bangumi_id && (
+              <>
+                {(selectedSeries.mikan_subgroups || []).length > 0 && (
+                  <Select
+                    value={mikanSubgroupId}
+                    onChange={(e) => {
+                      const nextSg = e.target.value
+                      setMikanSubgroupId(nextSg)
+                      handleMikanBangumiFeed(nextSg)
+                    }}
+                    className="rounded-lg border border-orange-500/40 bg-slate-950 px-2.5 py-1 text-xs text-orange-200"
+                  >
+                    <option value="">Mikan 全部字幕组</option>
+                    {(selectedSeries.mikan_subgroups || []).map((sg) => (
+                      <option key={sg.id} value={sg.id}>
+                        {sg.name} (#{sg.id})
+                      </option>
+                    ))}
+                  </Select>
+                )}
+                <button
+                  type="button"
+                  onClick={() => handleMikanBangumiFeed()}
+                  disabled={loading}
+                  title={`直接拉取 Mikan #${selectedSeries.mikan_bangumi_id} 专属 RSS，零错配`}
+                  className="inline-flex items-center gap-1 rounded-lg border border-orange-500/50 bg-orange-500/15 px-2.5 py-1 font-medium text-orange-200 hover:bg-orange-500/25 disabled:opacity-50"
+                >
+                  <Rss className="h-3 w-3" /> Mikan 专属源
+                </button>
+              </>
+            )}
             <Select
               value={targetDownloader}
               onChange={(e) => setTargetDownloader(e.target.value as '' | 'p115' | 'qbittorrent')}

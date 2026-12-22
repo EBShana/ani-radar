@@ -18,7 +18,9 @@ import {
   Film,
   Filter,
   Globe,
+  Link2,
   RotateCcw,
+  Rss,
   Search,
   SlidersHorizontal,
   Square,
@@ -326,12 +328,13 @@ export function LibraryPage({
 
   // Batch backfill / verify scope selector modal state
   type LibraryActionScope = 'selected' | 'filtered' | 'incomplete' | 'monitored' | 'all'
-  const [scopeModalAction, setScopeModalAction] = useState<'backfill' | 'verify' | null>(null)
+  const [scopeModalAction, setScopeModalAction] = useState<'backfill' | 'verify' | 'mikan' | null>(null)
   const [actionScope, setActionScope] = useState<LibraryActionScope>('selected')
 
   // Single-series manual source switch modal state
   const [switchModalOpen, setSwitchModalOpen] = useState(false)
   const [switchTargetSubgroup, setSwitchTargetSubgroup] = useState('')
+  const [switchMikanSubgroupId, setSwitchMikanSubgroupId] = useState('')
   const [switchSourceType, setSwitchSourceType] = useState<'web' | 'bd'>('web')
   const [switchSearchNow, setSwitchSearchNow] = useState(true)
   const [switchErr, setSwitchErr] = useState('')
@@ -386,13 +389,21 @@ export function LibraryPage({
       seriesId,
       target_subgroup,
       source_type,
+      mikan_subgroup_id,
       search_now,
     }: {
       seriesId: number
       target_subgroup: string
       source_type: 'web' | 'bd'
+      mikan_subgroup_id?: string
       search_now: boolean
-    }) => api.switchSeriesSource(seriesId, { target_subgroup, source_type, search_now }),
+    }) =>
+      api.switchSeriesSource(seriesId, {
+        target_subgroup,
+        source_type,
+        mikan_subgroup_id: mikan_subgroup_id || '',
+        search_now,
+      }),
     onSuccess: (res) => {
       setSwitchModalOpen(false)
       setSwitchErr('')
@@ -504,6 +515,41 @@ export function LibraryPage({
       setBatchEditErr(msg)
       toast.error(msg)
     },
+  })
+
+  const batchResolveMikanMut = useMutation({
+    mutationFn: (seriesIds?: number[]) => api.batchResolveMikan(seriesIds, false),
+    onSuccess: (res) => {
+      const msg = `批量绑定 Mikan 完成：共检查 ${res.total} 部，新绑定 ${res.bound} 部，已绑定 ${res.already_bound} 部，未收录 ${res.not_found} 部${res.failed > 0 ? `，失败 ${res.failed} 部` : ''}`
+      setLibNotice(msg)
+      setScopeModalAction(null)
+      if (res.failed > 0) toast.info(msg)
+      else toast.success(msg)
+      qc.invalidateQueries({ queryKey: ['series'] })
+      if (selectedId) qc.invalidateQueries({ queryKey: ['series-detail', selectedId] })
+    },
+    onError: (e) => {
+      const msg = `批量绑定 Mikan 失败: ${e instanceof Error ? e.message : String(e)}`
+      setLibNotice(msg)
+      toast.error(msg)
+    },
+  })
+
+  const resolveOneMikanMut = useMutation({
+    mutationFn: ({ seriesId, force }: { seriesId: number; force?: boolean }) =>
+      api.resolveSeriesMikan(seriesId, Boolean(force)),
+    onSuccess: (res) => {
+      if (res.status === 'not_found') {
+        toast.info('Mikan 暂未收录该动画（将继续使用关键词搜索）')
+      } else {
+        toast.success(
+          `已绑定 Mikan #${res.mikan_bangumi_id}（发现 ${res.subgroups.length} 个可用字幕组）`,
+        )
+      }
+      qc.invalidateQueries({ queryKey: ['series-detail', selectedId] })
+      qc.invalidateQueries({ queryKey: ['series'] })
+    },
+    onError: (e) => toast.error(`绑定 Mikan 失败: ${e instanceof Error ? e.message : String(e)}`),
   })
 
   const searchMissingAllMut = useMutation({
@@ -958,7 +1004,7 @@ export function LibraryPage({
     return list
   }, [actionScope, selectedSeriesList, filteredList, incompleteSeriesList, monitoredSeriesList, list])
 
-  function openScopeModal(action: 'backfill' | 'verify') {
+  function openScopeModal(action: 'backfill' | 'verify' | 'mikan') {
     if (batchDeleteMode && selectedSeriesIds.size > 0) {
       setActionScope('selected')
     } else if (activeFilterChips.length > 0) {
@@ -976,6 +1022,8 @@ export function LibraryPage({
     const ids = scopeTargetSeries.map((s) => s.id)
     if (scopeModalAction === 'backfill') {
       searchMissingAllMut.mutate(ids)
+    } else if (scopeModalAction === 'mikan') {
+      batchResolveMikanMut.mutate(ids)
     } else {
       verifyAllFilesMut.mutate(ids)
     }
@@ -1286,6 +1334,30 @@ export function LibraryPage({
                 <span className="rounded-md bg-cyan-500/20 px-2.5 py-1 font-medium text-cyan-300">
                   合集优先
                 </span>
+              )}
+              {series.mikan_bangumi_id ? (
+                <button
+                  type="button"
+                  onClick={() => resolveOneMikanMut.mutate({ seriesId: series.id, force: false })}
+                  disabled={resolveOneMikanMut.isPending}
+                  title="已绑定 Mikan 专属 RSS（新番追更/补全仅拉取此精准源，点击刷新字幕组列表）"
+                  className="inline-flex items-center gap-1 rounded-md bg-orange-500/20 px-2.5 py-1 font-medium text-orange-300 hover:bg-orange-500/30 disabled:opacity-50"
+                >
+                  <Rss className="h-3 w-3" />
+                  Mikan #{series.mikan_bangumi_id}
+                  {series.mikan_subgroup_id ? ` · 组#${series.mikan_subgroup_id}` : ''}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => resolveOneMikanMut.mutate({ seriesId: series.id, force: true })}
+                  disabled={resolveOneMikanMut.isPending}
+                  title="自动通过 Bangumi ID 精确核验并绑定 Mikan 专属 RSS"
+                  className="inline-flex items-center gap-1 rounded-md border border-orange-500/40 bg-orange-500/10 px-2.5 py-1 font-medium text-orange-300 hover:bg-orange-500/20 disabled:opacity-50"
+                >
+                  <Link2 className="h-3 w-3" />
+                  {resolveOneMikanMut.isPending ? '正在匹配 Mikan...' : '自动绑定 Mikan'}
+                </button>
               )}
               {series.locked_subgroup && (
                 <span className="rounded-md bg-emerald-500/20 px-2.5 py-1 font-medium text-emerald-300">
@@ -1877,7 +1949,10 @@ export function LibraryPage({
                     </span>
                     <input
                       value={switchTargetSubgroup}
-                      onChange={(e) => setSwitchTargetSubgroup(e.target.value)}
+                      onChange={(e) => {
+                        setSwitchTargetSubgroup(e.target.value)
+                        setSwitchMikanSubgroupId('')
+                      }}
                       placeholder={
                         switchSourceType === 'bd'
                           ? '例如 VCB-Studio / Moozzi2 / Snow-Raws（支持拼音筛选）'
@@ -1887,6 +1962,44 @@ export function LibraryPage({
                       className="mt-1.5 w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white placeholder-slate-500 focus:border-amber-500 focus:outline-none"
                     />
                   </label>
+                  {(series.mikan_subgroups || []).length > 0 && (
+                    <div className="mt-2 rounded-xl border border-orange-500/30 bg-orange-950/20 p-2">
+                      <p className="mb-1.5 flex items-center gap-1 text-[11px] font-medium text-orange-300">
+                        <Rss className="h-3 w-3" /> 该番在 Mikan 上实际有发布的字幕组（点击自动锁定专属 RSS）：
+                      </p>
+                      <div className="flex max-h-28 flex-wrap gap-1.5 overflow-y-auto">
+                        {(series.mikan_subgroups || []).map((sg) => {
+                          const active =
+                            switchMikanSubgroupId === sg.id ||
+                            switchTargetSubgroup.trim().toLowerCase() === sg.name.toLowerCase()
+                          return (
+                            <button
+                              key={sg.id}
+                              type="button"
+                              onClick={() => {
+                                setSwitchTargetSubgroup(sg.name)
+                                setSwitchMikanSubgroupId(sg.id)
+                              }}
+                              className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs transition ${
+                                active
+                                  ? 'bg-orange-500 font-semibold text-slate-950'
+                                  : 'bg-slate-800/90 text-orange-100 hover:bg-slate-700'
+                              }`}
+                            >
+                              <span>{sg.name}</span>
+                              <span
+                                className={`text-[10px] ${
+                                  active ? 'text-slate-900/80' : 'text-orange-300/70'
+                                }`}
+                              >
+                                #{sg.id}
+                              </span>
+                            </button>
+                          )
+                        })}
+                      </div>
+                    </div>
+                  )}
                   {switchSubgroupMatches.length > 0 && (
                     <div className="mt-2 flex max-h-32 flex-wrap gap-1.5 overflow-y-auto rounded-xl border border-slate-800 bg-slate-950/60 p-2">
                       {switchSubgroupMatches.map((item) => {
@@ -1955,6 +2068,7 @@ export function LibraryPage({
                       seriesId: series.id,
                       target_subgroup: grp,
                       source_type: switchSourceType,
+                      mikan_subgroup_id: switchMikanSubgroupId,
                       search_now: switchSearchNow,
                     })
                   }}
@@ -2046,6 +2160,17 @@ export function LibraryPage({
                   {verifyAllFilesMut.isPending
                     ? '校验中...'
                     : `校验文件${selectedSeriesIds.size > 0 ? ` (${selectedSeriesIds.size})` : ''}`}
+                </button>
+                <button
+                  onClick={() => openScopeModal('mikan')}
+                  disabled={batchResolveMikanMut.isPending}
+                  className="inline-flex items-center gap-1 rounded-lg border border-orange-500/50 bg-orange-500/15 px-3 py-2 text-xs font-medium text-orange-200 hover:bg-orange-500/25 disabled:opacity-40"
+                  title="通过 Bangumi ID 双向核验，批量自动绑定 Mikan 专属 RSS 与字幕组列表"
+                >
+                  <Rss className="h-3.5 w-3.5" />
+                  {batchResolveMikanMut.isPending
+                    ? '绑定中...'
+                    : `绑定 Mikan${selectedSeriesIds.size > 0 ? ` (${selectedSeriesIds.size})` : ''}`}
                 </button>
                 <button
                   onClick={openBatchEditModal}
@@ -2761,29 +2886,43 @@ export function LibraryPage({
                   className={`rounded-xl p-2.5 ${
                     scopeModalAction === 'backfill'
                       ? 'bg-emerald-500/15 text-emerald-400'
-                      : 'bg-cyan-500/15 text-cyan-400'
+                      : scopeModalAction === 'mikan'
+                        ? 'bg-orange-500/15 text-orange-400'
+                        : 'bg-cyan-500/15 text-cyan-400'
                   }`}
                 >
                   {scopeModalAction === 'backfill' ? (
                     <CloudDownload className="h-5 w-5" />
+                  ) : scopeModalAction === 'mikan' ? (
+                    <Rss className="h-5 w-5" />
                   ) : (
                     <FileCheck2 className="h-5 w-5" />
                   )}
                 </div>
                 <div>
                   <h3 className="text-lg font-bold text-white">
-                    {scopeModalAction === 'backfill' ? '批量搜索补全缺失剧集' : '批量校验库内文件'}
+                    {scopeModalAction === 'backfill'
+                      ? '批量搜索补全缺失剧集'
+                      : scopeModalAction === 'mikan'
+                        ? '批量自动绑定 Mikan ID'
+                        : '批量校验库内文件'}
                   </h3>
                   <p className="mt-0.5 text-xs text-slate-400">
                     {scopeModalAction === 'backfill'
                       ? '选择需要联网检索资源站并自动推送缺失剧集的动画范围'
-                      : '按目录聚合低 IO 校验本地/挂载盘已入库文件是否完好（带掉挂载保护）'}
+                      : scopeModalAction === 'mikan'
+                        ? '通过 Mikan 页面内嵌的 Bangumi ID 双向核验并绑定专属 RSS 与可用字幕组列表（已绑定自动跳过）'
+                        : '按目录聚合低 IO 校验本地/挂载盘已入库文件是否完好（带掉挂载保护）'}
                   </p>
                 </div>
               </div>
               <button
                 onClick={() => setScopeModalAction(null)}
-                disabled={searchMissingAllMut.isPending || verifyAllFilesMut.isPending}
+                disabled={
+                  searchMissingAllMut.isPending ||
+                  verifyAllFilesMut.isPending ||
+                  batchResolveMikanMut.isPending
+                }
                 className="text-slate-400 hover:text-white disabled:opacity-40"
               >
                 <X className="h-5 w-5" />
@@ -2842,7 +2981,9 @@ export function LibraryPage({
                         : actionScope === opt.id
                           ? scopeModalAction === 'backfill'
                             ? 'border-emerald-500 bg-emerald-500/10'
-                            : 'border-cyan-500 bg-cyan-500/10'
+                            : scopeModalAction === 'mikan'
+                              ? 'border-orange-500 bg-orange-500/10'
+                              : 'border-cyan-500 bg-cyan-500/10'
                           : 'border-slate-800 bg-slate-950/60 hover:border-slate-700'
                     }`}
                   >
@@ -2877,7 +3018,11 @@ export function LibraryPage({
             <div className="flex justify-end gap-2 pt-1">
               <button
                 onClick={() => setScopeModalAction(null)}
-                disabled={searchMissingAllMut.isPending || verifyAllFilesMut.isPending}
+                disabled={
+                  searchMissingAllMut.isPending ||
+                  verifyAllFilesMut.isPending ||
+                  batchResolveMikanMut.isPending
+                }
                 className="rounded-lg border border-slate-700 px-4 py-1.5 text-sm text-slate-300 hover:bg-slate-800 disabled:opacity-50"
               >
                 取消
@@ -2887,21 +3032,28 @@ export function LibraryPage({
                 disabled={
                   scopeTargetSeries.length === 0 ||
                   searchMissingAllMut.isPending ||
-                  verifyAllFilesMut.isPending
+                  verifyAllFilesMut.isPending ||
+                  batchResolveMikanMut.isPending
                 }
                 className={`rounded-lg px-4 py-1.5 text-sm font-medium text-white disabled:opacity-50 ${
                   scopeModalAction === 'backfill'
                     ? 'bg-emerald-600 hover:bg-emerald-500'
-                    : 'bg-cyan-600 hover:bg-cyan-500'
+                    : scopeModalAction === 'mikan'
+                      ? 'bg-orange-600 hover:bg-orange-500'
+                      : 'bg-cyan-600 hover:bg-cyan-500'
                 }`}
               >
                 {scopeModalAction === 'backfill'
                   ? searchMissingAllMut.isPending
                     ? '正在搜索补全...'
                     : `开始搜索补全 (${scopeTargetSeries.length} 部)`
-                  : verifyAllFilesMut.isPending
-                    ? '正在校验文件...'
-                    : `开始校验文件 (${scopeTargetSeries.length} 部)`}
+                  : scopeModalAction === 'mikan'
+                    ? batchResolveMikanMut.isPending
+                      ? '正在批量绑定 Mikan...'
+                      : `开始绑定 Mikan (${scopeTargetSeries.length} 部)`
+                    : verifyAllFilesMut.isPending
+                      ? '正在校验文件...'
+                      : `开始校验文件 (${scopeTargetSeries.length} 部)`}
               </button>
             </div>
           </div>

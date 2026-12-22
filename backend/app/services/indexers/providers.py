@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import html as html_mod
+import logging
 import re
 import xml.etree.ElementTree as ET
+from typing import Any
 from urllib.parse import quote
 
 from app.core.config import Settings
@@ -13,7 +16,17 @@ from app.services.indexers.base import (
     parse_rss_datetime,
 )
 
+logger = logging.getLogger(__name__)
+
 _HEX40_RE = re.compile(r"\b([0-9a-fA-F]{40})\b")
+_MIKAN_BANGUMI_HREF_RE = re.compile(r"/Home/Bangumi/(\d+)")
+_MIKAN_BGM_SUBJECT_RE = re.compile(r"(?:bgm\.tv|bangumi\.tv|chii\.in)/subject/(\d+)", re.IGNORECASE)
+_MIKAN_SUBGROUP_ANCHOR_RE = re.compile(
+    r'data-anchor="#(\d+)"[^>]*>([^<]+)<', re.IGNORECASE
+)
+_MIKAN_SUBGROUP_RSS_RE = re.compile(
+    r"/RSS/Bangumi\?bangumiId=\d+&(?:amp;)?subgroupid=(\d+)", re.IGNORECASE
+)
 
 
 def _child_text(el: ET.Element, *tag_names: str) -> str:
@@ -65,7 +78,115 @@ class MikanIndexer(BaseIndexer):
         if subgroup_id:
             params["subgroupid"] = subgroup_id
         xml_text = await self._fetch_text(f"{self.base_url}/RSS/Bangumi", params=params)
-        return self._parse_feed(xml_text, limit=limit)
+        items = self._parse_feed(xml_text, limit=limit)
+        for item in items:
+            item.verified_series = True
+        return items
+
+    async def search_bangumi_candidates(self, keyword: str, *, limit: int = 12) -> list[str]:
+        """Search Mikan's web catalog page and return deduplicated candidate Mikan bangumi IDs."""
+        kw = (keyword or "").strip()
+        if not kw:
+            return []
+        html_text = await self._fetch_text(
+            f"{self.base_url}/Home/Search", params={"searchstr": kw}
+        )
+        seen: set[str] = set()
+        out: list[str] = []
+        for mid in _MIKAN_BANGUMI_HREF_RE.findall(html_text):
+            if mid not in seen:
+                seen.add(mid)
+                out.append(mid)
+                if len(out) >= limit:
+                    break
+        return out
+
+    async def fetch_bangumi_page_info(self, mikan_bangumi_id: str) -> dict[str, Any]:
+        """Fetch `/Home/Bangumi/{mikan_id}` and extract its verified Bangumi subject ID
+        and the list of available subgroups (`id`, `name`, `rss_url`)."""
+        mid = str(mikan_bangumi_id or "").strip()
+        if not mid:
+            return {"mikan_bangumi_id": "", "bangumi_id": None, "subgroups": []}
+        html_text = await self._fetch_text(f"{self.base_url}/Home/Bangumi/{mid}")
+        bgm_match = _MIKAN_BGM_SUBJECT_RE.search(html_text)
+        bgm_id = int(bgm_match.group(1)) if bgm_match else None
+
+        subgroups: list[dict[str, str]] = []
+        seen_sg: set[str] = set()
+        for sg_id, raw_name in _MIKAN_SUBGROUP_ANCHOR_RE.findall(html_text):
+            if sg_id in seen_sg:
+                continue
+            name = html_mod.unescape(raw_name).strip()
+            if not name:
+                continue
+            seen_sg.add(sg_id)
+            subgroups.append(
+                {
+                    "id": sg_id,
+                    "name": name,
+                    "rss_url": f"{self.base_url}/RSS/Bangumi?bangumiId={mid}&subgroupid={sg_id}",
+                }
+            )
+        if not subgroups:
+            for sg_id in _MIKAN_SUBGROUP_RSS_RE.findall(html_text):
+                if sg_id in seen_sg:
+                    continue
+                seen_sg.add(sg_id)
+                subgroups.append(
+                    {
+                        "id": sg_id,
+                        "name": f"Subgroup #{sg_id}",
+                        "rss_url": f"{self.base_url}/RSS/Bangumi?bangumiId={mid}&subgroupid={sg_id}",
+                    }
+                )
+        return {
+            "mikan_bangumi_id": mid,
+            "bangumi_id": bgm_id,
+            "subgroups": subgroups,
+            "rss_url": f"{self.base_url}/RSS/Bangumi?bangumiId={mid}",
+        }
+
+    async def resolve_mikan_bangumi_id(
+        self,
+        bangumi_id: int,
+        titles: list[str],
+        *,
+        max_candidates: int = 8,
+    ) -> dict[str, Any] | None:
+        """Resolve a Bangumi subject ID to its exact verified Mikan bangumi ID by searching
+        candidate titles and verifying the `bgm.tv/subject/{bangumi_id}` link on each Mikan page."""
+        if not bangumi_id:
+            return None
+        candidate_ids: list[str] = []
+        seen_cands: set[str] = set()
+        tried_queries: set[str] = set()
+        for raw_title in titles:
+            q = re.sub(r"\s+", " ", str(raw_title or "")).strip()
+            if not q or q.lower() in tried_queries:
+                continue
+            tried_queries.add(q.lower())
+            try:
+                mids = await self.search_bangumi_candidates(q, limit=max_candidates)
+            except Exception as exc:
+                logger.debug("Mikan candidate search failed for %r: %s", q, exc)
+                continue
+            for mid in mids:
+                if mid not in seen_cands:
+                    seen_cands.add(mid)
+                    candidate_ids.append(mid)
+            if len(candidate_ids) >= max_candidates:
+                break
+
+        for mid in candidate_ids[:max_candidates]:
+            try:
+                info = await self.fetch_bangumi_page_info(mid)
+            except Exception as exc:
+                # Some removed/DMCA'd Mikan pages return 404; skip and check remaining candidates
+                logger.debug("Mikan page %s fetch skipped: %s", mid, exc)
+                continue
+            if info.get("bangumi_id") == int(bangumi_id):
+                return info
+        return None
 
     def _parse_feed(self, xml_text: str, *, limit: int) -> list[ReleaseItem]:
         results: list[ReleaseItem] = []

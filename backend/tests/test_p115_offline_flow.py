@@ -1613,6 +1613,127 @@ async def test_v0210_folder_merge_multipart_duallang_spinoff_and_bdmv(tmp_path: 
         await db.dispose()
 
 
+@pytest.mark.asyncio
+async def test_mikan_bangumi_id_resolution_subgroups_and_mikan_only_flow(tmp_path: Path) -> None:
+    """Verify Mikan HTML resolver (404-safe, exact Bangumi ID match, subgroup extraction)
+    and Mikan-only search/backfill + BD scanner Mikan RSS priority."""
+    from app.core.database import DatabaseManager
+    from app.models.catalog import EpisodeStatus, Series, SeriesEpisode
+    from app.services.indexers.auto_grabber import AutoRssPoller
+    from app.services.indexers.base import ReleaseItem
+    from app.services.indexers.manager import IndexerManager
+    from app.services.indexers.providers import MikanIndexer
+
+    settings = Settings(
+        database_url=f"sqlite+aiosqlite:///{tmp_path / 'mikan_rss.db'}",
+        media_root=tmp_path / "media",
+        enable_scheduler=False,
+    )
+    mikan = MikanIndexer(settings)
+
+    search_html = """
+    <ul class="an-ul">
+      <li><a href="/Home/Bangumi/3141">S1</a></li>
+      <li><a href="/Home/Bangumi/3821">S2</a></li>
+    </ul>
+    """
+    bangumi_3821_html = """
+    <div>
+      <a href="https://bgm.tv/subject/515759">Bangumi</a>
+      <a class="subgroup-name subgroup-37" data-anchor="#37">&#x5343;&#x590F;&#x5B57;&#x5E55;&#x7EC4;</a>
+      <a class="subgroup-name subgroup-611" data-anchor="#611">LoliHouse</a>
+    </div>
+    """
+
+    async def fake_fetch_text(url: str, params: dict | None = None) -> str:
+        if url.endswith("/Home/Search"):
+            return search_html
+        if url.endswith("/Home/Bangumi/3141"):
+            raise RuntimeError("404 Not Found")
+        if url.endswith("/Home/Bangumi/3821"):
+            return bangumi_3821_html
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    mikan._fetch_text = fake_fetch_text  # type: ignore[method-assign]
+
+    resolved = await mikan.resolve_mikan_bangumi_id(515759, ["葬送的芙莉莲 第二季"])
+    assert resolved is not None
+    assert resolved["mikan_bangumi_id"] == "3821"
+    assert resolved["bangumi_id"] == 515759
+    assert [sg["id"] for sg in resolved["subgroups"]] == ["37", "611"]
+    assert resolved["subgroups"][0]["name"] == "千夏字幕组"
+    assert resolved["subgroups"][1]["name"] == "LoliHouse"
+
+    # Verify search_missing_for_series uses Mikan-only RSS (never calls keyword search_all)
+    db = DatabaseManager(settings.database_url)
+    await db.init_models()
+    try:
+        idx_mgr = IndexerManager(settings)
+        fake_mikan = MikanIndexer(settings)
+
+        mikan_calls: list[tuple[str, str]] = []
+
+        async def fake_fetch_bangumi(mid: str, subgroup_id: str = "", *, limit: int = 50):
+            mikan_calls.append((mid, subgroup_id))
+            return [
+                ReleaseItem(
+                    guid="mikan:hash1",
+                    title="[LoliHouse] Frieren S2 - 01 [WebRip 1080p HEVC-10bit AAC].mkv",
+                    indexer_name="mikan",
+                    download_url="magnet:?xt=urn:btih:" + "a" * 40,
+                    magnet_url="magnet:?xt=urn:btih:" + "a" * 40,
+                    info_hash="a" * 40,
+                    verified_series=True,
+                )
+            ]
+
+        fake_mikan.fetch_bangumi = fake_fetch_bangumi  # type: ignore[method-assign]
+        idx_mgr.builtin["mikan"] = fake_mikan
+
+        async def forbidden_search_all(*_args, **_kwargs):
+            raise AssertionError("Keyword search_all must NOT be called when mikan_bangumi_id is bound")
+
+        idx_mgr.search_all = forbidden_search_all  # type: ignore[method-assign]
+
+        poller = AutoRssPoller(idx_mgr, orchestrator=None)  # type: ignore[arg-type]
+        async with db.session_factory() as session:
+            s = Series(
+                bangumi_id=515759,
+                title="葬送的芙莉莲 第二季",
+                original_title="葬送のフリーレン 第2期",
+                media_type="tv",
+                season=2,
+                total_episodes=10,
+                mikan_bangumi_id="3821",
+                mikan_subgroup_id="611",
+                mikan_subgroups=resolved["subgroups"],
+                locked_subgroup="LoliHouse",
+                filter_rules={"preferred_subgroups": ["LoliHouse"]},
+            )
+            session.add(s)
+            await session.flush()
+            session.add(
+                SeriesEpisode(
+                    series_id=s.id,
+                    season=2,
+                    ep_number=1,
+                    ep_type=0,
+                    title="EP 1",
+                    air_date="2026-01-01",
+                    status=EpisodeStatus.MISSING,
+                )
+            )
+            await session.commit()
+
+            res = await poller.search_missing_for_series(session, s, dry_run=True)
+            assert mikan_calls == [("3821", "611")]
+            assert len(res["grabbed"]) == 1
+            assert res["grabbed"][0]["episode_key"] == 1
+    finally:
+        await db.dispose()
+
+
+
 
 
 

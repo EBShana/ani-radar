@@ -18,6 +18,7 @@ from app.services.indexers.auto_grabber import (
 )
 from app.services.indexers.base import ReleaseItem
 from app.services.indexers.manager import IndexerManager
+from app.services.indexers.providers import MikanIndexer
 from app.services.ingest.orchestrator import TaskOrchestrator
 from app.services.parser.anime_parser import match_bd_release, parse_anime_title
 from app.services.parser.subgroups import subgroup_matches_configured
@@ -329,15 +330,30 @@ class BdUpgradeScanner:
         all_items: dict[str, ReleaseItem] = {}
         errors: dict[str, str] = {}
 
-        for q_str in queries:
-            res = await self.indexer_manager.search_all(
-                q_str, channels=target_channels, limit_per_channel=100
-            )
-            for ch, err_msg in (res.get("errors") or {}).items():
-                errors[f"{ch}:{q_str}"] = err_msg
-            for it in res.get("items") or []:
-                if it.guid not in all_items:
-                    all_items[it.guid] = it
+        # Priority 1: If bound to Mikan's dedicated Bangumi RSS, fetch it first (zero mismatch!)
+        # and avoid running fuzzy keyword search against Mikan again.
+        if series.mikan_bangumi_id:
+            mikan = self.indexer_manager.builtin.get("mikan")
+            if isinstance(mikan, MikanIndexer):
+                try:
+                    mikan_items = await mikan.fetch_bangumi(series.mikan_bangumi_id, limit=100)
+                    for it in mikan_items:
+                        if it.guid not in all_items:
+                            all_items[it.guid] = it
+                    target_channels = [ch for ch in target_channels if ch != "mikan"]
+                except Exception as exc:
+                    errors[f"mikan:{series.mikan_bangumi_id}"] = str(exc)
+
+        if target_channels:
+            for q_str in queries:
+                res = await self.indexer_manager.search_all(
+                    q_str, channels=target_channels, limit_per_channel=100
+                )
+                for ch, err_msg in (res.get("errors") or {}).items():
+                    errors[f"{ch}:{q_str}"] = err_msg
+                for it in res.get("items") or []:
+                    if it.guid not in all_items:
+                        all_items[it.guid] = it
 
         if rule is not None:
             rule_dict = self._rule_to_dict(rule)
@@ -370,7 +386,7 @@ class BdUpgradeScanner:
         total_eps = series.total_episodes or len([e for e in eps if e.season == series.season])
 
         for raw_item in all_items.values():
-            if not _release_matches_series_keywords(raw_item.title, series):
+            if not raw_item.verified_series and not _release_matches_series_keywords(raw_item.title, series):
                 continue
             checked += 1
             if raw_item.guid in seen_guids:

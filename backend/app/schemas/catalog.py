@@ -107,6 +107,7 @@ class UpdateSeriesRequest(BaseModel):
     naming_preset_id: str | None = None
     transfer_mode: Literal["", "move", "hardlink"] | None = None
     mikan_bangumi_id: str | None = None
+    mikan_subgroup_id: str | None = None
     search_keywords: list[str] | None = None
     filter_rules: dict[str, Any] | None = None
     locked_subgroup: str | None = None
@@ -157,6 +158,8 @@ class SeriesResponse(BaseModel):
     naming_preset_id: str
     transfer_mode: str
     mikan_bangumi_id: str
+    mikan_subgroup_id: str = ""
+    mikan_subgroups: list[dict[str, Any]] = Field(default_factory=list)
     search_keywords: list[str]
     filter_rules: dict[str, Any]
     locked_subgroup: str = ""

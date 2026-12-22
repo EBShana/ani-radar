@@ -108,6 +108,8 @@ export interface SeriesItem {
   naming_preset_id: string
   transfer_mode: string
   mikan_bangumi_id: string
+  mikan_subgroup_id?: string
+  mikan_subgroups?: Array<{ id: string; name: string; rss_url?: string }>
   search_keywords: string[]
   filter_rules: Record<string, unknown>
   locked_subgroup?: string
@@ -812,7 +814,12 @@ export const api = {
     }),
   switchSeriesSource: (
     seriesId: number,
-    body: { target_subgroup: string; source_type: 'web' | 'bd'; search_now?: boolean },
+    body: {
+      target_subgroup: string
+      source_type: 'web' | 'bd'
+      mikan_subgroup_id?: string
+      search_now?: boolean
+    },
   ) =>
     request<{
       ok: boolean
@@ -827,6 +834,46 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(body),
     }),
+  resolveSeriesMikan: (seriesId: number, force = false) =>
+    request<{
+      ok: boolean
+      status: 'bound' | 'already_bound' | 'not_found'
+      mikan_bangumi_id: string
+      mikan_subgroup_id: string
+      subgroups: Array<{ id: string; name: string; rss_url?: string }>
+      series: SeriesItem
+    }>(`/api/series/${seriesId}/resolve-mikan?force=${force}`, {
+      method: 'POST',
+    }),
+  batchResolveMikan: (seriesIds?: number[], force = false) =>
+    request<{
+      total: number
+      bound: number
+      already_bound: number
+      not_found: number
+      failed: number
+      items: Array<{
+        series_id: number
+        title: string
+        status: string
+        mikan_bangumi_id?: string
+        subgroup_count?: number
+        error?: string
+      }>
+    }>('/api/series/batch-resolve-mikan', {
+      method: 'POST',
+      body: JSON.stringify({
+        ...(seriesIds && seriesIds.length > 0 ? { series_ids: seriesIds } : {}),
+        force,
+      }),
+    }),
+  getSeriesMikanSubgroups: (seriesId: number, refresh = false) =>
+    request<{
+      series_id: number
+      mikan_bangumi_id: string
+      mikan_subgroup_id: string
+      subgroups: Array<{ id: string; name: string; rss_url?: string }>
+    }>(`/api/series/${seriesId}/mikan-subgroups?refresh=${refresh}`),
   searchMissingAllSeries: (seriesIds?: number[], dryRun = false) =>
     request<{
       ok: boolean
@@ -851,13 +898,23 @@ export const api = {
     }),
 
   // Indexers
-  searchIndexers: (q: string, channels = 'mikan,dmhy,nyaa') =>
-    request<{
+  searchIndexers: (
+    q: string,
+    channels = 'mikan,dmhy,nyaa',
+    opts?: { mikan_bangumi_id?: string; mikan_subgroup_id?: string },
+  ) => {
+    const params = new URLSearchParams()
+    if (q) params.set('q', q)
+    params.set('channels', channels)
+    if (opts?.mikan_bangumi_id) params.set('mikan_bangumi_id', opts.mikan_bangumi_id)
+    if (opts?.mikan_subgroup_id) params.set('mikan_subgroup_id', opts.mikan_subgroup_id)
+    return request<{
       keyword: string
       total: number
       errors: Record<string, string>
       items: ReleaseItem[]
-    }>(`/api/indexers/search?q=${encodeURIComponent(q)}&channels=${encodeURIComponent(channels)}`),
+    }>(`/api/indexers/search?${params.toString()}`)
+  },
   latestIndexers: (channel = 'mikan', limit = 30) =>
     request<{ channel: string; total: number; items: ReleaseItem[] }>(
       `/api/indexers/latest?channel=${encodeURIComponent(channel)}&limit=${limit}`,

@@ -178,6 +178,14 @@ class DatabaseManager:
                     await conn.execute(
                         text("ALTER TABLE series ADD COLUMN bd_empty_checks INTEGER DEFAULT 0")
                     )
+                if "mikan_subgroup_id" not in series_col_names:
+                    await conn.execute(
+                        text("ALTER TABLE series ADD COLUMN mikan_subgroup_id VARCHAR(64) DEFAULT ''")
+                    )
+                if "mikan_subgroups" not in series_col_names:
+                    await conn.execute(
+                        text("ALTER TABLE series ADD COLUMN mikan_subgroups JSON DEFAULT '[]'")
+                    )
 
                 ep_cols = (await conn.execute(text("PRAGMA table_info(series_episodes)"))).fetchall()
                 ep_col_names = {row[1] for row in ep_cols}

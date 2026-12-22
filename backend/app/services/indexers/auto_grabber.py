@@ -594,6 +594,13 @@ class AutoRssPoller:
 
         if newly_locked_subgroup and not dry_run and not series.locked_subgroup:
             series.locked_subgroup = newly_locked_subgroup
+            if not series.mikan_subgroup_id and series.mikan_subgroups:
+                for sg in series.mikan_subgroups:
+                    sg_name = str(sg.get("name") or "").strip()
+                    sg_id = str(sg.get("id") or "").strip()
+                    if sg_id and sg_name and subgroup_matches_configured(sg_name, newly_locked_subgroup):
+                        series.mikan_subgroup_id = sg_id
+                        break
 
         for w in winners:
             winner = w.cand.item
@@ -839,16 +846,24 @@ class AutoRssPoller:
             )
             candidates: list[ReleaseItem] = []
             if s.mikan_bangumi_id:
+                # Series is bound to Mikan's dedicated Bangumi RSS: use Mikan-only feed
+                # (with locked subgroup_id if set) for zero-mismatch airing updates.
                 try:
                     mikan = self.indexer_manager.builtin.get("mikan")
                     if isinstance(mikan, MikanIndexer):
-                        candidates.extend(await mikan.fetch_bangumi(s.mikan_bangumi_id, limit=50))
+                        candidates.extend(
+                            await mikan.fetch_bangumi(
+                                s.mikan_bangumi_id,
+                                subgroup_id=(s.mikan_subgroup_id or ""),
+                                limit=50,
+                            )
+                        )
                 except Exception as exc:
                     errors[f"mikan:{s.mikan_bangumi_id}"] = str(exc)
-
-            for item in global_items:
-                if _release_matches_series_keywords(item.title, s):
-                    candidates.append(item)
+            else:
+                for item in global_items:
+                    if _release_matches_series_keywords(item.title, s):
+                        candidates.append(item)
 
             if not candidates:
                 continue
@@ -1053,12 +1068,22 @@ class AutoRssPoller:
             try:
                 mikan = self.indexer_manager.builtin.get("mikan")
                 if isinstance(mikan, MikanIndexer):
-                    candidates.extend(await mikan.fetch_bangumi(series.mikan_bangumi_id, limit=100))
-                    searched_queries.append(f"mikan_id:{series.mikan_bangumi_id}")
+                    sg_id = (series.mikan_subgroup_id or "").strip()
+                    candidates.extend(
+                        await mikan.fetch_bangumi(
+                            series.mikan_bangumi_id,
+                            subgroup_id=sg_id,
+                            limit=100,
+                        )
+                    )
+                    searched_queries.append(
+                        f"mikan_id:{series.mikan_bangumi_id}"
+                        + (f":sg={sg_id}" if sg_id else "")
+                    )
             except Exception as exc:
                 errors[f"mikan:{series.mikan_bangumi_id}"] = str(exc)
 
-        queries = _build_search_queries(series)
+        queries = [] if series.mikan_bangumi_id else _build_search_queries(series)
         seen_cand_guids: set[str] = {c.guid for c in candidates if c.guid}
         target_eps = aired_missing | set(upgradeable_eps.keys())
 
